@@ -116,6 +116,23 @@ static auto TemplatedMatchCol(const VectorData &col, data_ptr_t *rows, const Sel
   return survivors;
 }
 
+/**
+ * @brief Byte equality for a key payload. Group and join keys are usually short codes (a flag, a
+ * country, a status), where a memcmp CALL costs more than comparing the bytes; long ones still go
+ * through memcmp. Reads exactly `len` bytes of each side, so it never runs past either payload.
+ */
+static inline auto KeyBytesEqual(const char *a, const char *b, idx_t len) -> bool {
+  constexpr idx_t SHORT_KEY_BYTES = 16;
+  if (len >= SHORT_KEY_BYTES) {
+    return std::memcmp(a, b, len) == 0;
+  }
+  bool equal = true;
+  for (idx_t i = 0; i < len; i++) {
+    equal &= a[i] == b[i];
+  }
+  return equal;
+}
+
 /** @brief Filter the candidates on one variable-length (string) key column. */
 template <bool NULL_EQUAL>
 static auto TemplatedMatchStringCol(const VectorData &col, data_ptr_t *rows, const SelectionVector &row_sel,
@@ -134,8 +151,8 @@ static auto TemplatedMatchStringCol(const VectorData &col, data_ptr_t *rows, con
     if (col_valid && row_valid) {
       const auto handle = Load<StringHandle>(row + col_offset);
       const auto &str = data[col_row];
-      equal =
-          handle.length_ == str.Size() && std::memcmp(row + handle.offset_, str.GetDataUnsafe(), handle.length_) == 0;
+      equal = handle.length_ == str.Size() &&
+              KeyBytesEqual(reinterpret_cast<const char *>(row + handle.offset_), str.GetDataUnsafe(), handle.length_);
     } else if (NULL_EQUAL) {
       equal = !col_valid && !row_valid;
     } else {

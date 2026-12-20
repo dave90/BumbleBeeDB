@@ -126,17 +126,42 @@ class BumbleString {
   }
 
   auto operator==(const BumbleString &r) const -> bool {
-    // The zero-length guard matters: it skips the (surprisingly costly) memcmp CALL for the very
-    // common ''-vs-'' case — e.g. a `col <> ''` filter compares every empty row as equal-length.
-    auto left_length = Size();
-    return left_length == r.Size() &&
-           (left_length == 0 || memcmp(GetDataUnsafe(), r.GetDataUnsafe(), left_length) == 0);
+    const auto length = Size();
+    if (length != r.Size()) {
+      return false;
+    }
+    if (IsInlined(length)) {
+      // Both strings are inline: compare the `length` meaningful prefix bytes with two masked word
+      // loads instead of a memcmp CALL, which dominated equality filters and group-key matching on
+      // short codes (`l_returnflag = 'R'`). Bytes past `length` are unspecified, hence the masks.
+      // Only inlined strings may be compared this way: a long string's prefix is NOT guaranteed to
+      // mirror its data (`StringVector::EmptyString` callers fill the bytes through the pointer).
+      return InlineBytesEqual(r, length);
+    }
+    return memcmp(value_.ptr, r.value_.ptr, length) == 0;
   }
 
   /** @return True if a string of `len` bytes is stored inline. */
   static auto IsInlined(uint32_t len) -> bool { return len <= PREFIX_LENGTH; }
 
  private:
+  /** @brief Whether the first `length` (<= PREFIX_LENGTH) inline bytes of this and `r` agree.
+   * Little-endian: the low bytes of each loaded word are the first bytes in memory. */
+  auto InlineBytesEqual(const BumbleString &r, idx_t length) const -> bool {
+    static_assert(PREFIX_LENGTH + 1 == sizeof(uint64_t) + sizeof(uint32_t), "two loads cover the prefix");
+    uint64_t l_lo;
+    uint64_t r_lo;
+    uint32_t l_hi;
+    uint32_t r_hi;
+    memcpy(&l_lo, value_.prefix, sizeof(l_lo));
+    memcpy(&r_lo, r.value_.prefix, sizeof(r_lo));
+    memcpy(&l_hi, value_.prefix + sizeof(l_lo), sizeof(l_hi));
+    memcpy(&r_hi, r.value_.prefix + sizeof(r_lo), sizeof(r_hi));
+    const uint64_t lo_mask = length >= 8 ? ~uint64_t{0} : (uint64_t{1} << (length * 8)) - 1;
+    const uint32_t hi_mask = length <= 8 ? 0U : (uint32_t{1} << ((length - 8) * 8)) - 1;  // length <= 11
+    return (((l_lo ^ r_lo) & lo_mask) | ((l_hi ^ r_hi) & hi_mask)) == 0;
+  }
+
   struct {
     /** +1 for the NUL termination. */
     char prefix[PREFIX_LENGTH + 1];

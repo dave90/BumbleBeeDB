@@ -45,6 +45,24 @@ struct TemplatedParquetValueConversion {
  *
  * @param reader The column reader (the storage layout is a property of its schema element).
  */
+/**
+ * @brief True when `VALUE_CONVERSION::DictRead(dict, offset)` is exactly `dict[offset]` read as a
+ * `VALUE_TYPE`, so a batch of dictionary offsets can be resolved with a branch-free gather.
+ *
+ * The trivial conversion qualifies by construction; a conversion whose reader pre-converts its
+ * dictionary into native `VALUE_TYPE` entries opts in with `static constexpr bool DICT_IS_BITWISE`.
+ */
+template <class VALUE_TYPE, class VALUE_CONVERSION>
+constexpr auto DictIsBitwise() -> bool {
+  if constexpr (std::is_same_v<VALUE_CONVERSION, TemplatedParquetValueConversion<VALUE_TYPE>>) {
+    return true;
+  } else if constexpr (requires { VALUE_CONVERSION::DICT_IS_BITWISE; }) {
+    return VALUE_CONVERSION::DICT_IS_BITWISE;
+  } else {
+    return false;
+  }
+}
+
 template <class VALUE_TYPE, class VALUE_CONVERSION>
 auto PlainIsBitwise(ColumnReader &reader) -> bool {
   if constexpr (std::is_same_v<VALUE_CONVERSION, TemplatedParquetValueConversion<VALUE_TYPE>>) {
@@ -74,14 +92,17 @@ class TemplatedColumnReader : public ColumnReader {
     BUMBLEBEE_ASSERT(result.GetVectorType() == VectorType::FLAT_VECTOR, "parquet invariant violated");
     auto *result_ptr = FlatVector::GetData<VALUE_TYPE>(result);
 
-    if constexpr (std::is_same_v<VALUE_CONVERSION, TemplatedParquetValueConversion<VALUE_TYPE>>) {
-      // Fast path for plain fixed-width dictionary values: when the batch has no NULLs and no
-      // row is filtered out, the per-row loop below degenerates to a branch-free dictionary
-      // gather. Only valid for the trivial conversion, whose DictRead is exactly dict[offset].
-      if (filter.all() && AllDefined(defines, result_offset, num_values)) {
-        auto *dict_ptr = reinterpret_cast<VALUE_TYPE *>(dict_->ptr_);
+    if constexpr (DictIsBitwise<VALUE_TYPE, VALUE_CONVERSION>()) {
+      // Fast path for fixed-width dictionary values: when the batch has no NULLs, the per-row
+      // loop below degenerates to a branch-free dictionary gather. The filter does not matter:
+      // every defined row owns an offset whether or not it is filtered (the slow loop advances
+      // `offset_idx` for filtered rows too), and a filtered row's slot is never read, so
+      // resolving it as well is cheaper than branching around it.
+      if (AllDefined(defines, result_offset, num_values)) {
+        const auto *dict_ptr = reinterpret_cast<const_data_ptr_t>(dict_->ptr_);
         for (idx_t i = 0; i < num_values; i++) {
-          result_ptr[i + result_offset] = dict_ptr[offsets[i]];
+          result_ptr[i + result_offset] =
+              Load<VALUE_TYPE>(dict_ptr + static_cast<idx_t>(offsets[i]) * sizeof(VALUE_TYPE));
         }
         return;
       }
@@ -109,11 +130,11 @@ class TemplatedColumnReader : public ColumnReader {
              idx_t result_offset, Vector &result) override {
     auto *result_ptr = FlatVector::GetData<VALUE_TYPE>(result);
 
-    // Fast path for bitwise-identical payloads: with no NULLs and no filtered rows, the per-row
-    // decode loop is a straight buffer copy. CopyTo/Inc perform the same bounds check the
-    // per-value reads would.
-    if (filter.all() && PlainIsBitwise<VALUE_TYPE, VALUE_CONVERSION>(*this) &&
-        AllDefined(defines, result_offset, num_values)) {
+    // Fast path for bitwise-identical payloads: with no NULLs, the per-row decode loop is a
+    // straight buffer copy. The filter does not matter: a filtered row's payload is consumed
+    // (skipped) anyway and its result slot is never read, so copying it too is cheaper than the
+    // per-row branch. CopyTo/Inc perform the same bounds check the per-value reads would.
+    if (PlainIsBitwise<VALUE_TYPE, VALUE_CONVERSION>(*this) && AllDefined(defines, result_offset, num_values)) {
       const uint64_t bytes = num_values * sizeof(VALUE_TYPE);
       plain_data->CopyTo(reinterpret_cast<char *>(result_ptr + result_offset), bytes);
       plain_data->Inc(bytes);

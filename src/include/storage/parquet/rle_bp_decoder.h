@@ -132,6 +132,24 @@ class RleBpDecoder {
     auto mask = BITPACK_MASKS[bit_width_];
 
     uint32_t i = 0;
+    // Fastest path: eight values at a time. Eight consecutive values span exactly `bit_width_`
+    // bytes (8 * bit_width_ bits), so after a block `bitpack_pos_` is unchanged and the buffer
+    // advances by whole bytes. Inside the block every value's bit offset is a constant from the
+    // block start, so the eight extractions are independent loads (no loop-carried position) and
+    // pipeline/unroll freely. The slack check covers the last value's 64-bit window: it starts at
+    // byte (7 + 7 * bit_width_) / 8 <= bit_width_, and reading past the run's end is harmless
+    // because those bits are masked off.
+    while (count - i >= 8 && buffer_.len_ >= static_cast<uint64_t>(bit_width_) + 8) {
+      const auto *block = reinterpret_cast<const_data_ptr_t>(buffer_.ptr_);
+      for (uint32_t j = 0; j < 8; j++) {
+        const uint32_t bit = static_cast<uint32_t>(bitpack_pos_) + j * static_cast<uint32_t>(bit_width_);
+        dest[i + j] = static_cast<T>((Load<uint64_t>(block + (bit >> 3)) >> (bit & 7)) & mask);
+      }
+      buffer_.ptr_ += bit_width_;
+      buffer_.len_ -= bit_width_;
+      i += 8;
+    }
+
     // Fast path: while at least 8 bytes remain we can read a 64-bit little-endian window per
     // value (a value spans at most bitpack_pos_(<=7) + bit_width_(<=32) = 39 bits, always
     // inside the window) and advance by whole consumed bytes. This avoids the per-byte

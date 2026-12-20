@@ -21,6 +21,10 @@ namespace bumblebee {
 
 template <class PHYSICAL_TYPE>
 struct DecimalParquetValueConversion {
+  /** `DecimalColumnReader::Dictionary` pre-converts every entry to `PHYSICAL_TYPE`, so `DictRead`
+   * is a plain `dict[offset]` load and offsets can be resolved with a gather. */
+  static constexpr bool DICT_IS_BITWISE = true;
+
   /** @brief Payload width of one decimal value; `plain_decoder` selects the direct little-endian
    * path (INT32/INT64 storage) vs the big-endian two's-complement byte-array path. */
   static auto GetByteLength(ColumnReader &reader, bool &plain_decoder) -> idx_t {

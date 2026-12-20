@@ -72,6 +72,28 @@ class PipelineExecutor {
     }
   }
 
+  /**
+   * @brief Reset every chunk below boundary `idx` (the final chunk first, then the intermediates
+   * back up to `idx + 1`), dropping the references they still hold into the chunks above them.
+   *
+   * A chunk reuses its cached buffers only when it is their sole owner (`Vector::ResetFromCache`).
+   * Operators emit references and slices into their input, so a chunk reset while the chunk below
+   * it still points into it allocates a fresh buffer per column — and every pass did exactly that,
+   * resetting top-down. Releasing bottom-up first keeps the buffers unshared, so the per-boundary
+   * resets that follow reuse them. Only called when the downstream chunks are already consumed: at
+   * a fresh source chunk, or when resuming the operator at `idx` that still owes output.
+   */
+  void ReleaseDownstream(idx_t idx) {
+    const idx_t num_ops = pipeline_.operators_.size();
+    if (num_ops == 0 || idx >= num_ops) {
+      return;
+    }
+    ResetChunk(final_chunk_, num_ops);
+    for (idx_t j = num_ops - 1; j > idx; j--) {
+      ResetChunk(*intermediate_chunks_[j], j);
+    }
+  }
+
   /** LIFO of operators still holding buffered output. Invariant: strictly increasing bottom→top. */
   std::vector<idx_t> in_process_operators_;
   bool exhausted_source_{false};

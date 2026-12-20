@@ -121,22 +121,24 @@ struct DecimalCastOperator {
   }
 };
 
-/** @brief Turn a DECIMAL's backing integer back into a real number by dividing out the scale. */
-struct DecimalToFloatCastOp {
-  template <class INPUT_TYPE, class RESULT_TYPE>
-  static auto Operation(INPUT_TYPE input, void *dataptr) -> RESULT_TYPE {
-    auto *data = reinterpret_cast<DecimalCastInput *>(dataptr);
-    if (data->scale_ == 0) {
-      return static_cast<RESULT_TYPE>(input);
-    }
-    if (data->scale_ > 0) {
-      return static_cast<RESULT_TYPE>(static_cast<long double>(input) /
-                                      static_cast<long double>(NumericHelper::POWERS_OF_TEN[data->scale_]));
-    }
-    return static_cast<RESULT_TYPE>(static_cast<long double>(input) *
-                                    static_cast<long double>(NumericHelper::POWERS_OF_TEN[-data->scale_]));
-  }
-};
+/**
+ * @brief Turn a DECIMAL's backing integers back into real numbers by dividing out the scale.
+ *
+ * The divisor is resolved once per vector rather than per row (the per-row form re-read the scale
+ * through a `void *` and could not vectorize), and the division is in `double`: the same formula
+ * DuckDB uses (`double(value) / 10^scale`), so results agree with it bit for bit. A DECIMAL's
+ * scale is never negative, and scale 0 divides by 1.0, which is exact.
+ */
+template <class INPUT_TYPE, class RESULT_TYPE>
+static auto DecimalToFloatingLoop(Vector &source, Vector &result, idx_t count) -> bool {
+  const auto scale = source.GetLogicalType().GetDecimalData().scale_;
+  BUMBLEBEE_ASSERT(scale >= 0 && scale < 40, "a DECIMAL scale lies in [0, 40)");
+  const double divisor = NumericHelper::DOUBLE_POWERS_OF_TEN[scale];
+  UnaryExecution::Execute<INPUT_TYPE, RESULT_TYPE>(source, result, count, [divisor](INPUT_TYPE input) {
+    return static_cast<RESULT_TYPE>(static_cast<double>(input) / divisor);
+  });
+  return true;
+}
 
 template <class SRC, class DST, class OP>
 static auto VectorCastLoop(Vector &source, Vector &result, idx_t count, std::string *error_message) -> bool {
@@ -311,18 +313,10 @@ static auto DecimalCastSwitch(Vector &source, Vector &result, idx_t count, std::
               fmt::format("cast: unsupported DECIMAL backing type {}", LogicalType::NameOf(result.GetType())));
       }
     }
-    case LogicalTypeId::FLOAT: {
-      const auto &decimal_data = source.GetLogicalType().GetDecimalData();
-      DecimalCastInput input(result, decimal_data.width_, decimal_data.scale_);
-      UnaryExecution::GenericExecute<INPUT_TYPE, float, DecimalToFloatCastOp>(source, result, count, &input);
-      return true;
-    }
-    case LogicalTypeId::DOUBLE: {
-      const auto &decimal_data = source.GetLogicalType().GetDecimalData();
-      DecimalCastInput input(result, decimal_data.width_, decimal_data.scale_);
-      UnaryExecution::GenericExecute<INPUT_TYPE, double, DecimalToFloatCastOp>(source, result, count, &input);
-      return true;
-    }
+    case LogicalTypeId::FLOAT:
+      return DecimalToFloatingLoop<INPUT_TYPE, float>(source, result, count);
+    case LogicalTypeId::DOUBLE:
+      return DecimalToFloatingLoop<INPUT_TYPE, double>(source, result, count);
     default:
       throw NotImplementedException(
           fmt::format("cast: cannot cast a DECIMAL to {}", LogicalType::NameOf(result.GetLogicalTypeId())));

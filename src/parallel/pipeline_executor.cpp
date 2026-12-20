@@ -97,6 +97,8 @@ auto PipelineExecutor::Execute(DataChunk &input, DataChunk &result, idx_t initia
   GoToSource(current_idx, initial_idx);
   if (current_idx == initial_idx) {
     current_idx++;
+  } else {
+    ReleaseDownstream(current_idx);  // resuming an operator: its old output is consumed
   }
 
   while (current_idx <= pipeline_.operators_.size()) {
@@ -128,6 +130,7 @@ auto PipelineExecutor::Execute(DataChunk &input, DataChunk &result, idx_t initia
         return OperatorResultType::NEED_MORE_INPUT;
       }
       GoToSource(current_idx, initial_idx);  // resume whoever still owes output
+      ReleaseDownstream(current_idx);
       continue;
     }
     current_idx++;
@@ -168,6 +171,7 @@ void PipelineExecutor::Run() {
       if (exhausted_source_) {
         break;
       }
+      ReleaseDownstream(0);  // the previous source chunk is fully consumed
       ResetChunk(source_chunk, 0);
       if (FetchFromSource(source_chunk) == SourceResultType::FINISHED) {
         exhausted_source_ = true;
