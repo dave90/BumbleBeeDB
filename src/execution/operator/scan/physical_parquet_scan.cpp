@@ -29,6 +29,7 @@
 #include "execution/expressions/in_expression.h"
 #include "execution/expressions/like_expression.h"
 #include "execution/expressions/logic_expression.h"
+#include "execution/sort/top_n_dynamic_filter.h"
 #include "fmt/format.h"
 #include "parallel/pipeline_builder.h"
 #include "storage/parquet/external_schema.h"
@@ -67,6 +68,8 @@ struct ParquetScanGlobalState : GlobalSourceState {
     std::vector<idx_t> expr_columns_;  // every column `expr_` reads
   };
   std::vector<FilterStage> filter_stages_;
+  /** A TopN above shares its running cutoff on this decoded column (see TopNDynamicFilter). */
+  bool dynamic_{false};
 
   auto MaxThreads() -> idx_t override { return std::max<idx_t>(1, morsels_.size()); }
 };
@@ -186,6 +189,12 @@ auto PhysicalParquetScan::GetGlobalSourceState(ClientContext &context, GlobalSin
   // The predicate is split at its top-level ANDs into stages, cheapest first: each stage decodes
   // the columns it newly needs (only for rows still alive) and prunes the reader's row mask, so a
   // selective cheap part spares an expensive part's column most of its decoding.
+  // The TopN's dynamic filter runs before every WHERE part: its column is a cheap integer, and
+  // once the cutoff settles it rejects nearly every row.
+  if (dynamic_filter_ != nullptr && !emit_rids_ && gs->column_ids_[dynamic_filter_->ScanColumn()] != COLUMN_IDENTIFIER_ROW_ID) {
+    gs->dynamic_ = true;
+    gs->filter_columns_.push_back(dynamic_filter_->ScanColumn());
+  }
   if (predicate_ != nullptr && !emit_rids_) {
     std::function<void(const AbstractExpression &, std::vector<idx_t> &)> collect =
         [&](const AbstractExpression &e, std::vector<idx_t> &cols) {
@@ -268,6 +277,86 @@ static void EvaluateFilterStage(ParquetScanLocalState &ls, const ParquetScanGlob
   mask &= pass;
 }
 
+/**
+ * @brief Can row group `group` still hold a row the TopN would keep under `cutoff`? Decided from
+ * the key column's min/max statistics (missing statistics never prune). Under DESC, NULL keys sort
+ * first and always qualify, so a group is prunable only when its statistics prove it has none.
+ */
+static auto RowGroupCanQualify(const TopNDynamicFilter &filter, uint64_t cutoff, ParquetReader &reader, idx_t group)
+    -> bool {
+  const auto &row_group = reader.GetFileMetadata()->row_groups[group];
+  const idx_t col = filter.ScanColumn();  // scan output columns map 1:1 onto file columns
+  if (col >= row_group.columns.size()) {
+    return true;
+  }
+  if (filter.Descending()) {
+    const auto &chunk = row_group.columns[col];
+    const bool no_nulls = chunk.__isset.meta_data && chunk.meta_data.__isset.statistics &&
+                          chunk.meta_data.statistics.__isset.null_count && chunk.meta_data.statistics.null_count == 0;
+    if (!no_nulls) {
+      return true;
+    }
+  }
+  const std::vector<ZonePredicate> bound{ZonePredicate{
+      col, filter.Descending() ? ComparisonType::GreaterThanOrEqual : ComparisonType::LessThanOrEqual,
+      filter.ValueOf(cutoff)}};
+  return RowGroupCanMatch(row_group, reader.return_types_, bound);
+}
+
+/** @brief The row-level dynamic filter: clear the mask bit of every live row whose key codes above
+ * the cutoff (and of NULL keys under ASC, where they sort last). */
+template <class T>
+static void ApplyDynamicFilterTyped(const TopNDynamicFilter &filter, uint64_t cutoff, const VectorData &vd,
+                                    idx_t count, parquet_filter_t &mask) {
+  const auto *data = reinterpret_cast<const T *>(vd.data_);
+  const bool keep_nulls = filter.Descending();
+  for (idx_t i = 0; i < count; i++) {
+    if (!mask[i]) {
+      continue;
+    }
+    const idx_t row = vd.sel_->GetIndex(i);
+    if (vd.validity_ != nullptr && !vd.validity_->RowIsValid(row)) {
+      if (!keep_nulls) {
+        mask.reset(i);
+      }
+      continue;
+    }
+    if (filter.Code(data[row]) > cutoff) {
+      mask.reset(i);
+    }
+  }
+}
+
+static void ApplyDynamicFilter(const TopNDynamicFilter &filter, DataChunk &chunk, idx_t count,
+                               parquet_filter_t &mask) {
+  const auto cutoff = filter.Cutoff();
+  if (cutoff == TopNDynamicFilter::NO_CUTOFF) {
+    return;
+  }
+  VectorData vd;
+  chunk.data_[filter.ScanColumn()].Orrify(count, vd);
+  switch (filter.Type().GetPhysicalType()) {
+    case PhysicalType::TINYINT:
+      return ApplyDynamicFilterTyped<int8_t>(filter, cutoff, vd, count, mask);
+    case PhysicalType::SMALLINT:
+      return ApplyDynamicFilterTyped<int16_t>(filter, cutoff, vd, count, mask);
+    case PhysicalType::INTEGER:
+      return ApplyDynamicFilterTyped<int32_t>(filter, cutoff, vd, count, mask);
+    case PhysicalType::BIGINT:
+      return ApplyDynamicFilterTyped<int64_t>(filter, cutoff, vd, count, mask);
+    case PhysicalType::UTINYINT:
+      return ApplyDynamicFilterTyped<uint8_t>(filter, cutoff, vd, count, mask);
+    case PhysicalType::USMALLINT:
+      return ApplyDynamicFilterTyped<uint16_t>(filter, cutoff, vd, count, mask);
+    case PhysicalType::UINTEGER:
+      return ApplyDynamicFilterTyped<uint32_t>(filter, cutoff, vd, count, mask);
+    case PhysicalType::UBIGINT:
+      return ApplyDynamicFilterTyped<uint64_t>(filter, cutoff, vd, count, mask);
+    default:
+      return;  // unsupported key types never get a dynamic filter
+  }
+}
+
 auto PhysicalParquetScan::GetLocalSourceState(ExecutionContext & /*context*/, GlobalSourceState & /*gstate*/) const
     -> std::unique_ptr<LocalSourceState> {
   return std::make_unique<ParquetScanLocalState>();
@@ -306,12 +395,19 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
       return SourceResultType::FINISHED;  // the morsel space is exhausted
     }
     const auto &morsel = gs.morsels_[morsel_idx];
+    if (gs.dynamic_) {
+      const auto cutoff = dynamic_filter_->Cutoff();
+      if (cutoff != TopNDynamicFilter::NO_CUTOFF &&
+          !RowGroupCanQualify(*dynamic_filter_, cutoff, *gs.readers_[morsel.file_idx_], morsel.group_idx_)) {
+        continue;  // no row of this group can make the TopN any more: never read it
+      }
+    }
     ls.file_idx_ = morsel.file_idx_;
     ls.next_rid_base_ = morsel.file_row_start_;
     ls.batch_idx_ = morsel_idx;  // the serial-order position of every chunk this morsel emits
     ls.state_ = std::make_unique<ParquetReaderScanState>();
     gs.readers_[morsel.file_idx_]->InitializeScan(*ls.state_, gs.column_ids_, {morsel.group_idx_});
-    if (!gs.filter_stages_.empty()) {
+    if (!gs.filter_stages_.empty() || gs.dynamic_) {
       if (ls.filter_execs_.empty()) {
         for (const auto &stage : gs.filter_stages_) {
           ls.filter_execs_.push_back(std::make_unique<ExpressionExecutor>(*stage.expr_));
@@ -321,6 +417,13 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
       }
       ls.state_->filter_columns_ = gs.filter_columns_;
       ls.state_->filter_stages_.clear();
+      if (gs.dynamic_) {
+        const auto *filter = dynamic_filter_.get();
+        ls.state_->filter_stages_.push_back(
+            {{filter->ScanColumn()}, [filter](DataChunk &chunk, idx_t count, parquet_filter_t &mask) {
+               ApplyDynamicFilter(*filter, chunk, count, mask);
+             }});
+      }
       for (idx_t k = 0; k < gs.filter_stages_.size(); k++) {
         const auto *stage = &gs.filter_stages_[k];
         ls.state_->filter_stages_.push_back(
@@ -333,10 +436,12 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
 }
 
 auto PhysicalParquetScan::ParamsToString() const -> std::string {
+  const std::string topn =
+      dynamic_filter_ != nullptr ? fmt::format(", topn_filter=#0.{}", dynamic_filter_->ScanColumn()) : "";
   if (predicate_ != nullptr && !emit_rids_) {
-    return fmt::format("{{ table={}, storage=parquet, filter={} }}", table_name_, predicate_);
+    return fmt::format("{{ table={}, storage=parquet, filter={}{} }}", table_name_, predicate_, topn);
   }
-  return fmt::format("{{ table={}, storage=parquet }}", table_name_);
+  return fmt::format("{{ table={}, storage=parquet{} }}", table_name_, topn);
 }
 
 }  // namespace bumblebee

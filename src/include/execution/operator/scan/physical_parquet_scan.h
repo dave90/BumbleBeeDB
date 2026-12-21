@@ -33,6 +33,8 @@ namespace bumblebee {
  * `(file_index << 32) | row_index_in_file`, which the external write operators resolve back
  * against the same snapshot.
  */
+class TopNDynamicFilter;
+
 class PhysicalParquetScan : public PhysicalOperator {
  public:
   PhysicalParquetScan(SchemaRef output_schema, table_oid_t table_oid, std::string table_name,
@@ -74,6 +76,9 @@ class PhysicalParquetScan : public PhysicalOperator {
   /** Columns some operator above reads (empty = all): only these are decoded; the rest of the
    * full-width output surfaces as constant-NULL vectors nothing reads. */
   std::vector<idx_t> projection_;
+  /** Set by the plan generator when a TopN above reads its first sort key from this scan: the
+   * running cutoff, checked against each row group's statistics and each row's key. */
+  std::shared_ptr<TopNDynamicFilter> dynamic_filter_;
 };
 
 }  // namespace bumblebee

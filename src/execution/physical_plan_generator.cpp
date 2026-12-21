@@ -22,6 +22,7 @@
 #include "execution/operator/aggregate/physical_hash_aggregate.h"
 #include "execution/operator/aggregate/physical_ungrouped_aggregate.h"
 #include "execution/expressions/cast_expression.h"
+#include "execution/expressions/column_value_expression.h"
 #include "execution/operator/filter/physical_filter.h"
 #include "execution/operator/helper/physical_result_collector.h"
 #include "execution/operator/join/physical_grace_hash_join.h"
@@ -52,6 +53,7 @@
 #include "execution/plans/topn_plan.h"
 #include "execution/plans/update_plan.h"
 #include "execution/plans/values_plan.h"
+#include "execution/sort/top_n_dynamic_filter.h"
 
 namespace bumblebee {
 
@@ -356,10 +358,67 @@ auto PhysicalPlanGenerator::CreateLimit(const AbstractPlanNodeRef &plan) -> std:
   return std::make_unique<PhysicalLimit>(plan->output_schema_, limit.GetLimit(), std::move(child));
 }
 
+/**
+ * @brief The parquet scan feeding `op` through streaming operators that pass `column` through
+ * unchanged (projections of a plain column ref, filters), and that column's index in the scan's
+ * output; nullptr when there is no such scan. Every row reaching the TopN then carries exactly the
+ * scan's value of that column, so a cutoff on the TopN's first key is a cutoff on the scan column.
+ */
+static auto FindDynamicFilterScan(PhysicalOperator *op, idx_t column, idx_t &scan_column) -> PhysicalParquetScan * {
+  while (op != nullptr) {
+    if (auto *scan = dynamic_cast<PhysicalParquetScan *>(op); scan != nullptr) {
+      if (scan->emit_rids_) {
+        return nullptr;
+      }
+      scan_column = column;
+      return scan;
+    }
+    if (auto *proj = dynamic_cast<PhysicalProjection *>(op); proj != nullptr) {
+      const auto *ref = column < proj->expressions_.size()
+                            ? dynamic_cast<const ColumnValueExpression *>(proj->expressions_[column].get())
+                            : nullptr;
+      if (ref == nullptr || ref->GetTupleIdx() != 0) {
+        return nullptr;
+      }
+      column = ref->GetColIdx();
+    } else if (dynamic_cast<PhysicalFilter *>(op) == nullptr) {
+      return nullptr;  // anything else may reorder, combine or synthesize the column
+    }
+    if (op->children_.size() != 1) {
+      return nullptr;
+    }
+    op = op->children_[0].get();
+  }
+  return nullptr;
+}
+
 auto PhysicalPlanGenerator::CreateTopN(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator> {
   const auto &topn = dynamic_cast<const TopNPlanNode &>(*plan);
   auto child = CreatePlan(topn.GetChildPlan());
-  return std::make_unique<PhysicalTopN>(plan->output_schema_, topn.GetOrderBy(), topn.GetN(), std::move(child));
+  auto *child_op = child.get();
+  auto op = std::make_unique<PhysicalTopN>(plan->output_schema_, topn.GetOrderBy(), topn.GetN(), std::move(child));
+
+  // Dynamic filter: when the first sort key is an integer column read straight from a parquet
+  // scan in the same pipeline, the TopN shares its running cutoff with that scan, which then
+  // skips row groups and rows that can no longer make the result.
+  if (!op->order_bys_.empty() && op->n_ > 0) {
+    const auto *key = dynamic_cast<const ColumnValueExpression *>(std::get<2>(op->order_bys_[0]).get());
+    idx_t scan_column = 0;
+    PhysicalParquetScan *scan = nullptr;
+    if (key != nullptr && key->GetTupleIdx() == 0) {
+      scan = FindDynamicFilterScan(child_op, key->GetColIdx(), scan_column);
+    }
+    if (scan != nullptr && scan->dynamic_filter_ == nullptr) {
+      const auto &type = scan->output_schema_->GetColumn(scan_column).GetType();
+      if (TopNDynamicFilter::Supports(type) && type == key->GetReturnType().GetType()) {
+        auto filter = std::make_shared<TopNDynamicFilter>(
+            scan_column, type, std::get<0>(op->order_bys_[0]) == OrderByType::DESC);
+        scan->dynamic_filter_ = filter;
+        op->dynamic_filter_ = std::move(filter);
+      }
+    }
+  }
+  return op;
 }
 
 auto PhysicalPlanGenerator::CreateUpdate(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator> {

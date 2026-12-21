@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "execution/expression_executor.h"
+#include "execution/sort/top_n_dynamic_filter.h"
 #include "execution/sort/top_n_heap.h"
 #include "parallel/pipeline.h"
 #include "parallel/pipeline_builder.h"
@@ -74,6 +75,11 @@ auto PhysicalTopN::Sink(ExecutionContext & /*context*/, DataChunk &input, Global
   auto &ls = static_cast<TopNLocalSinkState &>(lstate);
   ls.exec_->Execute(input, ls.key_chunk_);
   ls.heap_->Sink(input, ls.key_chunk_);
+  // Share this task's cutoff with the scan below (a full heap's worst first key bounds the result).
+  uint64_t code = 0;
+  if (dynamic_filter_ != nullptr && ls.heap_->Threshold(code)) {
+    dynamic_filter_->Publish(code);
+  }
   return SinkResultType::NEED_MORE_INPUT;
 }
 

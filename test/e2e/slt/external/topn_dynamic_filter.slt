@@ -1,0 +1,81 @@
+# ORDER BY <integer column> LIMIT n over an external parquet table: the TopN shares its running
+# cutoff with the scan (EXPLAIN (physical) shows `topn_filter=`), which skips row groups and rows
+# that can no longer make the result. Results must be exactly those of a full scan: ties on the
+# first key are broken by the second key (rows equal to the cutoff are kept), NULL keys sort last
+# under ASC (droppable) and first under DESC (always kept), and a WHERE still applies.
+# Each INSERT writes its own part file (one row group), so groups can be pruned by statistics.
+# (At most 4 rows per INSERT: the small-vector build's writer cannot yet write a string column
+# spanning several vectors.)
+# config: threads=4
+
+statement ok
+CREATE TABLE t (k BIGINT, s VARCHAR, v INT) WITH (format='parquet', location='${TMPDIR}');
+
+statement ok
+INSERT INTO t VALUES (300, 'c', 1), (301, 'a', 2), (302, '', 3);
+
+statement ok
+INSERT INTO t VALUES (303, 'b', 4), (304, 'z', 5);
+
+statement ok
+INSERT INTO t VALUES (100, 'z', 6), (100, 'a', 7), (100, 'm', 8);
+
+statement ok
+INSERT INTO t VALUES (101, '', 9), (102, 'b', 10);
+
+statement ok
+INSERT INTO t VALUES (500, 'q', 11), (NULL, 'n1', 12), (501, 'r', 13), (NULL, 'n2', 14);
+
+statement ok
+INSERT INTO t VALUES (200, 'x', 15), (100, 'b', 16), (199, 'y', 17), (201, '', 18);
+
+# Ties at the cutoff (four rows with k = 100) are decided by the second key.
+query
+SELECT k, s FROM t ORDER BY k, s LIMIT 3;
+----
+100 'a'
+100 'b'
+100 'm'
+
+# With a WHERE: the empty strings never qualify.
+query
+SELECT k, s, v FROM t WHERE s <> '' ORDER BY k, s LIMIT 6;
+----
+100 'a' 7
+100 'b' 16
+100 'm' 8
+100 'z' 6
+102 'b' 10
+199 'y' 17
+
+# DESC: NULL keys come first and must never be pruned.
+query
+SELECT k, s FROM t ORDER BY k DESC, s LIMIT 4;
+----
+NULL 'n1'
+NULL 'n2'
+501 'r'
+500 'q'
+
+# ASC never returns a NULL key while enough non-NULL keys exist.
+query
+SELECT k, v FROM t ORDER BY k, v LIMIT 18;
+----
+100 6
+100 7
+100 8
+100 16
+101 9
+102 10
+199 17
+200 15
+201 18
+300 1
+301 2
+302 3
+303 4
+304 5
+500 11
+501 13
+NULL 12
+NULL 14

@@ -75,6 +75,19 @@ class TopNHeap {
   /** @return The number of rows currently held. */
   auto GetSize() const -> idx_t { return heap_.size(); }
 
+  /**
+   * @brief The first sort key's order-code of the current worst kept row, once the heap is full:
+   * a row whose first key codes higher can never enter. False while the heap is not full, the
+   * first key is not an integer, or the worst row's first key is NULL.
+   */
+  auto Threshold(uint64_t &code) const -> bool {
+    if (!prefilter_enabled_ || limit_ == 0 || heap_.size() < limit_ || !heap_.front().first_valid_) {
+      return false;
+    }
+    code = heap_.front().first_code_;
+    return true;
+  }
+
  private:
   /** One kept row: its encoded sort key and its row index into `payload_`. */
   struct TopNEntry {

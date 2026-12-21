@@ -24,6 +24,7 @@
 namespace bumblebee {
 
 class TopNHeap;
+class TopNDynamicFilter;
 
 /**
  * @brief ORDER BY ... LIMIT n collapsed into one operator: a bounded heap keeps only the top n rows.
@@ -71,6 +72,9 @@ class PhysicalTopN : public PhysicalOperator {
   std::vector<OrderBy> order_bys_;
   std::vector<OrderModifiers> modifiers_;
   std::size_t n_;
+  /** When set (by the plan generator), every sink task publishes its heap's cutoff here for the
+   * scan below to skip rows that can no longer qualify. */
+  std::shared_ptr<TopNDynamicFilter> dynamic_filter_;
 };
 
 }  // namespace bumblebee
