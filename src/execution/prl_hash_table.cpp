@@ -97,7 +97,8 @@ void PRLHashTable::Resize(idx_t new_capacity) {
 auto PRLHashTable::AllocateRow(idx_t size) -> data_ptr_t {
   if (blocks_.empty() || block_used_ + size > block_capacity_) {
     block_capacity_ = std::max<idx_t>(BLOCK_SIZE, size);
-    blocks_.push_back(std::make_unique<data_t[]>(block_capacity_));
+    // Not zero-filled: Scatter writes every column slot and the validity prefix of each row.
+    blocks_.push_back(std::unique_ptr<data_t[]>(new data_t[block_capacity_]));
     block_used_ = 0;
   }
   auto row = blocks_.back().get() + block_used_;
@@ -122,12 +123,12 @@ void PRLHashTable::CapDirectory(idx_t max_capacity) {
 auto PRLHashTable::AllocatePartitionRow(idx_t size, idx_t partition) -> data_ptr_t {
   // Blocks start small and double up to BLOCK_SIZE: a low-cardinality aggregate touches only a few
   // rows per partition and must not pay partition_count full-size blocks per task.
-  constexpr idx_t FIRST_PARTITION_BLOCK = 4 * 1024;
+  constexpr idx_t FIRST_PARTITION_BLOCK = 512;
   auto &cur = part_cursors_[partition];
   if (cur.block_ == nullptr || cur.used_ + size > cur.capacity_) {
     const idx_t grown = cur.capacity_ == 0 ? FIRST_PARTITION_BLOCK : std::min<idx_t>(BLOCK_SIZE, cur.capacity_ * 2);
     cur.capacity_ = std::max<idx_t>(grown, size);
-    blocks_.push_back(std::make_unique<data_t[]>(cur.capacity_));
+    blocks_.push_back(std::unique_ptr<data_t[]>(new data_t[cur.capacity_]));
     cur.block_ = blocks_.back().get();
     cur.used_ = 0;
   }
@@ -224,17 +225,18 @@ void PRLHashTable::FindOrCreateGroups(Vector &hashes, DataChunk &groups, Vector 
         data_ptr_t row;
         if (part_cursors_.empty()) {
           row = AllocateRow(sizes[idx]);
+          row_addrs_.push_back(row);
+          row_hashes_.push_back(hash_data[idx]);
         } else {
           const idx_t p = static_cast<idx_t>(hash_data[idx] >> part_shift_) & (part_cursors_.size() - 1);
           row = AllocatePartitionRow(sizes[idx], p);
-          part_rows_[p].push_back(static_cast<uint32_t>(count_));
+          part_rows_[p].addrs_.push_back(row);
+          part_rows_[p].hashes_.push_back(hash_data[idx]);
           dir_count_++;
         }
         entry.hash_ = hash_data[idx];
         entry.row_ = row;
         addr_data[idx] = row;
-        row_addrs_.push_back(row);
-        row_hashes_.push_back(hash_data[idx]);
         count_++;
         empty_sel.SetIndex(n_new++, idx);
         if (new_group_sel != nullptr) {
@@ -475,6 +477,7 @@ auto PRLHashTable::Scan(idx_t offset, DataChunk &result, bool copy_strings) -> i
     return 0;
   }
   const idx_t n = std::min<idx_t>(STANDARD_VECTOR_SIZE, count_ - offset);
+  BUMBLEBEE_ENSURE(part_cursors_.empty(), "PRLHashTable::Scan: a row-partitioned table is read per partition");
   // row_addrs_ is contiguous, so the scan window doubles as the gather's pointer vector.
   Vector rows{LogicalType{LogicalTypeId::UBIGINT}, reinterpret_cast<data_ptr_t>(row_addrs_.data() + offset)};
   for (idx_t c = 0; c < result.ColumnCount(); c++) {

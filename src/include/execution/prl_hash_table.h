@@ -212,19 +212,27 @@ class PRLHashTable {
 
   /**
    * @brief Group mode: write each NEW group's row into the block chain of its hash partition,
-   * `(hash >> shift) & (partition_count - 1)`, and record its row index per partition.
+   * `(hash >> shift) & (partition_count - 1)`, and record its address and hash per partition.
    *
    * The directory still indexes every row, so lookups are unchanged; what changes is that a
    * partition's rows sit together in memory, so a later per-partition merge reads them
-   * sequentially instead of picking every Nth row out of the whole table. Call before any insert.
+   * sequentially instead of picking every Nth row out of the whole table. In this mode the table
+   * keeps no table-wide row list (`Scan`, `RowAddresses` and `RowHashes` are unavailable): each
+   * partition's `PartitionRowSet` is the only one, which saves 16 bytes per row. Call before any insert.
    *
    * @param partition_count Number of partitions (a power of two).
    * @param shift Right shift applied to the hash before masking.
    */
   void PartitionRows(idx_t partition_count, idx_t shift);
 
-  /** @return Partition `p`'s row indices (into `RowAddresses()`/`RowHashes()`), in insertion order. */
-  auto PartitionRowIndices(idx_t p) -> std::vector<uint32_t> & { return part_rows_[p]; }
+  /** One partition's rows (partitioned-rows mode): addresses and key hashes, parallel, in insertion order. */
+  struct PartitionRowSet {
+    std::vector<data_ptr_t> addrs_;
+    std::vector<hash_t> hashes_;
+  };
+
+  /** @return Partition `p`'s rows; the caller may move them out once it is done inserting. */
+  auto PartitionRowsOf(idx_t p) -> PartitionRowSet & { return part_rows_[p]; }
 
   /**
    * @brief Group mode: never grow the directory past `max_capacity` slots (rounded up to a power of
@@ -283,7 +291,7 @@ class PRLHashTable {
     idx_t capacity_{0};
   };
   std::vector<PartitionCursor> part_cursors_;
-  std::vector<std::vector<uint32_t>> part_rows_;
+  std::vector<PartitionRowSet> part_rows_;
   idx_t part_shift_{0};
   /** CapDirectory: the directory's slot cap (0 = uncapped) and how many slots are occupied now. */
   idx_t dir_cap_{0};

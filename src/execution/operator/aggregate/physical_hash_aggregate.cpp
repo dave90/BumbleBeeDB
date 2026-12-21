@@ -12,6 +12,7 @@
 
 #include "execution/operator/aggregate/physical_hash_aggregate.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <memory>
@@ -36,10 +37,18 @@ namespace bumblebee {
 /**
  * How many hash partitions the merge boundary uses. Each sink task writes its group rows into these
  * partitions as it creates them; Combine publishes them (one small mutex per partition), and each
- * source task then builds and emits one whole partition independently: the merge of a
- * high-cardinality GROUP BY parallelizes instead of serializing behind one mutex. A power of two.
+ * source task then builds and emits whole partitions independently: the merge of a high-cardinality
+ * GROUP BY parallelizes instead of serializing behind one mutex. 256 keeps one partition's final
+ * table near cache size on ~100M-group aggregates (32 measured ~1.3x slower merges there). A power
+ * of two; kPartitionShift must match.
  */
-constexpr idx_t kMergePartitions = 32;
+constexpr idx_t kMergePartitions = 256;
+
+/**
+ * Rows a source task gathers (by claiming consecutive partitions) before it builds a table: with
+ * 256 partitions a small aggregate would otherwise pay 256 tiny merge tables and output chunks.
+ */
+constexpr idx_t kMinMergeRowsPerTask = idx_t{1} << 15;
 
 /**
  * Default directory slot cap of a sink task's table (16-byte slots: 2 MiB) — small enough to stay
@@ -49,7 +58,7 @@ constexpr idx_t kSinkDirectoryCap = idx_t{1} << 17;
 
 /** The partition of a group hash. The TOP bits: the table directory indexes with the low bits, so
  * partition and bucket choice stay independent. */
-constexpr idx_t kPartitionShift = 59;  // 64 - log2(kMergePartitions)
+constexpr idx_t kPartitionShift = 56;  // 64 - log2(kMergePartitions)
 static_assert((kMergePartitions << kPartitionShift) == 0, "the partition bits are the hash's top bits");
 static auto PartitionOf(hash_t hash) -> idx_t {
   return static_cast<idx_t>(hash >> kPartitionShift) & (kMergePartitions - 1);
@@ -347,13 +356,13 @@ struct HashAggGlobalSinkState : GlobalSinkState {
   struct MergePartition {
     std::mutex mu_;
     /**
-     * One sink table's rows that hash to this partition, by row index. The table is
+     * One sink table's rows that hash to this partition (their addresses and hashes). The table is
      * shared by all 32 partitions' slices and freed when the last of them has been merged: Combine
      * moves no row and copies no string, it only sorts row indices by partition.
      */
     struct Slice {
       std::shared_ptr<GroupedAggState> table_;
-      std::vector<uint32_t> rows_;
+      PRLHashTable::PartitionRowSet rows_;
     };
     std::vector<Slice> slices_;
   };
@@ -522,10 +531,9 @@ void PhysicalHashAggregate::Combine(ExecutionContext & /*context*/, GlobalSinkSt
   }
   std::shared_ptr<GroupedAggState> table(std::move(ls.state_));
   BUMBLEBEE_ASSERT(table->ht_.IsRowPartitioned(), "a sink table writes its rows by partition");
-  BUMBLEBEE_ASSERT(table->ht_.Count() <= UINT32_MAX, "a sink table's row indices fit 32 bits");
   for (idx_t p = 0; p < kMergePartitions; p++) {
-    auto &rows = table->ht_.PartitionRowIndices(p);
-    if (rows.empty()) {
+    auto &rows = table->ht_.PartitionRowsOf(p);
+    if (rows.addrs_.empty()) {
       continue;
     }
     auto &part = gs.partitions_[p];
@@ -553,21 +561,36 @@ auto PhysicalHashAggregate::GetLocalSourceState(ExecutionContext & /*context*/, 
   return std::make_unique<HashAggLocalSourceState>();
 }
 
+/** @brief How many rows (from every sink task, duplicates included) a merge partition holds. */
+static auto PartitionRowCount(const HashAggGlobalSinkState::MergePartition &part) -> idx_t {
+  idx_t rows = 0;
+  for (const auto &slice : part.slices_) {
+    rows += slice.rows_.addrs_.size();
+  }
+  return rows;
+}
+
 /**
- * @brief Merge a partition's slices (its share of every unpartitioned sink table) into `table`.
+ * @brief Merge the slices of `parts` (their share of every sink table) into `table`.
  *
- * The rows are read where they are: their addresses and stored hashes are gathered by index, the
- * key columns are referenced in place (strings point into the sink table's rows, which stay alive
- * until the slice is released), and the stored hashes are reused. Each slice drops its share of
- * the sink table as soon as it is merged, so the last partition to finish frees it.
+ * The rows are read where they are: the key columns are referenced in place (strings point into the
+ * sink tables' rows, which stay alive until their slices are released) and the stored hashes are
+ * reused. Batches are filled across slices — with many partitions one sink task's slice is often
+ * only a few hundred rows, and merging slice by slice would run the lookup on tiny batches. (All
+ * sink tables share one row layout, so one gather serves rows from any of them. The exception is a
+ * string MIN/MAX: its state indexes the source table's own side store, so then a batch never mixes
+ * slices.) A slice drops its share of its sink table once all its rows are merged, so the last
+ * partition to finish frees the table.
  */
-static void MergeSlices(HashAggGlobalSinkState::MergePartition &part, GroupedAggState &table, idx_t num_groups,
-                        const std::vector<AggregationType> &agg_types, const std::vector<char> &str_flags,
-                        const std::vector<LogicalType> &row_val_types) {
+static void MergeSlices(const std::vector<HashAggGlobalSinkState::MergePartition *> &parts, GroupedAggState &table,
+                        idx_t num_groups, const std::vector<AggregationType> &agg_types,
+                        const std::vector<char> &str_flags, const std::vector<LogicalType> &row_val_types) {
   std::vector<LogicalType> transport_vals;
   transport_vals.reserve(agg_types.size());
+  bool has_string_state = false;
   for (idx_t a = 0; a < agg_types.size(); a++) {
     transport_vals.push_back(str_flags[a] ? LogicalType(LogicalTypeId::STRING) : row_val_types[a]);
+    has_string_state = has_string_state || str_flags[a] != 0;
   }
   DataChunk scan_chunk;
   scan_chunk.Initialize(table.ht_.GetTypes());
@@ -577,33 +600,66 @@ static void MergeSlices(HashAggGlobalSinkState::MergePartition &part, GroupedAgg
                                              transport_vals));
   Vector rows{LogicalType{LogicalTypeId::UBIGINT}, STANDARD_VECTOR_SIZE};
   Vector hashes{LogicalType{LogicalTypeId::UBIGINT}, STANDARD_VECTOR_SIZE};
-  auto *row_ptrs = FlatVector::GetData<data_ptr_t>(rows);
-  auto *hash_data = FlatVector::GetData<hash_t>(hashes);
-  for (auto &slice : part.slices_) {
-    const auto &src = *slice.table_;
-    const auto &layout = src.ht_.GetLayout();
-    const auto &src_addrs = src.ht_.RowAddresses();
-    const auto &src_hashes = src.ht_.RowHashes();
-    for (idx_t start = 0; start < slice.rows_.size(); start += STANDARD_VECTOR_SIZE) {
-      const idx_t n = std::min<idx_t>(STANDARD_VECTOR_SIZE, slice.rows_.size() - start);
-      for (idx_t i = 0; i < n; i++) {
-        const auto r = slice.rows_[start + i];
-        row_ptrs[i] = src_addrs[r];
-        hash_data[i] = src_hashes[r];
-      }
-      scan_chunk.Reset();
-      for (idx_t c = 0; c < scan_chunk.ColumnCount(); c++) {
-        RowOperations::FullScanColumn(layout, rows, scan_chunk.data_[c], n, c, /*copy_strings=*/false);
-      }
-      scan_chunk.SetCardinality(n);
-      BuildTransportChunk(src, num_groups, scan_chunk, transport_chunk);
-      table.MergeChunk(transport_chunk, &hashes);
+  auto *row_buf = FlatVector::GetData<data_ptr_t>(rows);
+  auto *hash_buf = FlatVector::GetData<hash_t>(hashes);
+
+  // Every slice to merge, in order; `released` marks the prefix whose rows are all merged.
+  std::vector<HashAggGlobalSinkState::MergePartition::Slice *> slices;
+  for (auto *part : parts) {
+    for (auto &slice : part->slices_) {
+      slices.push_back(&slice);
     }
-    slice.table_.reset();
-    slice.rows_ = {};
   }
-  part.slices_.clear();
-  part.slices_.shrink_to_fit();
+  idx_t released = 0;
+  auto release_before = [&](idx_t end) {
+    for (; released < end; released++) {
+      slices[released]->table_.reset();
+      slices[released]->rows_ = {};
+    }
+  };
+  idx_t fill = 0;
+  const GroupedAggState *batch_source = nullptr;  // the batch's source table (any, if no string state)
+  auto flush = [&]() {
+    if (fill == 0) {
+      return;
+    }
+    scan_chunk.Reset();
+    for (idx_t c = 0; c < scan_chunk.ColumnCount(); c++) {
+      RowOperations::FullScanColumn(batch_source->ht_.GetLayout(), rows, scan_chunk.data_[c], fill, c,
+                                    /*copy_strings=*/false);
+    }
+    scan_chunk.SetCardinality(fill);
+    BuildTransportChunk(*batch_source, num_groups, scan_chunk, transport_chunk);
+    table.MergeChunk(transport_chunk, &hashes);
+    fill = 0;
+  };
+
+  for (idx_t si = 0; si < slices.size(); si++) {
+    auto &slice = *slices[si];
+    if (has_string_state && batch_source != slice.table_.get()) {
+      flush();  // string state is per source table: never mix two in one batch
+    }
+    batch_source = slice.table_.get();
+    const auto &src_addrs = slice.rows_.addrs_;
+    const auto &src_hashes = slice.rows_.hashes_;
+    for (idx_t start = 0; start < src_addrs.size();) {
+      const idx_t take = std::min<idx_t>(STANDARD_VECTOR_SIZE - fill, src_addrs.size() - start);
+      std::copy_n(src_addrs.data() + start, take, row_buf + fill);
+      std::copy_n(src_hashes.data() + start, take, hash_buf + fill);
+      fill += take;
+      start += take;
+      if (fill == STANDARD_VECTOR_SIZE) {
+        flush();
+        release_before(si);  // every earlier slice is fully merged now
+      }
+    }
+  }
+  flush();
+  release_before(slices.size());
+  for (auto *part : parts) {
+    part->slices_.clear();
+    part->slices_.shrink_to_fit();
+  }
 }
 
 /**
@@ -615,23 +671,24 @@ static void MergeSlices(HashAggGlobalSinkState::MergePartition &part, GroupedAgg
  * merge work that runs in parallel. Each sink table is freed as soon as its last slice is merged,
  * so a large aggregation does not hold the sink tables and the final tables to peak.
  */
-static auto BuildPartitionTable(HashAggGlobalSinkState::MergePartition &part,
+static auto BuildPartitionTable(const std::vector<HashAggGlobalSinkState::MergePartition *> &parts,
                                 const std::vector<LogicalType> &group_types,
                                 const std::vector<AggregationType> &agg_types, const std::vector<char> &str_flags,
                                 const std::vector<LogicalType> &row_val_types) -> std::unique_ptr<GroupedAggState> {
-  // The partition's rows (from every sink task) bound its group count, so the directory can be
+  // The partitions' rows (from every sink task) bound their group count, so the directory can be
   // sized once — a high-cardinality partition (millions of mostly-unique groups) would otherwise
   // pay a dozen grow-and-rehash passes on the way up from the default capacity.
   idx_t total_rows = 0;
-  for (const auto &slice : part.slices_) {
-    total_rows += slice.rows_.size();
+  for (const auto *part : parts) {
+    total_rows += PartitionRowCount(*part);
   }
   idx_t capacity = PRLHashTable::INITIAL_CAPACITY;
   while (static_cast<double>(capacity) * PRLHashTable::LOAD_FACTOR <= static_cast<double>(total_rows)) {
     capacity <<= 1;
   }
   auto table = std::make_unique<GroupedAggState>(group_types, agg_types, str_flags, row_val_types, capacity);
-  MergeSlices(part, *table, group_types.size(), agg_types, str_flags, row_val_types);
+  // Partitions never share a group, so several can be merged into one table exactly as one is.
+  MergeSlices(parts, *table, group_types.size(), agg_types, str_flags, row_val_types);
   return table;
 }
 
@@ -706,15 +763,25 @@ auto PhysicalHashAggregate::GetData(ExecutionContext & /*context*/, DataChunk &o
   while (true) {
     // No partition in hand: claim the next non-empty one and build its table.
     if (ls.table_ == nullptr) {
-      const idx_t p = src.next_partition_.fetch_add(1, std::memory_order_relaxed);
-      if (p >= kMergePartitions) {
+      // Claim partitions until this task holds enough rows to be worth a table of its own: a small or
+      // low-cardinality aggregate then runs a handful of merge tasks instead of one per partition.
+      std::vector<HashAggGlobalSinkState::MergePartition *> claimed;
+      idx_t claimed_rows = 0;
+      while (claimed_rows < kMinMergeRowsPerTask) {
+        const idx_t p = src.next_partition_.fetch_add(1, std::memory_order_relaxed);
+        if (p >= kMergePartitions) {
+          break;
+        }
+        auto &part = sink.partitions_[p];
+        if (!part.slices_.empty()) {
+          claimed.push_back(&part);
+          claimed_rows += PartitionRowCount(part);
+        }
+      }
+      if (claimed.empty()) {
         return SourceResultType::FINISHED;
       }
-      auto &part = sink.partitions_[p];
-      if (part.slices_.empty()) {
-        continue;
-      }
-      ls.table_ = BuildPartitionTable(part, sink.group_types_, agg_types_, sink.str_flags_, sink.row_val_types_);
+      ls.table_ = BuildPartitionTable(claimed, sink.group_types_, agg_types_, sink.str_flags_, sink.row_val_types_);
       ls.scan_offset_ = 0;
     }
 
