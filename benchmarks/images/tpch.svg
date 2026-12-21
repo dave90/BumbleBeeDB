@@ -1,49 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="886" height="350" viewBox="0 0 886 350" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
-<rect width="886" height="350" fill="#ffffff" rx="8"/>
-<text x="70" y="28" font-size="17" font-weight="600" fill="#1f2937">TPC-H: BumbleBeeDB vs DuckDB</text>
-<text x="70" y="48" font-size="12" fill="#6b7280">30M-row lineitem (~SF5) · best wall time per query · geomean 1.56</text>
-<rect x="626" y="18" width="12" height="12" fill="#5b6b82" rx="2"/><text x="644" y="28" font-size="12" fill="#1f2937">DuckDB</text>
-<rect x="726" y="18" width="12" height="12" fill="#f5a524" rx="2"/><text x="744" y="28" font-size="12" fill="#1f2937">BumbleBeeDB</text>
-<line x1="70" x2="866" y1="300.0" y2="300.0" stroke="#e5e7eb"/>
-<text x="62" y="304.0" font-size="11" fill="#6b7280" text-anchor="end">0.01 s</text>
-<line x1="70" x2="866" y1="260.9" y2="260.9" stroke="#e5e7eb"/>
-<text x="62" y="264.9" font-size="11" fill="#6b7280" text-anchor="end">0.02 s</text>
-<line x1="70" x2="866" y1="209.2" y2="209.2" stroke="#e5e7eb"/>
-<text x="62" y="213.2" font-size="11" fill="#6b7280" text-anchor="end">0.05 s</text>
-<line x1="70" x2="866" y1="170.1" y2="170.1" stroke="#e5e7eb"/>
-<text x="62" y="174.1" font-size="11" fill="#6b7280" text-anchor="end">0.1 s</text>
-<line x1="70" x2="866" y1="131.0" y2="131.0" stroke="#e5e7eb"/>
-<text x="62" y="135.0" font-size="11" fill="#6b7280" text-anchor="end">0.2 s</text>
-<line x1="70" x2="866" y1="79.3" y2="79.3" stroke="#e5e7eb"/>
-<text x="62" y="83.3" font-size="11" fill="#6b7280" text-anchor="end">0.5 s</text>
-<text x="18" y="189.0" font-size="11" fill="#6b7280" transform="rotate(-90 18 189.0)" text-anchor="middle">time (s, log scale)</text>
-<rect x="80.0" y="137.9" width="34.0" height="162.1" fill="#5b6b82" rx="1.5"><title>q01 DuckDB: 0.177 s</title></rect>
-<rect x="115.0" y="104.5" width="34.0" height="195.5" fill="#f5a524" rx="1.5"><title>q01 BumbleBeeDB: 0.320 s</title></rect>
-<text x="115.0" y="316" font-size="11" fill="#1f2937" text-anchor="middle">q01</text>
-<rect x="164.0" y="208.1" width="34.0" height="91.9" fill="#5b6b82" rx="1.5"><title>q02 DuckDB: 0.051 s</title></rect>
-<rect x="199.0" y="195.3" width="34.0" height="104.7" fill="#f5a524" rx="1.5"><title>q02 BumbleBeeDB: 0.064 s</title></rect>
-<text x="199.0" y="316" font-size="11" fill="#1f2937" text-anchor="middle">q02</text>
-<rect x="248.0" y="143.6" width="34.0" height="156.4" fill="#5b6b82" rx="1.5"><title>q03 DuckDB: 0.160 s</title></rect>
-<rect x="283.0" y="132.2" width="34.0" height="167.8" fill="#f5a524" rx="1.5"><title>q03 BumbleBeeDB: 0.196 s</title></rect>
-<text x="283.0" y="316" font-size="11" fill="#1f2937" text-anchor="middle">q03</text>
-<rect x="332.0" y="166.3" width="34.0" height="133.7" fill="#5b6b82" rx="1.5"><title>q04 DuckDB: 0.107 s</title></rect>
-<rect x="367.0" y="137.9" width="34.0" height="162.1" fill="#f5a524" rx="1.5"><title>q04 BumbleBeeDB: 0.177 s</title></rect>
-<text x="367.0" y="316" font-size="11" fill="#1f2937" text-anchor="middle">q04</text>
-<rect x="416.0" y="141.9" width="34.0" height="158.1" fill="#5b6b82" rx="1.5"><title>q05 DuckDB: 0.165 s</title></rect>
-<rect x="451.0" y="111.6" width="34.0" height="188.4" fill="#f5a524" rx="1.5"><title>q05 BumbleBeeDB: 0.282 s</title></rect>
-<text x="451.0" y="316" font-size="11" fill="#1f2937" text-anchor="middle">q05</text>
-<rect x="500.0" y="125.6" width="34.0" height="174.4" fill="#5b6b82" rx="1.5"><title>q10 DuckDB: 0.220 s</title></rect>
-<rect x="535.0" y="118.9" width="34.0" height="181.1" fill="#f5a524" rx="1.5"><title>q10 BumbleBeeDB: 0.248 s</title></rect>
-<text x="535.0" y="316" font-size="11" fill="#1f2937" text-anchor="middle">q10</text>
-<rect x="584.0" y="146.5" width="34.0" height="153.5" fill="#5b6b82" rx="1.5"><title>q15 DuckDB: 0.152 s</title></rect>
-<rect x="619.0" y="119.1" width="34.0" height="180.9" fill="#f5a524" rx="1.5"><title>q15 BumbleBeeDB: 0.247 s</title></rect>
-<text x="619.0" y="316" font-size="11" fill="#1f2937" text-anchor="middle">q15</text>
-<rect x="668.0" y="158.0" width="34.0" height="142.0" fill="#5b6b82" rx="1.5"><title>q17 DuckDB: 0.124 s</title></rect>
-<rect x="703.0" y="116.7" width="34.0" height="183.3" fill="#f5a524" rx="1.5"><title>q17 BumbleBeeDB: 0.258 s</title></rect>
-<text x="703.0" y="316" font-size="11" fill="#1f2937" text-anchor="middle">q17</text>
-<rect x="752.0" y="149.9" width="34.0" height="150.1" fill="#5b6b82" rx="1.5"><title>mq07 DuckDB: 0.143 s</title></rect>
-<rect x="787.0" y="115.6" width="34.0" height="184.4" fill="#f5a524" rx="1.5"><title>mq07 BumbleBeeDB: 0.263 s</title></rect>
-<text x="787.0" y="316" font-size="11" fill="#1f2937" text-anchor="middle">mq07</text>
-<line x1="70" x2="866" y1="300" y2="300" stroke="#6b7280"/>
-<text x="70" y="338" font-size="11" fill="#6b7280">Lower bars are better.</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="462" viewBox="0 0 760 462" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<rect width="760" height="462" fill="#ffffff" rx="8"/>
+<text x="20" y="30" font-size="17" font-weight="600" fill="#191919">TPC-H: BumbleBeeDB vs DuckDB</text>
+<text x="20" y="50" font-size="12" fill="#666666">30M-row lineitem (~SF5) · best wall time per query · geomean 1.56</text>
+<rect x="20" y="64" width="12" height="12" fill="#257de0" rx="2"/><text x="38" y="74" font-size="12" fill="#191919">DuckDB</text>
+<rect x="110" y="64" width="12" height="12" fill="#f47230" rx="2"/><text x="128" y="74" font-size="12" fill="#191919">BumbleBeeDB</text>
+<text x="740" y="74" font-size="11" fill="#666666" text-anchor="end">ratio</text>
+<line x1="110.0" x2="110.0" y1="88" y2="398" stroke="#e7e7e7"/>
+<text x="110.0" y="414" font-size="11" fill="#666666" text-anchor="middle">0.01 s</text>
+<line x1="209.2" x2="209.2" y1="88" y2="398" stroke="#e7e7e7"/>
+<text x="209.2" y="414" font-size="11" fill="#666666" text-anchor="middle">0.02 s</text>
+<line x1="340.4" x2="340.4" y1="88" y2="398" stroke="#e7e7e7"/>
+<text x="340.4" y="414" font-size="11" fill="#666666" text-anchor="middle">0.05 s</text>
+<line x1="439.6" x2="439.6" y1="88" y2="398" stroke="#e7e7e7"/>
+<text x="439.6" y="414" font-size="11" fill="#666666" text-anchor="middle">0.1 s</text>
+<line x1="538.8" x2="538.8" y1="88" y2="398" stroke="#e7e7e7"/>
+<text x="538.8" y="414" font-size="11" fill="#666666" text-anchor="middle">0.2 s</text>
+<line x1="670.0" x2="670.0" y1="88" y2="398" stroke="#e7e7e7"/>
+<text x="670.0" y="414" font-size="11" fill="#666666" text-anchor="middle">0.5 s</text>
+<text x="390.0" y="432" font-size="11" fill="#666666" text-anchor="middle">time (s, log scale)</text>
+<text x="100" y="112.0" font-size="12" fill="#191919" text-anchor="end">q01</text>
+<path d="M110.0,97.0 H517.3 A4,4 0 0 1 521.3,101.0 V104.0 A4,4 0 0 1 517.3,108.0 H110.0 Z" fill="#257de0"><title>q01 DuckDB: 0.177 s</title></path>
+<path d="M110.0,110.0 H602.1 A4,4 0 0 1 606.1,114.0 V117.0 A4,4 0 0 1 602.1,121.0 H110.0 Z" fill="#f47230"><title>q01 BumbleBeeDB: 0.320 s</title></path>
+<text x="740" y="112.0" font-size="12" fill="#191919" text-anchor="end">1.81x</text>
+<text x="100" y="146.0" font-size="12" fill="#191919" text-anchor="end">q02</text>
+<path d="M110.0,131.0 H339.2 A4,4 0 0 1 343.2,135.0 V138.0 A4,4 0 0 1 339.2,142.0 H110.0 Z" fill="#257de0"><title>q02 DuckDB: 0.051 s</title></path>
+<path d="M110.0,144.0 H371.7 A4,4 0 0 1 375.7,148.0 V151.0 A4,4 0 0 1 371.7,155.0 H110.0 Z" fill="#f47230"><title>q02 BumbleBeeDB: 0.064 s</title></path>
+<text x="740" y="146.0" font-size="12" fill="#191919" text-anchor="end">1.25x</text>
+<text x="100" y="180.0" font-size="12" fill="#191919" text-anchor="end">q03</text>
+<path d="M110.0,165.0 H502.9 A4,4 0 0 1 506.9,169.0 V172.0 A4,4 0 0 1 502.9,176.0 H110.0 Z" fill="#257de0"><title>q03 DuckDB: 0.160 s</title></path>
+<path d="M110.0,178.0 H531.9 A4,4 0 0 1 535.9,182.0 V185.0 A4,4 0 0 1 531.9,189.0 H110.0 Z" fill="#f47230"><title>q03 BumbleBeeDB: 0.196 s</title></path>
+<text x="740" y="180.0" font-size="12" fill="#191919" text-anchor="end">1.23x</text>
+<text x="100" y="214.0" font-size="12" fill="#191919" text-anchor="end">q04</text>
+<path d="M110.0,199.0 H445.3 A4,4 0 0 1 449.3,203.0 V206.0 A4,4 0 0 1 445.3,210.0 H110.0 Z" fill="#257de0"><title>q04 DuckDB: 0.107 s</title></path>
+<path d="M110.0,212.0 H517.3 A4,4 0 0 1 521.3,216.0 V219.0 A4,4 0 0 1 517.3,223.0 H110.0 Z" fill="#f47230"><title>q04 BumbleBeeDB: 0.177 s</title></path>
+<text x="740" y="214.0" font-size="12" fill="#191919" text-anchor="end">1.65x</text>
+<text x="100" y="248.0" font-size="12" fill="#191919" text-anchor="end">q05</text>
+<path d="M110.0,233.0 H507.3 A4,4 0 0 1 511.3,237.0 V240.0 A4,4 0 0 1 507.3,244.0 H110.0 Z" fill="#257de0"><title>q05 DuckDB: 0.165 s</title></path>
+<path d="M110.0,246.0 H584.0 A4,4 0 0 1 588.0,250.0 V253.0 A4,4 0 0 1 584.0,257.0 H110.0 Z" fill="#f47230"><title>q05 BumbleBeeDB: 0.282 s</title></path>
+<text x="740" y="248.0" font-size="12" fill="#191919" text-anchor="end">1.71x</text>
+<text x="100" y="282.0" font-size="12" fill="#191919" text-anchor="end">q10</text>
+<path d="M110.0,267.0 H548.5 A4,4 0 0 1 552.5,271.0 V274.0 A4,4 0 0 1 548.5,278.0 H110.0 Z" fill="#257de0"><title>q10 DuckDB: 0.220 s</title></path>
+<path d="M110.0,280.0 H565.6 A4,4 0 0 1 569.6,284.0 V287.0 A4,4 0 0 1 565.6,291.0 H110.0 Z" fill="#f47230"><title>q10 BumbleBeeDB: 0.248 s</title></path>
+<text x="740" y="282.0" font-size="12" fill="#191919" text-anchor="end">1.13x</text>
+<text x="100" y="316.0" font-size="12" fill="#191919" text-anchor="end">q15</text>
+<path d="M110.0,301.0 H495.5 A4,4 0 0 1 499.5,305.0 V308.0 A4,4 0 0 1 495.5,312.0 H110.0 Z" fill="#257de0"><title>q15 DuckDB: 0.152 s</title></path>
+<path d="M110.0,314.0 H565.0 A4,4 0 0 1 569.0,318.0 V321.0 A4,4 0 0 1 565.0,325.0 H110.0 Z" fill="#f47230"><title>q15 BumbleBeeDB: 0.247 s</title></path>
+<text x="740" y="316.0" font-size="12" fill="#191919" text-anchor="end">1.62x</text>
+<text x="100" y="350.0" font-size="12" fill="#191919" text-anchor="end">q17</text>
+<path d="M110.0,335.0 H466.4 A4,4 0 0 1 470.4,339.0 V342.0 A4,4 0 0 1 466.4,346.0 H110.0 Z" fill="#257de0"><title>q17 DuckDB: 0.124 s</title></path>
+<path d="M110.0,348.0 H571.3 A4,4 0 0 1 575.3,352.0 V355.0 A4,4 0 0 1 571.3,359.0 H110.0 Z" fill="#f47230"><title>q17 BumbleBeeDB: 0.258 s</title></path>
+<text x="740" y="350.0" font-size="12" fill="#191919" text-anchor="end">2.08x</text>
+<text x="100" y="384.0" font-size="12" fill="#191919" text-anchor="end">mq07</text>
+<path d="M110.0,369.0 H486.8 A4,4 0 0 1 490.8,373.0 V376.0 A4,4 0 0 1 486.8,380.0 H110.0 Z" fill="#257de0"><title>mq07 DuckDB: 0.143 s</title></path>
+<path d="M110.0,382.0 H574.0 A4,4 0 0 1 578.0,386.0 V389.0 A4,4 0 0 1 574.0,393.0 H110.0 Z" fill="#f47230"><title>mq07 BumbleBeeDB: 0.263 s</title></path>
+<text x="740" y="384.0" font-size="12" fill="#191919" text-anchor="end">1.84x</text>
+<line x1="110" x2="110" y1="88" y2="398" stroke="#9c9c9c"/>
+<text x="20" y="448" font-size="11" fill="#666666">Shorter bars are better; ratio = BumbleBeeDB ÷ DuckDB.</text>
 </svg>
