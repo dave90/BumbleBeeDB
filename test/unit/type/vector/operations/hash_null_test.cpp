@@ -38,7 +38,7 @@ class HashNullTest : public NullTestBase {
     return *ConstantVector::GetData<hash_t>(out);
   }
 
-  static auto CombineScalar(hash_t a, hash_t b) -> hash_t { return (a * UINT64_C(0xbf58476d1ce4e5b9)) ^ b; }
+  static auto CombineScalar(hash_t a, hash_t b) -> hash_t { return Mix64((a * UINT64_C(0xbf58476d1ce4e5b9)) ^ b); }
 };
 
 // Every NULL row hashes to the same sentinel, and non-null rows hash to their value.

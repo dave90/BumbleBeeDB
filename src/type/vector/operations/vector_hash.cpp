@@ -74,8 +74,15 @@ static inline void TemplatedLoopHash(Vector &input, Vector &result, const Select
  * The multiply scrambles the accumulated hash before the XOR, so that combining the same
  * two column hashes in a different order — or hashing (a, b) versus (b, a) — does not
  * collide, which a bare XOR would.
+ *
+ * The final mix is what keeps the LOW bits usable, and those pick the hash table slot. A multiply
+ * only carries information upwards, so without it bit k of the result depends on bits 0..k of the
+ * keys alone, and keys derived from one another cancel out: for (x, x - 1, x - 2, x - 3) the lowest
+ * bit was always 0, and the slots actually used were a small fraction of the table.
  */
-static inline auto CombineHashScalar(hash_t a, hash_t b) -> hash_t { return (a * UINT64_C(0xbf58476d1ce4e5b9)) ^ b; }
+static inline auto CombineHashScalar(hash_t a, hash_t b) -> hash_t {
+  return Mix64((a * UINT64_C(0xbf58476d1ce4e5b9)) ^ b);
+}
 
 /**
  * @brief Hash one row of any vector, recursing into a LIST / ARRAY element by element.

@@ -82,7 +82,7 @@ TEST_F(VectorOperationsHashTest, CombineHashWithFlatVectors) {
   for (idx_t i = 0; i < TEST_COUNT; ++i) {
     auto h1 = bumblebee::Hash<int32_t>(input_data[i]);
     auto h2 = bumblebee::Hash<int32_t>(extra_data[i]);
-    ASSERT_EQ(hash_data[i], (h1 * UINT64_C(0xbf58476d1ce4e5b9)) ^ h2);
+    ASSERT_EQ(hash_data[i], Mix64((h1 * UINT64_C(0xbf58476d1ce4e5b9)) ^ h2));
   }
 }
 
@@ -125,7 +125,7 @@ TEST(VectorOperationsHashConstantTest, CombineHashFlattensAConstantAccumulator) 
   auto *hash_data = FlatVector::GetData<hash_t>(hashes);
   auto constant_hash = bumblebee::Hash<int32_t>(7);
   for (idx_t i = 0; i < count; ++i) {
-    auto expected = (constant_hash * UINT64_C(0xbf58476d1ce4e5b9)) ^ bumblebee::Hash<int32_t>(flat_data[i]);
+    auto expected = Mix64((constant_hash * UINT64_C(0xbf58476d1ce4e5b9)) ^ bumblebee::Hash<int32_t>(flat_data[i]));
     EXPECT_EQ(hash_data[i], expected) << "row " << i;
   }
 }
@@ -196,12 +196,40 @@ TEST_F(VectorOperationsHashTest, CombineHashWithSelection) {
 
   for (idx_t i = 0; i < TEST_COUNT; ++i) {
     if (i == 3 || i == 1) {
-      auto expected = (before[i] * UINT64_C(0xbf58476d1ce4e5b9)) ^ bumblebee::Hash<int32_t>(extra_data[i]);
+      auto expected = Mix64((before[i] * UINT64_C(0xbf58476d1ce4e5b9)) ^ bumblebee::Hash<int32_t>(extra_data[i]));
       EXPECT_EQ(hash_data[i], expected) << "selected row " << i;
     } else {
       EXPECT_EQ(hash_data[i], before[i]) << "untouched row " << i;
     }
   }
+}
+
+// Keys computed from one another — GROUP BY x, x - 1, x - 2, x - 3 — must still spread over the
+// low bits of the combined hash, which pick the hash table slot. They used to cancel out there
+// (the lowest bit was always 0), piling many groups onto few slots.
+TEST(VectorOperationsHashConstantTest, CombineHashOfDerivedKeysSpreadsLowBits) {
+  constexpr idx_t SLOTS = 1024;
+  Vector hashes(LogicalTypeId::HASH);
+  for (int32_t k = 0; k < 4; k++) {
+    Vector key(PhysicalType::INTEGER, SLOTS);
+    for (idx_t i = 0; i < SLOTS; i++) {
+      FlatVector::GetData<int32_t>(key)[i] = static_cast<int32_t>(i) * 7 - k;
+    }
+    if (k == 0) {
+      VectorOperations::Hash(key, hashes, SLOTS);
+    } else {
+      VectorOperations::CombineHash(hashes, key, SLOTS);
+    }
+  }
+  std::vector<bool> used(SLOTS, false);
+  idx_t used_count = 0;
+  for (idx_t i = 0; i < SLOTS; i++) {
+    const idx_t slot = FlatVector::GetData<hash_t>(hashes)[i] & (SLOTS - 1);
+    used_count += used[slot] ? 0 : 1;
+    used[slot] = true;
+  }
+  // A uniform hash fills about 1 - 1/e = 63% of the slots.
+  EXPECT_GT(used_count, SLOTS * 55 / 100);
 }
 
 // The same numeric value must hash the same whatever integer type it is stored in —
