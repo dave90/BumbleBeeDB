@@ -47,7 +47,6 @@ struct ParquetReaderScanState {
   int64_t current_group_;
   std::vector<idx_t> column_ids_;  // file column index per output column
   idx_t group_offset_;             // row offset inside the group
-  std::unique_ptr<ParquetFileHandle> file_handle_;
   std::unique_ptr<ColumnReader> root_reader_;
   std::unique_ptr<TProtocol> thrift_file_proto_;
 
