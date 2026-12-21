@@ -80,13 +80,19 @@ class SeqScanPlanNode : public AbstractPlanNode {
    * materialized and surface as constant-NULL vectors nothing reads. */
   std::vector<idx_t> pruned_columns_;
 
+  /** Emit each row's id as a trailing BIGINT column, which the output schema then includes (set by
+   * OptimizeLateMaterialization; external parquet tables only). */
+  bool emit_rids_{false};
+
  protected:
   auto PlanNodeToString() const -> std::string override {
     if (!pruned_columns_.empty()) {
+      const auto *rids = emit_rids_ ? ", rids" : "";
       return filter_predicate_ != nullptr
-                 ? fmt::format("SeqScan {{ table={}, filter={}, columns=[{}] }}", table_name_, filter_predicate_,
-                               fmt::join(pruned_columns_, ", "))
-                 : fmt::format("SeqScan {{ table={}, columns=[{}] }}", table_name_, fmt::join(pruned_columns_, ", "));
+                 ? fmt::format("SeqScan {{ table={}, filter={}, columns=[{}]{} }}", table_name_, filter_predicate_,
+                               fmt::join(pruned_columns_, ", "), rids)
+                 : fmt::format("SeqScan {{ table={}, columns=[{}]{} }}", table_name_, fmt::join(pruned_columns_, ", "),
+                               rids);
     }
     if (filter_predicate_ != nullptr) {
       return fmt::format("SeqScan {{ table={}, filter={} }}", table_name_, filter_predicate_);

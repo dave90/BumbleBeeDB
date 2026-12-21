@@ -37,6 +37,7 @@
 #include "execution/operator/order/physical_top_n.h"
 #include "execution/operator/persistent/physical_update.h"
 #include "execution/operator/projection/physical_projection.h"
+#include "execution/operator/scan/physical_parquet_row_fetch.h"
 #include "execution/operator/scan/physical_parquet_scan.h"
 #include "execution/operator/scan/physical_table_scan.h"
 #include "execution/operator/scan/physical_values.h"
@@ -46,6 +47,7 @@
 #include "execution/plans/hash_join_plan.h"
 #include "execution/plans/nested_loop_join_plan.h"
 #include "execution/plans/insert_plan.h"
+#include "execution/plans/parquet_row_fetch_plan.h"
 #include "execution/plans/projection_plan.h"
 #include "execution/plans/seq_scan_plan.h"
 #include "execution/plans/limit_plan.h"
@@ -79,6 +81,8 @@ auto PhysicalPlanGenerator::CreatePlan(const AbstractPlanNodeRef &plan) -> std::
       return CreateLimit(plan);
     case PlanType::TopN:
       return CreateTopN(plan);
+    case PlanType::ParquetRowFetch:
+      return CreateParquetRowFetch(plan);
     case PlanType::Aggregation:
       return CreateAggregation(plan);
     case PlanType::HashJoin:
@@ -185,9 +189,13 @@ auto PhysicalPlanGenerator::CreateSeqScan(const AbstractPlanNodeRef &plan) -> st
     // min/max statistics, and the surviving rows are filtered during the decode (filter columns
     // are read first; the other columns skip the rows the predicate rejected). No Filter operator
     // is planned above it.
-    return std::make_unique<PhysicalParquetScan>(plan->output_schema_, scan.GetTableOid(), scan.table_name_,
-                                                 plan->output_schema_->GetColumnCount(), /*emit_rids=*/false,
-                                                 scan.filter_predicate_, scan.pruned_columns_);
+    auto parquet_scan = std::make_unique<PhysicalParquetScan>(
+        plan->output_schema_, scan.GetTableOid(), scan.table_name_, plan->output_schema_->GetColumnCount(),
+        scan.emit_rids_, scan.filter_predicate_, scan.pruned_columns_);
+    if (scan.emit_rids_) {
+      parquet_scan->FilterWithRids();
+    }
+    return parquet_scan;
   }
   op = std::make_unique<PhysicalTableScan>(plan->output_schema_, scan.GetTableOid(), scan.table_name_,
                                            plan->output_schema_->GetColumnCount(), ScanPredicate{},
@@ -367,7 +375,7 @@ auto PhysicalPlanGenerator::CreateLimit(const AbstractPlanNodeRef &plan) -> std:
 static auto FindDynamicFilterScan(PhysicalOperator *op, idx_t column, idx_t &scan_column) -> PhysicalParquetScan * {
   while (op != nullptr) {
     if (auto *scan = dynamic_cast<PhysicalParquetScan *>(op); scan != nullptr) {
-      if (scan->emit_rids_) {
+      if (!scan->FiltersRows()) {
         return nullptr;
       }
       scan_column = column;
@@ -419,6 +427,23 @@ auto PhysicalPlanGenerator::CreateTopN(const AbstractPlanNodeRef &plan) -> std::
     }
   }
   return op;
+}
+
+auto PhysicalPlanGenerator::CreateParquetRowFetch(const AbstractPlanNodeRef &plan)
+    -> std::unique_ptr<PhysicalOperator> {
+  const auto &fetch = dynamic_cast<const ParquetRowFetchPlanNode &>(*plan);
+  auto child = CreatePlan(fetch.GetChildAt(0));
+  // The row ids index into the file list of the scan that produced them: share its snapshot.
+  auto *source = child.get();
+  while (source->children_.size() == 1) {
+    source = source->children_[0].get();
+  }
+  auto *scan = dynamic_cast<PhysicalParquetScan *>(source);
+  BUMBLEBEE_ENSURE(scan != nullptr && scan->emit_rids_ && scan->table_oid_ == fetch.table_oid_,
+                   "row fetch: no scan of the same table produces the row ids");
+  scan->shared_snapshot_ = std::make_shared<SharedParquetSnapshot>();
+  return std::make_unique<PhysicalParquetRowFetch>(plan->output_schema_, fetch.table_oid_, fetch.table_name_,
+                                                   fetch.columns_, scan->shared_snapshot_, std::move(child));
 }
 
 auto PhysicalPlanGenerator::CreateUpdate(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator> {

@@ -108,12 +108,16 @@ runs pipelines with morsel-parallel tasks → a `PhysicalResultCollector` sinks 
   result collector clones + normalifies every batch it stores.
 - Write sinks (Insert/Update/Delete) apply chunks via MVCC (`storage/mvcc/mvcc.h`) directly in
   `Sink`; first-committer-wins on write-write conflicts (throws `ExecutionException`).
-- The optimizer's LAST pass is column pruning: every `SeqScan` learns which columns some ancestor
+- Column pruning runs near the end of the optimizer: every `SeqScan` learns which columns some ancestor
   actually reads (`SeqScanPlanNode::pruned_columns_`, shown as `columns=[...]` in EXPLAIN).
   Schemas stay full-width — pruned slots surface as constant-NULL vectors nothing reads — so no
   column renumbering happens anywhere. The heap scan then skips the row->vector gather for pruned
   columns; the parquet scan never decodes their pages. Join key expressions reference tuple 0 on
   the left and tuple 1 on the right — any pass collecting column refs must scan both spaces.
+- The LAST pass is late materialization: a TopN of at most 50 rows over an external table that
+  returns more columns than it filters and sorts by becomes a narrow TopN producing row ids plus a
+  `ParquetRowFetch` reading only those rows. The scan and the fetch share one `ParquetSnapshot`,
+  because a RID only means something relative to the file list it came from.
 
 ### External parquet tables (`src/storage/parquet/`, docs: plan_external.md)
 

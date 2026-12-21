@@ -41,6 +41,7 @@ enum class SinkFinalizeType : uint8_t { READY, NO_OUTPUT_POSSIBLE };
 enum class PhysicalOperatorType : uint8_t {
   TABLE_SCAN,
   PARQUET_SCAN,
+  PARQUET_ROW_FETCH,
   PARQUET_INSERT,
   PARQUET_UPDATE,
   PARQUET_DELETE,

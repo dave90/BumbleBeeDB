@@ -46,6 +46,7 @@ enum class PlanType {
   Projection,
   Sort,
   TopN,
+  ParquetRowFetch,
 };
 
 class AbstractPlanNode;
