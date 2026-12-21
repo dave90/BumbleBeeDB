@@ -93,9 +93,15 @@ void VectorOperations::Copy(const Vector &source, Vector &target, const Selectio
   VectorOperations::Copy(source, target, sel, nullptr, source_count, source_offset, target_offset);
 }
 
-void VectorOperations::Copy(const Vector &source, Vector &target, const SelectionVector &sel,
+void VectorOperations::Copy(const Vector &source, Vector &target, const SelectionVector &source_sel,
                             const SelectionVector *target_sel, idx_t source_count, idx_t source_offset,
                             idx_t target_offset) {
+  // A constant only has row 0, whatever rows the caller names: selecting rows of a whole chunk
+  // passes the same selection for every column, constant ones included.
+  SelectionVector zero_sel;
+  const SelectionVector &sel = source.GetVectorType() == VectorType::CONSTANT_VECTOR
+                                   ? *ConstantVector::ZeroSelectionVector(source_count, zero_sel)
+                                   : source_sel;
   BUMBLEBEE_ASSERT(source_offset <= source_count, "VectorOperations::Copy: the source offset is past the source");
   BUMBLEBEE_ASSERT(source.GetType() == target.GetType(),
                    "VectorOperations::Copy: the source and the target have different types");
@@ -132,7 +138,7 @@ void VectorOperations::Copy(const Vector &source, Vector &target, const Selectio
       return;
     }
     case VectorType::CONSTANT_VECTOR:
-      // `sel` should be a zero selection: every row reads the constant at row 0.
+      // `sel` is the zero selection: every row reads the constant at row 0.
       break;
     case VectorType::FLAT_VECTOR:
       break;

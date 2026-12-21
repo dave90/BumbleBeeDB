@@ -74,6 +74,27 @@ TEST_F(VectorOperationsCopyTest, CopyWithSelectionVector) {
   }
 }
 
+// A constant holds one value at row 0; a selection naming any other row must still read it.
+TEST_F(VectorOperationsCopyTest, CopyConstantWithNonZeroSelection) {
+  SelectionVector sel(3);
+  sel.SetIndex(0, 7);
+  sel.SetIndex(1, 0);
+  sel.SetIndex(2, 42);
+
+  Vector constant(Value(123));
+  ASSERT_EQ(constant.GetVectorType(), VectorType::CONSTANT_VECTOR);
+  VectorOperations::Copy(constant, *target_, sel, 3, 0, 0);
+  for (idx_t i = 0; i < 3; ++i) {
+    ASSERT_EQ(FlatVector::GetData<int32_t>(*target_)[i], 123);
+  }
+
+  ConstantVector::SetNull(constant, true);
+  VectorOperations::Copy(constant, *target_, sel, 3, 0, 0);
+  for (idx_t i = 0; i < 3; ++i) {
+    ASSERT_FALSE(target_->RowIsValid(i));
+  }
+}
+
 TEST_F(VectorOperationsCopyTest, CopyToConstantVector) {
   Value nine_nine_nine(999);
   Vector constant_target(nine_nine_nine);
