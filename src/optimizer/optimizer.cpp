@@ -69,6 +69,9 @@ auto Optimizer::Optimize(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef
   if (has(PlanType::Limit) || has(PlanType::Sort)) {
     p = OptimizeSortLimitAsTopN(p);
   }
+  if (has(PlanType::Aggregation)) {
+    p = OptimizeSumRewrite(p);
+  }
   if (prunable) {
     p = OptimizeColumnPruning(p);
   }

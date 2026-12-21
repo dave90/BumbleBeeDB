@@ -99,6 +99,9 @@ class Optimizer {
   /** Collapse a Limit over a Sort into a TopN. */
   auto OptimizeSortLimitAsTopN(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
 
+  /** Compute the `SUM(x + k)`s that share a column x from one SUM(x) and one COUNT(x). */
+  auto OptimizeSumRewrite(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
+
   /** Not implemented yet — see the note in column_pruning.cpp. */
   auto OptimizeColumnPruning(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
 
