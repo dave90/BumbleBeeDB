@@ -10,9 +10,11 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -22,6 +24,7 @@
 #include "execution/expressions/column_value_expression.h"
 #include "execution/expressions/comparison_expression.h"
 #include "execution/expressions/constant_value_expression.h"
+#include "execution/expressions/in_expression.h"
 #include "execution/expressions/logic_expression.h"
 #include "execution/plans/filter_plan.h"
 #include "execution/plans/nested_loop_join_plan.h"
@@ -191,6 +194,129 @@ static void CollectRegionLeaves(const AbstractPlanNodeRef &n, std::vector<Abstra
   leaves.push_back(n);
 }
 
+/** @brief Flatten an OR-tree into its disjuncts (a non-OR expr is one disjunct). */
+static void FlattenDisjuncts(const AbstractExpressionRef &expr, std::vector<AbstractExpressionRef> &out) {
+  if (const auto *logic = dynamic_cast<const LogicExpression *>(expr.get());
+      logic != nullptr && logic->logic_type_ == LogicType::Or) {
+    FlattenDisjuncts(logic->GetChildAt(0), out);
+    FlattenDisjuncts(logic->GetChildAt(1), out);
+    return;
+  }
+  out.push_back(expr);
+}
+
+/** @brief The single leaf every column of `expr` belongs to, or nullopt when it spans several leaves,
+ * references none, or is not in the region's flat frame. */
+static auto SoleLeaf(const AbstractExpressionRef &expr, const std::vector<JoinRelation> &relations)
+    -> std::optional<idx_t> {
+  std::vector<uint32_t> cols;
+  if (!CollectFlatColumns(expr, cols) || cols.empty()) {
+    return std::nullopt;
+  }
+  const idx_t leaf = OwnerLeaf(relations, cols.front());
+  for (const auto c : cols) {
+    if (OwnerLeaf(relations, c) != leaf) {
+      return std::nullopt;
+    }
+  }
+  return leaf;
+}
+
+/**
+ * @brief Derive single-leaf filters implied by a cross-leaf disjunction.
+ *
+ * `(A1 AND B1) OR (A2 AND B2)`, where the A's read only leaf a and the B's only leaf b, implies
+ * `(A1 OR A2)` on a and `(B1 OR B2)` on b: a row satisfying the OR satisfies one disjunct, hence
+ * that disjunct's a-conjuncts. TPC-H Q7's nation pair is the textbook case — without the derived
+ * `n_name IN ('FRANCE','GERMANY')` on each nation scan, the OR is only checkable after the big
+ * joins. A leaf gets a derived filter only when EVERY disjunct constrains it. The original OR is
+ * kept (the derived filters are implied, not equivalent), so this is sound for the region's
+ * WHERE semantics: a row the derived filter rejects (FALSE or NULL) fails the OR too.
+ *
+ * @return The derived conjuncts (in the region's flat frame), possibly empty.
+ */
+static auto DeriveLeafFiltersFromOr(const AbstractExpressionRef &conjunct, const std::vector<JoinRelation> &relations)
+    -> std::vector<AbstractExpressionRef> {
+  std::vector<AbstractExpressionRef> derived;
+  std::vector<AbstractExpressionRef> disjuncts;
+  FlattenDisjuncts(conjunct, disjuncts);
+  if (disjuncts.size() < 2) {
+    return derived;
+  }
+  // Per disjunct, its single-leaf conjuncts grouped by leaf.
+  std::vector<std::unordered_map<idx_t, std::vector<AbstractExpressionRef>>> per_disjunct(disjuncts.size());
+  for (idx_t d = 0; d < disjuncts.size(); d++) {
+    std::vector<AbstractExpressionRef> terms;
+    FlattenConjuncts(disjuncts[d], terms);
+    for (const auto &term : terms) {
+      if (const auto leaf = SoleLeaf(term, relations); leaf.has_value()) {
+        per_disjunct[d][*leaf].push_back(term);
+      }
+    }
+  }
+  // Leaves in id order, so the derived filters (and the plan) are deterministic.
+  std::vector<idx_t> candidate_leaves;
+  for (const auto &[leaf, unused] : per_disjunct[0]) {
+    candidate_leaves.push_back(leaf);
+  }
+  std::sort(candidate_leaves.begin(), candidate_leaves.end());
+  for (const auto leaf : candidate_leaves) {
+    AbstractExpressionRef disjunction;
+    bool every_disjunct = true;
+    for (const auto &groups : per_disjunct) {
+      const auto it = groups.find(leaf);
+      if (it == groups.end()) {
+        every_disjunct = false;
+        break;
+      }
+      auto term = it->second[0];
+      for (idx_t k = 1; k < it->second.size(); k++) {
+        term = std::make_shared<LogicExpression>(term, it->second[k], LogicType::And);
+      }
+      disjunction = disjunction == nullptr ? term : std::make_shared<LogicExpression>(disjunction, term, LogicType::Or);
+    }
+    if (every_disjunct) {
+      derived.push_back(std::move(disjunction));
+    }
+  }
+  return derived;
+}
+
+/**
+ * @brief A rough selectivity for one single-leaf filter conjunct, for join ordering only.
+ *
+ * No column statistics exist, so this is the textbook System-R guess: equality 0.1, a range 0.5
+ * (so a BETWEEN-style pair reads 0.25, not 0.01), inequality 0.9; ORs add (capped at 1), ANDs
+ * multiply, an IN list counts 0.1 per value, and anything else (LIKE, IS NULL, ...) reads 0.5.
+ */
+static auto FilterSelectivity(const AbstractExpressionRef &expr) -> double {
+  constexpr double EQUALITY = 0.1;
+  constexpr double RANGE = 0.5;
+  constexpr double INEQUALITY = 0.9;
+  constexpr double UNKNOWN = 0.5;
+  if (const auto *logic = dynamic_cast<const LogicExpression *>(expr.get()); logic != nullptr) {
+    const double l = FilterSelectivity(logic->GetChildAt(0));
+    const double r = FilterSelectivity(logic->GetChildAt(1));
+    return logic->logic_type_ == LogicType::And ? l * r : std::min(1.0, l + r);
+  }
+  if (const auto *cmp = dynamic_cast<const ComparisonExpression *>(expr.get()); cmp != nullptr) {
+    switch (cmp->comp_type_) {
+      case ComparisonType::Equal:
+        return EQUALITY;
+      case ComparisonType::NotEqual:
+        return INEQUALITY;
+      default:
+        return RANGE;
+    }
+  }
+  if (const auto *in = dynamic_cast<const InExpression *>(expr.get()); in != nullptr) {
+    const double values = static_cast<double>(in->GetChildren().size() - 1);
+    const double sel = std::min(1.0, EQUALITY * values);
+    return in->negated_ ? 1.0 - sel : sel;
+  }
+  return UNKNOWN;
+}
+
 /**
  * @brief Split the region's WHERE conjuncts into per-leaf local filters and cross-leaf join edges.
  *
@@ -200,7 +326,8 @@ static void CollectRegionLeaves(const AbstractPlanNodeRef &n, std::vector<Abstra
 static auto ClassifyRegionConjuncts(const std::vector<AbstractExpressionRef> &conjuncts,
                                     const std::vector<JoinRelation> &relations,
                                     std::vector<std::vector<AbstractExpressionRef>> &single_filters,
-                                    std::vector<PendingEdge> &pending) -> bool {
+                                    std::vector<PendingEdge> &pending,
+                                    std::vector<AbstractExpressionRef> &derived_filters) -> bool {
   for (const auto &conjunct : conjuncts) {
     std::vector<uint32_t> cols;
     if (!CollectFlatColumns(conjunct, cols)) {
@@ -209,6 +336,17 @@ static auto ClassifyRegionConjuncts(const std::vector<AbstractExpressionRef> &co
     RelationSet refs;
     for (const auto c : cols) {
       refs = refs.Union(RelationSet::Singleton(OwnerLeaf(relations, c)));
+    }
+    // A cross-leaf OR may imply filters on its leaves: add them as extra local filters (the OR
+    // itself still becomes an edge below). A single-leaf OR is already a local filter as it is.
+    if (const auto *logic = dynamic_cast<const LogicExpression *>(conjunct.get());
+        refs.Count() > 1 && logic != nullptr && logic->logic_type_ == LogicType::Or) {
+      for (auto &derived : DeriveLeafFiltersFromOr(conjunct, relations)) {
+        if (const auto leaf = SoleLeaf(derived, relations); leaf.has_value()) {
+          derived_filters.push_back(derived);
+          single_filters[*leaf].push_back(std::move(derived));
+        }
+      }
     }
     if (refs.Count() <= 1) {
       // A single-table (or constant) predicate: attach it to its leaf (or the first leaf if constant).
@@ -338,7 +476,7 @@ auto Optimizer::OptimizeJoinOrder(const AbstractPlanNodeRef &plan) -> AbstractPl
   for (const auto &child : plan->GetChildren()) {
     children.push_back(OptimizeJoinOrder(child));
   }
-  auto node = plan->CloneWithChildren(std::move(children));
+  AbstractPlanNodeRef node = plan->CloneWithChildren(std::move(children));
 
   // A reorderable region is a Filter over a chain of INNER cross-product NestedLoopJoins.
   if (node->GetType() != PlanType::Filter) {
@@ -386,9 +524,20 @@ auto Optimizer::OptimizeJoinOrder(const AbstractPlanNodeRef &plan) -> AbstractPl
   FlattenConjuncts(filter.GetPredicate(), conjuncts);
   std::vector<std::vector<AbstractExpressionRef>> single_filters(leaves.size());  // per-leaf local filters
   std::vector<PendingEdge> pending;
-  if (!ClassifyRegionConjuncts(conjuncts, relations, single_filters, pending)) {
+  std::vector<AbstractExpressionRef> derived_filters;  // implied by cross-leaf ORs (also in single_filters)
+  if (!ClassifyRegionConjuncts(conjuncts, relations, single_filters, pending, derived_filters)) {
     return node;  // not the clean flat-frame shape we expect — leave the region untouched
   }
+  // Keeping the FROM order must not drop the OR-derived filters: add them to the region's filter
+  // (in the same flat frame) and let FilterPushDown carry them to their scans.
+  auto keep_from_order = [&]() -> AbstractPlanNodeRef {
+    if (derived_filters.empty()) {
+      return node;
+    }
+    std::vector<AbstractExpressionRef> all = conjuncts;
+    all.insert(all.end(), derived_filters.begin(), derived_filters.end());
+    return std::make_shared<FilterPlanNode>(filter.output_schema_, ConjoinAll(std::move(all)), node->children_[0]);
+  };
   AddEdgesWithKeyNdv(graph, pending, relations, offset);
 
   const CardinalityEstimator estimator;
@@ -406,7 +555,7 @@ auto Optimizer::OptimizeJoinOrder(const AbstractPlanNodeRef &plan) -> AbstractPl
       }
     }
     if (cards[0] <= cards[1]) {
-      return node;
+      return keep_from_order();
     }
     auto make_leaf = [&](idx_t id) {
       auto leaf = std::make_unique<JoinTreeNode>();
@@ -423,9 +572,19 @@ auto Optimizer::OptimizeJoinOrder(const AbstractPlanNodeRef &plan) -> AbstractPl
     // Reorder only if the search finds a plan estimated strictly cheaper than the planner's FROM order.
     // With accurate key NDV this both fixes cross-product regions (q02) and refuses to regress
     // well-shaped ones (q05 — a low-cardinality-key reorder now costs more, so the FROM order wins).
+    // Discount each leaf by its local filters. Done only now, AFTER the key NDVs were taken from
+    // the unfiltered sizes: a filter shrinks a relation, not the distinct count of the key on the
+    // other side of its joins (|S| ⋈ σ(N) ≈ |S|·|σN| / NDV(N.key), with NDV from |N|).
+    for (idx_t i = 0; i < relations.size(); i++) {
+      double card = relations[i].cardinality_;
+      for (const auto &f : single_filters[i]) {
+        card *= FilterSelectivity(f);
+      }
+      graph.SetCardinality(i, std::max(1.0, card));
+    }
     tree = join_order_->Order(graph, estimator);
     if (tree == nullptr || SumInternalCardinalities(tree.get()) >= LeftDeepCost(graph, estimator)) {
-      return node;
+      return keep_from_order();
     }
   }
 

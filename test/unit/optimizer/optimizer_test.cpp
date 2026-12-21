@@ -330,6 +330,45 @@ TEST(OptimizerTest, FilterPushDownTurnsEveryLevelOfAMultiTableJoinIntoAHashJoin)
   EXPECT_NE(find_filtered_scan(plan), nullptr) << "the a.y > 10 predicate did not reach a scan";
 }
 
+/** @brief The scan filter predicate on table `table` anywhere in `plan`, as a string ("" if unfiltered/absent). */
+static auto ScanFilterOf(const AbstractPlanNodeRef &plan, const std::string &table) -> std::string {
+  if (plan->GetType() == PlanType::SeqScan) {
+    const auto &scan = dynamic_cast<const SeqScanPlanNode &>(*plan);
+    if (scan.table_name_ == table) {
+      return scan.filter_predicate_ != nullptr ? scan.filter_predicate_->ToString() : "";
+    }
+  }
+  for (const auto &child : plan->GetChildren()) {
+    if (auto found = ScanFilterOf(child, table); !found.empty()) {
+      return found;
+    }
+  }
+  return "";
+}
+
+TEST(OptimizerTest, JoinOrderDerivesLeafFiltersFromACrossTableOr) {
+  auto catalog = MakeTestCatalog();
+  // TPC-H Q7's shape: an OR of per-pair conjunctions across two tables. Each table is constrained by
+  // every disjunct, so `(a.y = 1 OR a.y = 3)` and `(d.y = 2 OR d.y = 4)` are implied and must reach
+  // the scans — without them the OR is only checkable after the joins it could have shrunk.
+  auto plan = TryOptimize(*catalog,
+                          "SELECT * FROM a, b, d WHERE a.x = b.x AND b.y = d.x AND "
+                          "((a.y = 1 AND d.y = 2) OR (a.y = 3 AND d.y = 4))");
+  EXPECT_EQ(ScanFilterOf(plan, "a"), "((#0.1=1)or(#0.1=3))");
+  EXPECT_EQ(ScanFilterOf(plan, "d"), "((#0.1=2)or(#0.1=4))");
+  EXPECT_EQ(ScanFilterOf(plan, "b"), "") << "b appears in no disjunct";
+  // The original OR is kept (the derived filters are implied, not equivalent).
+  EXPECT_EQ(CountPlanNodes(plan, PlanType::HashJoin), 1U);
+
+  // A table that some disjunct leaves unconstrained gets no derived filter: `a.y = 3` alone says
+  // nothing about d, so only a is filtered.
+  auto partial = TryOptimize(*catalog,
+                             "SELECT * FROM a, b, d WHERE a.x = b.x AND b.y = d.x AND "
+                             "((a.y = 1 AND d.y = 2) OR a.y = 3)");
+  EXPECT_EQ(ScanFilterOf(partial, "a"), "((#0.1=1)or(#0.1=3))");
+  EXPECT_EQ(ScanFilterOf(partial, "d"), "");
+}
+
 TEST(OptimizerTest, TwoTableJoinBuildsOnTheSmallerSide) {
   auto catalog = MakeTestCatalog();
   // The physical INNER hash join always builds child 0, and the planner emits FROM order — so

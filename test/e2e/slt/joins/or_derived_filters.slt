@@ -1,0 +1,67 @@
+# A cross-table OR (TPC-H Q7's nation pair) lets the join-order pass derive a filter for each table
+# that every disjunct constrains, and push it to that table's scan. The derived filters are implied,
+# not equivalent: the original OR must still be applied, so the result has to be exactly the rows
+# the OR selects. NULLs exercise the three-valued side: a NULL in a derived filter rejects the row,
+# which is only correct because the full OR would reject it too.
+
+statement ok
+CREATE TABLE n(nk INT, name VARCHAR(16));
+
+statement ok
+INSERT INTO n VALUES (1, 'FRANCE'), (2, 'GERMANY'), (3, 'ITALY'), (4, NULL);
+
+statement ok
+CREATE TABLE s(sk INT, s_nk INT);
+
+statement ok
+INSERT INTO s VALUES (10, 1), (11, 2), (12, 3), (13, 4), (14, 1);
+
+statement ok
+CREATE TABLE c(ck INT, c_nk INT);
+
+statement ok
+INSERT INTO c VALUES (20, 1), (21, 2), (22, 3), (23, NULL), (24, 2);
+
+statement ok
+CREATE TABLE l(sk INT, ck INT, v INT);
+
+statement ok
+INSERT INTO l VALUES (10, 21, 1), (10, 24, 2), (11, 20, 3), (12, 21, 4), (14, 22, 5), (11, 21, 6), (13, 20, 7), (14, 24, 8), (10, 20, 9);
+
+# Only the FRANCE/GERMANY pairs, in either direction (FRANCE->GERMANY or GERMANY->FRANCE).
+query rowsort
+SELECT n1.name, n2.name, l.v
+FROM s, l, c, n AS n1, n AS n2
+WHERE s.sk = l.sk AND c.ck = l.ck AND s.s_nk = n1.nk AND c.c_nk = n2.nk
+  AND ((n1.name = 'FRANCE' AND n2.name = 'GERMANY') OR (n1.name = 'GERMANY' AND n2.name = 'FRANCE'));
+----
+'FRANCE' 'GERMANY' 1
+'FRANCE' 'GERMANY' 2
+'FRANCE' 'GERMANY' 8
+'GERMANY' 'FRANCE' 3
+
+# The derived per-table filter is weaker than the OR: FRANCE->FRANCE passes both derived filters
+# but not the OR, so it must not appear.
+query rowsort
+SELECT n1.name, n2.name, COUNT(*)
+FROM s, l, c, n AS n1, n AS n2
+WHERE s.sk = l.sk AND c.ck = l.ck AND s.s_nk = n1.nk AND c.c_nk = n2.nk
+  AND ((n1.name = 'FRANCE' AND n2.name = 'GERMANY') OR (n1.name = 'GERMANY' AND n2.name = 'FRANCE'))
+GROUP BY n1.name, n2.name;
+----
+'FRANCE' 'GERMANY' 3
+'GERMANY' 'FRANCE' 1
+
+# A disjunct that constrains neither nation (`l.v > 6`) means nothing can be derived for them: the
+# OR alone decides, so the v > 6 rows survive whatever their nations are (v=7's supplier nation name
+# is NULL).
+query rowsort
+SELECT n1.name, l.v
+FROM s, l, c, n AS n1, n AS n2
+WHERE s.sk = l.sk AND c.ck = l.ck AND s.s_nk = n1.nk AND c.c_nk = n2.nk
+  AND ((n1.name = 'ITALY' AND n2.name = 'GERMANY') OR l.v > 6);
+----
+'FRANCE' 8
+'FRANCE' 9
+'ITALY' 4
+NULL 7

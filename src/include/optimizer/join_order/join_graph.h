@@ -96,6 +96,9 @@ class JoinGraph {
 
   auto RelationCount() const -> idx_t { return relations_.size(); }
 
+  /** @brief Replace relation `id`'s estimated row count (e.g. after discounting its local filters). */
+  void SetCardinality(idx_t id, double cardinality) { relations_.at(id).cardinality_ = cardinality; }
+
   /** @return Every edge that first becomes evaluable at the join of `a` and `b`. */
   auto EdgesCrossing(RelationSet a, RelationSet b) const -> std::vector<const JoinEdge *> {
     std::vector<const JoinEdge *> crossing;
