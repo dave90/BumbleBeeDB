@@ -137,8 +137,8 @@ static auto LateMaterialize(const TopNPlanNode &topn, const Catalog &catalog) ->
   const auto narrow_schema = std::make_shared<const Schema>(narrow_columns);
   auto narrow_projection =
       std::make_shared<ProjectionPlanNode>(narrow_schema, std::move(narrow_exprs), std::move(narrow_scan));
-  auto narrow_topn = std::make_shared<TopNPlanNode>(narrow_schema, std::move(narrow_projection),
-                                                    std::move(narrow_order), topn.GetN());
+  auto narrow_topn =
+      std::make_shared<TopNPlanNode>(narrow_schema, std::move(narrow_projection), std::move(narrow_order), topn.GetN());
 
   // Phase two: fetch those rows, then run the original projection and TopN over them. The latter
   // keeps every row; it is there because the fetch does not preserve order.

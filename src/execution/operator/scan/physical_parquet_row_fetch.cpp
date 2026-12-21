@@ -46,8 +46,8 @@ struct RowFetchLocalSinkState : LocalSinkState {
 struct RowFetchGlobalSourceState : GlobalSourceState {
   const RowFetchGlobalSinkState *sink_{nullptr};
   std::shared_ptr<ParquetSnapshot> snapshot_;
-  std::vector<idx_t> column_ids_;    // file column per output column; the sentinel where not wanted
-  std::vector<idx_t> null_columns_;  // the output columns nobody reads
+  std::vector<idx_t> column_ids_;                      // file column per output column; the sentinel where not wanted
+  std::vector<idx_t> null_columns_;                    // the output columns nobody reads
   std::vector<std::unique_ptr<Vector>> null_vectors_;  // their shared constant NULLs, by output column
   std::atomic<idx_t> next_morsel_{0};
 
