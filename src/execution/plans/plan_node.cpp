@@ -102,7 +102,8 @@ auto AggregationPlanNode::AggResultType(AggregationType agg_type, const LogicalT
       // saturate at INT32_MAX), so every integer input goes to BIGINT — the widest integer
       // BumbleBeeDB has. FLOAT/DOUBLE stay DOUBLE, DECIMAL stays DECIMAL. Mirrors DuckDB's
       // "widen within the family" rule, capped at 64 bits (no 128-bit type here). Caveat: a sum
-      // past the int64 range still overflows, and the double accumulator is exact only to 2^53.
+      // past the int64 range is an error in a GROUP BY (its integer SUM is an exact BIGINT);
+      // the ungrouped accumulator still sums in double, exact only to 2^53.
       switch (input_type.GetTypeId()) {
         case LogicalTypeId::TINYINT:
         case LogicalTypeId::SMALLINT:

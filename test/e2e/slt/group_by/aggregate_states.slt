@@ -1,0 +1,19 @@
+# Grouped aggregate states keep each aggregate's own type: a BIGINT SUM is summed exactly (not in
+# double, which is exact only to 2^53), MIN/MAX keep the input type, and a SUM/MIN/MAX over only
+# NULLs is NULL while COUNT is 0. A SUM past the BIGINT range is an error, not a wrong answer.
+
+statement ok
+CREATE TABLE t(g INT, b BIGINT, d DOUBLE);
+
+statement ok
+INSERT INTO t VALUES (1, 9007199254740993, 1.5), (1, 1, 2.5), (2, NULL, NULL), (3, 4611686018427387905, NULL), (3, -4611686018427387903, 0.25), (4, 9223372036854775807, NULL), (4, 1, NULL);
+
+query rowsort
+SELECT g, SUM(b), MIN(b), MAX(b), COUNT(b), SUM(d), AVG(d) FROM t WHERE g < 4 GROUP BY g;
+----
+1 9007199254740994 1 9007199254740993 2 4 2
+2 NULL NULL NULL 0 NULL NULL
+3 2 -4611686018427387903 4611686018427387905 2 0.25 0.25
+
+statement error
+SELECT g, SUM(b) FROM t WHERE g = 4 GROUP BY g;

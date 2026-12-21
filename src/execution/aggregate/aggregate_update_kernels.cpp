@@ -12,62 +12,103 @@
 
 #include "execution/aggregate/aggregate_update_kernels.h"
 
+#include <type_traits>
+
 #include "common/exception.h"
 #include "common/helper.h"
+#include "common/macros.h"
 #include "execution/aggregate/aggregate_semantics.h"
+#include "storage/row/row_operations.h"
 #include "type/physical_type_dispatch.h"
 #include "type/value.h"
 
 namespace bumblebee {
 
-/** @brief Bump a group row's count slot by `n`. */
-static inline void BumpCount(data_ptr_t addr, idx_t cnt_off, int64_t n = 1) {
-  Store<int64_t>(Load<int64_t>(addr + cnt_off) + n, addr + cnt_off);
+auto MakeGroupedAggSlot(AggregationType type, const LogicalType &arg_type) -> GroupedAggSlot {
+  GroupedAggSlot slot{type, GroupedAggKind::COUNT, LogicalType(LogicalTypeId::BIGINT)};
+  const auto ptype = arg_type.GetPhysicalType();
+  bool numeric = false;
+  DispatchNumericPhysicalType(ptype, [&]<class T>() { numeric = true; }, [&]() {});
+  switch (type) {
+    case AggregationType::CountStarAggregate:
+    case AggregationType::CountAggregate:
+      break;
+    case AggregationType::SumAggregate:
+      switch (arg_type.GetTypeId()) {
+        case LogicalTypeId::TINYINT:
+        case LogicalTypeId::SMALLINT:
+        case LogicalTypeId::INTEGER:
+        case LogicalTypeId::BIGINT:
+        case LogicalTypeId::UTINYINT:
+        case LogicalTypeId::USMALLINT:
+        case LogicalTypeId::UINTEGER:
+          slot.kind_ = GroupedAggKind::SUM_INT;  // the output is BIGINT: sum it exactly as one
+          break;
+        default:
+          slot.kind_ = GroupedAggKind::SUM_DBL;
+          slot.val_type_ = LogicalType(LogicalTypeId::DOUBLE);
+          break;
+      }
+      break;
+    case AggregationType::MinAggregate:
+    case AggregationType::MaxAggregate:
+      if (ptype == PhysicalType::STRING) {
+        slot.kind_ = GroupedAggKind::STR_MINMAX;
+      } else if (numeric) {
+        slot.kind_ = GroupedAggKind::MINMAX;
+        slot.val_type_ = arg_type;  // MIN/MAX return their input type: keep it exact
+      } else {
+        slot.kind_ = GroupedAggKind::MINMAX_DBL;
+        slot.val_type_ = LogicalType(LogicalTypeId::DOUBLE);
+      }
+      break;
+    case AggregationType::AvgAggregate:
+      slot.kind_ = GroupedAggKind::AVG;
+      slot.val_type_ = LogicalType(LogicalTypeId::DOUBLE);
+      break;
+  }
+  return slot;
+}
+
+namespace {
+
+/** The value column's validity bit, located once per call: "this group has a value". */
+struct HasValueBit {
+  explicit HasValueBit(idx_t col) : byte_(col >> 3), mask_(static_cast<uint8_t>(uint8_t(1) << (col & 7))) {}
+  [[nodiscard]] auto Get(const_data_ptr_t row) const -> bool { return (row[byte_] & mask_) != 0; }
+  void Set(data_ptr_t row) const { row[byte_] |= mask_; }
+  idx_t byte_;
+  uint8_t mask_;
+};
+
+inline void BumpCount(data_ptr_t addr, idx_t off, int64_t n = 1) {
+  Store<int64_t>(Load<int64_t>(addr + off) + n, addr + off);
+}
+
+inline auto CheckedAdd(int64_t a, int64_t b) -> int64_t {
+  int64_t r;
+  if (__builtin_add_overflow(a, b, &r)) {
+    throw DataException("SUM out of range for BIGINT");
+  }
+  return r;
 }
 
 /**
  * @brief Lift "are there NULLs" and "is the argument read through a selection" to template
- *        arguments, then invoke `fn.operator()<HAS_NULLS, HAS_SEL>()`.
- *
- * The kernels below want both as compile-time constants — that is what makes the common all-valid,
- * flat case a branch-free loop. Doing it by hand costs a four-way ternary per aggregate; this keeps
- * the four instantiations while naming the choice once. The lambda inlines away entirely.
+ *        arguments, then invoke `fn.operator()<HAS_NULLS, HAS_SEL>()`: the all-valid flat case
+ *        becomes a branch-free loop.
  */
 template <class FN>
-static inline void DispatchNullsAndSelection(bool has_nulls, bool has_sel, FN &&fn) {
+inline void DispatchNullsAndSelection(bool has_nulls, bool has_sel, FN &&fn) {
   if (has_sel) {
     return has_nulls ? fn.template operator()<true, true>() : fn.template operator()<false, true>();
   }
   return has_nulls ? fn.template operator()<true, false>() : fn.template operator()<false, false>();
 }
 
-/** The typed kernels are instantiated on two compile-time legs so the common case pays for nothing:
- * `HAS_SEL` reads the argument through a selection (a dictionary straight from Orrify — never
- * materialized) or directly (`data[i]`, flat); `HAS_NULLS` makes the all-valid instantiation a
- * branch-free loop. `addrs[i]` is each row's group row, so the state stores scatter by nature. */
-
-/** @brief Bump every row's group count: COUNT(*), and every COUNT(x) case with nothing to skip. */
-static void UpdateCountStar(data_ptr_t *addrs, idx_t count, idx_t cnt_off) {
-  for (idx_t i = 0; i < count; i++) {
-    BumpCount(addrs[i], cnt_off);
-  }
-}
-
-/** @brief COUNT(x) with NULLs present: bump only the rows whose argument is non-NULL. */
-template <bool HAS_SEL>
-static void UpdateCountKernel(const SelectionVector *sel, const ValidityMask &validity, data_ptr_t *addrs, idx_t count,
-                              idx_t cnt_off) {
-  for (idx_t i = 0; i < count; i++) {
-    const idx_t row = HAS_SEL ? sel->GetIndex(i) : i;
-    if (validity.RowIsValid(row)) {
-      BumpCount(addrs[i], cnt_off);
-    }
-  }
-}
-
-template <class T, bool HAS_NULLS, bool HAS_SEL>
-static void UpdateSumKernel(const T *data, const SelectionVector *sel, const ValidityMask &validity, data_ptr_t *addrs,
-                            idx_t count, idx_t cnt_off, idx_t val_off) {
+/** @brief Visit every non-NULL argument row: `fn(i, row)` with `i` the input row, `row` the data index. */
+template <bool HAS_NULLS, bool HAS_SEL, class FN>
+inline void ForEachValid(const SelectionVector *sel, const ValidityMask &validity, idx_t count, FN &&fn) {
   for (idx_t i = 0; i < count; i++) {
     const idx_t row = HAS_SEL ? sel->GetIndex(i) : i;
     if constexpr (HAS_NULLS) {
@@ -75,128 +116,148 @@ static void UpdateSumKernel(const T *data, const SelectionVector *sel, const Val
         continue;
       }
     }
-    auto *addr = addrs[i];
-    BumpCount(addr, cnt_off);
-    Store<double>(Load<double>(addr + val_off) + static_cast<double>(data[row]), addr + val_off);
+    fn(i, row);
   }
 }
 
-template <class T, bool MIN, bool HAS_NULLS, bool HAS_SEL>
-static void UpdateMinMaxKernel(const T *data, const SelectionVector *sel, const ValidityMask &validity,
-                               data_ptr_t *addrs, idx_t count, idx_t cnt_off, idx_t val_off) {
-  for (idx_t i = 0; i < count; i++) {
-    const idx_t row = HAS_SEL ? sel->GetIndex(i) : i;
-    if constexpr (HAS_NULLS) {
-      if (!validity.RowIsValid(row)) {
-        continue;
-      }
-    }
-    auto *addr = addrs[i];
-    const auto cnt = Load<int64_t>(addr + cnt_off);
-    const auto x = static_cast<double>(data[row]);
-    // cnt == 0 means "no extreme yet", so the first value seeds the state instead of folding.
-    Store<double>(cnt == 0 ? x : FoldExtreme<MIN>(Load<double>(addr + val_off), x), addr + val_off);
-    Store<int64_t>(cnt + 1, addr + cnt_off);
-  }
-}
-
-/** @brief The typed leg of one aggregate's update: pick the SUM / MIN / MAX kernel for element type `T`
- * and the right (all-valid vs masked) × (direct vs through-selection) instantiation. */
+/** @brief The typed update of one numeric argument type `T`. */
 template <class T>
-static void UpdateNumericAggregate(AggregationType type, const_data_ptr_t raw, const SelectionVector *sel,
-                                   const ValidityMask &validity, data_ptr_t *addrs, idx_t count, idx_t cnt_off,
-                                   idx_t val_off) {
-  const auto *data = reinterpret_cast<const T *>(raw);
-  const bool has_nulls = !validity.AllValid();
-  const bool has_sel = sel != nullptr;
-
-  // COUNT(*) and COUNT(x) are answered before we get here, so only the four value aggregates remain.
-  if (IsSumLike(type)) {
-    return DispatchNullsAndSelection(has_nulls, has_sel, [&]<bool HAS_NULLS, bool HAS_SEL>() {
-      UpdateSumKernel<T, HAS_NULLS, HAS_SEL>(data, sel, validity, addrs, count, cnt_off, val_off);
-    });
-  }
-  if (type == AggregationType::MinAggregate) {
-    return DispatchNullsAndSelection(has_nulls, has_sel, [&]<bool HAS_NULLS, bool HAS_SEL>() {
-      UpdateMinMaxKernel<T, true, HAS_NULLS, HAS_SEL>(data, sel, validity, addrs, count, cnt_off, val_off);
-    });
-  }
-  if (type == AggregationType::MaxAggregate) {
-    return DispatchNullsAndSelection(has_nulls, has_sel, [&]<bool HAS_NULLS, bool HAS_SEL>() {
-      UpdateMinMaxKernel<T, false, HAS_NULLS, HAS_SEL>(data, sel, validity, addrs, count, cnt_off, val_off);
-    });
-  }
-  throw NotImplementedException(fmt::format("grouped aggregation: unsupported aggregate {}", type));
-}
-
-/** @brief A CONSTANT non-NULL argument: the value (and its NULL check) is hoisted out of the loop —
- * every row folds the SAME x, only the group states differ. */
-static void UpdateConstant(AggregationType type, double x, data_ptr_t *addrs, idx_t count, idx_t cnt_off,
-                           idx_t val_off) {
-  if (IsSumLike(type)) {
-    for (idx_t i = 0; i < count; i++) {
-      auto *addr = addrs[i];
-      BumpCount(addr, cnt_off);
-      Store<double>(Load<double>(addr + val_off) + x, addr + val_off);
+void UpdateTyped(const GroupedAggSlot &slot, const T *data, const SelectionVector *sel, const ValidityMask &validity,
+                 data_ptr_t *addrs, idx_t count) {
+  const auto off = slot.val_off_;
+  const HasValueBit bit(slot.val_col_);
+  DispatchNullsAndSelection(!validity.AllValid(), sel != nullptr, [&]<bool HAS_NULLS, bool HAS_SEL>() {
+    switch (slot.kind_) {
+      case GroupedAggKind::COUNT:
+        ForEachValid<HAS_NULLS, HAS_SEL>(sel, validity, count, [&](idx_t i, idx_t) { BumpCount(addrs[i], off); });
+        return;
+      case GroupedAggKind::SUM_INT:
+        if constexpr (std::is_integral_v<T>) {
+          ForEachValid<HAS_NULLS, HAS_SEL>(sel, validity, count, [&](idx_t i, idx_t row) {
+            auto *p = addrs[i];
+            Store<int64_t>(CheckedAdd(Load<int64_t>(p + off), static_cast<int64_t>(data[row])), p + off);
+            bit.Set(p);
+          });
+          return;
+        }
+        break;
+      case GroupedAggKind::SUM_DBL:
+        ForEachValid<HAS_NULLS, HAS_SEL>(sel, validity, count, [&](idx_t i, idx_t row) {
+          auto *p = addrs[i];
+          Store<double>(Load<double>(p + off) + static_cast<double>(data[row]), p + off);
+          bit.Set(p);
+        });
+        return;
+      case GroupedAggKind::AVG: {
+        const auto cnt_off = slot.cnt_off_;
+        ForEachValid<HAS_NULLS, HAS_SEL>(sel, validity, count, [&](idx_t i, idx_t row) {
+          auto *p = addrs[i];
+          Store<double>(Load<double>(p + off) + static_cast<double>(data[row]), p + off);
+          BumpCount(p, cnt_off);
+        });
+        return;
+      }
+      case GroupedAggKind::MINMAX: {
+        auto fold = [&]<bool MIN>() {
+          ForEachValid<HAS_NULLS, HAS_SEL>(sel, validity, count, [&](idx_t i, idx_t row) {
+            auto *p = addrs[i];
+            const T x = data[row];
+            if (bit.Get(p)) {
+              Store<T>(FoldExtreme<MIN>(Load<T>(p + off), x), p + off);
+            } else {
+              Store<T>(x, p + off);  // the first value seeds the extreme
+              bit.Set(p);
+            }
+          });
+        };
+        if (slot.type_ == AggregationType::MinAggregate) {
+          fold.template operator()<true>();
+        } else {
+          fold.template operator()<false>();
+        }
+        return;
+      }
+      case GroupedAggKind::MINMAX_DBL:
+      case GroupedAggKind::STR_MINMAX:
+        break;
     }
-    return;
-  }
-  for (idx_t i = 0; i < count; i++) {
-    auto *addr = addrs[i];
-    const auto cnt = Load<int64_t>(addr + cnt_off);
-    Store<double>(cnt == 0 ? x : FoldExtreme(type, Load<double>(addr + val_off), x), addr + val_off);
-    Store<int64_t>(cnt + 1, addr + cnt_off);
-  }
+    UNREACHABLE("UpdateGroupedAggregate: state kind does not match the argument type");
+  });
 }
 
-/** @brief Non-numeric argument: the boundary per-row path (matches the aggregates' numeric-only scope).
- * `GetValue` is encoding-aware, so this works for any vector type at logical row `i`. */
-static void UpdateFallbackAggregate(AggregationType type, Vector &arg, data_ptr_t *addrs, idx_t count, idx_t cnt_off,
-                                    idx_t val_off) {
-  const bool sum_like = IsSumLike(type);  // hoisted: it cannot change across the rows
+/** @brief A non-numeric argument (the per-row boundary path, double-valued as before). */
+void UpdateFallback(const GroupedAggSlot &slot, Vector &arg, data_ptr_t *addrs, idx_t count) {
+  const auto off = slot.val_off_;
+  const HasValueBit bit(slot.val_col_);
   for (idx_t i = 0; i < count; i++) {
     const auto val = arg.GetValue(i);
     if (val.IsNull()) {
       continue;
     }
-    const auto x = val.GetAs<double>();
-    auto *addr = addrs[i];
-    const auto cnt = Load<int64_t>(addr + cnt_off);
-    const auto cur = Load<double>(addr + val_off);
-    Store<double>(sum_like ? cur + x : (cnt == 0 ? x : FoldExtreme(type, cur, x)), addr + val_off);
-    Store<int64_t>(cnt + 1, addr + cnt_off);
+    auto *p = addrs[i];
+    switch (slot.kind_) {
+      case GroupedAggKind::COUNT:
+        BumpCount(p, off);
+        continue;
+      case GroupedAggKind::SUM_DBL:
+      case GroupedAggKind::AVG:
+        Store<double>(Load<double>(p + off) + val.GetAs<double>(), p + off);
+        if (slot.kind_ == GroupedAggKind::AVG) {
+          BumpCount(p, slot.cnt_off_);
+        } else {
+          bit.Set(p);
+        }
+        continue;
+      case GroupedAggKind::MINMAX_DBL: {
+        const auto x = val.GetAs<double>();
+        Store<double>(bit.Get(p) ? FoldExtreme(slot.type_, Load<double>(p + off), x) : x, p + off);
+        bit.Set(p);
+        continue;
+      }
+      default:
+        UNREACHABLE("UpdateGroupedAggregate: state kind does not match the argument type");
+    }
   }
 }
 
-/** @brief Route SUM/MIN/MAX to the tight loop instantiated for the argument's physical type. */
-static void UpdateByPhysicalType(AggregationType type, Vector &arg, const_data_ptr_t data, const SelectionVector *sel,
-                                 const ValidityMask &validity, data_ptr_t *addrs, idx_t count, idx_t cnt_off,
-                                 idx_t val_off) {
-  const auto ptype = arg.GetLogicalType().GetPhysicalType();
-  DispatchNumericPhysicalType(
-      ptype, [&]<class T>() { UpdateNumericAggregate<T>(type, data, sel, validity, addrs, count, cnt_off, val_off); },
-      [&]() { UpdateFallbackAggregate(type, arg, addrs, count, cnt_off, val_off); });
+template <class T, bool MIN>
+void CombineExtreme(const GroupedAggSlot &slot, const data_ptr_t *src, const data_ptr_t *dst, idx_t count) {
+  const auto off = slot.val_off_;
+  const HasValueBit bit(slot.val_col_);
+  for (idx_t i = 0; i < count; i++) {
+    if (!bit.Get(src[i])) {
+      continue;
+    }
+    const T x = Load<T>(src[i] + off);
+    auto *d = dst[i];
+    Store<T>(bit.Get(d) ? FoldExtreme<MIN>(Load<T>(d + off), x) : x, d + off);
+    bit.Set(d);
+  }
 }
 
-void UpdateOneAggregate(AggregationType type, Vector &arg, data_ptr_t *addrs, idx_t count, idx_t cnt_off,
-                        idx_t val_off) {
-  if (type == AggregationType::CountStarAggregate) {
-    return UpdateCountStar(addrs, count, cnt_off);
+template <class T>
+void CombineExtremeTyped(const GroupedAggSlot &slot, const data_ptr_t *src, const data_ptr_t *dst, idx_t count) {
+  if (slot.type_ == AggregationType::MinAggregate) {
+    CombineExtreme<T, true>(slot, src, dst, count);
+  } else {
+    CombineExtreme<T, false>(slot, src, dst, count);
   }
-  if (arg.GetVectorType() == VectorType::CONSTANT_VECTOR) {
-    const auto val = arg.GetValue(0);
-    if (val.IsNull()) {
-      return;  // a NULL constant contributes nothing (COUNT(*) was handled above)
-    }
-    if (type == AggregationType::CountAggregate) {
-      return UpdateCountStar(addrs, count, cnt_off);  // every row is the same non-NULL value
-    }
-    return UpdateConstant(type, val.GetAs<double>(), addrs, count, cnt_off, val_off);
-  }
+}
 
+}  // namespace
+
+void UpdateGroupedAggregate(const GroupedAggSlot &slot, Vector &arg, data_ptr_t *addrs, idx_t count) {
+  if (slot.type_ == AggregationType::CountStarAggregate) {
+    for (idx_t i = 0; i < count; i++) {
+      BumpCount(addrs[i], slot.val_off_);
+    }
+    return;
+  }
+  if (arg.GetVectorType() == VectorType::CONSTANT_VECTOR && ConstantVector::IsNull(arg)) {
+    return;  // a NULL constant contributes nothing
+  }
   // A FLAT argument is read directly; anything else goes through Orrify — a dictionary hands over
-  // its child data + selection with NO materialization, so the kernels do one pass reading
-  // `data[sel[i]]` instead of a normalify-copy followed by a flat pass.
+  // its child data + selection with no materialization.
   const_data_ptr_t data = nullptr;
   const SelectionVector *sel = nullptr;
   const ValidityMask *validity = nullptr;
@@ -210,16 +271,68 @@ void UpdateOneAggregate(AggregationType type, Vector &arg, data_ptr_t *addrs, id
     sel = vdata.sel_;
     validity = vdata.validity_;
   }
-
-  if (type == AggregationType::CountAggregate) {
-    // COUNT never reads the data: all-valid counts every row no matter how they are selected.
-    if (validity->AllValid()) {
-      return UpdateCountStar(addrs, count, cnt_off);
+  if (slot.kind_ == GroupedAggKind::COUNT && validity->AllValid()) {
+    for (idx_t i = 0; i < count; i++) {
+      BumpCount(addrs[i], slot.val_off_);  // COUNT never reads the data
     }
-    return sel != nullptr ? UpdateCountKernel<true>(sel, *validity, addrs, count, cnt_off)
-                          : UpdateCountKernel<false>(sel, *validity, addrs, count, cnt_off);
+    return;
   }
-  UpdateByPhysicalType(type, arg, data, sel, *validity, addrs, count, cnt_off, val_off);
+  if (slot.kind_ == GroupedAggKind::MINMAX_DBL) {
+    return UpdateFallback(slot, arg, addrs, count);
+  }
+  DispatchNumericPhysicalType(
+      arg.GetLogicalType().GetPhysicalType(),
+      [&]<class T>() {
+        UpdateTyped<T>(slot, reinterpret_cast<const T *>(data), sel, *validity, addrs, count);
+      },
+      [&]() { UpdateFallback(slot, arg, addrs, count); });
+}
+
+void CombineGroupedAggregate(const GroupedAggSlot &slot, const data_ptr_t *src, const data_ptr_t *dst, idx_t count) {
+  const auto off = slot.val_off_;
+  const HasValueBit bit(slot.val_col_);
+  switch (slot.kind_) {
+    case GroupedAggKind::COUNT:
+      for (idx_t i = 0; i < count; i++) {
+        BumpCount(dst[i], off, Load<int64_t>(src[i] + off));
+      }
+      return;
+    case GroupedAggKind::SUM_INT:
+      for (idx_t i = 0; i < count; i++) {
+        if (bit.Get(src[i])) {
+          Store<int64_t>(CheckedAdd(Load<int64_t>(dst[i] + off), Load<int64_t>(src[i] + off)), dst[i] + off);
+          bit.Set(dst[i]);
+        }
+      }
+      return;
+    case GroupedAggKind::SUM_DBL:
+      for (idx_t i = 0; i < count; i++) {
+        if (bit.Get(src[i])) {
+          Store<double>(Load<double>(dst[i] + off) + Load<double>(src[i] + off), dst[i] + off);
+          bit.Set(dst[i]);
+        }
+      }
+      return;
+    case GroupedAggKind::AVG: {
+      const auto cnt_off = slot.cnt_off_;
+      for (idx_t i = 0; i < count; i++) {
+        Store<double>(Load<double>(dst[i] + off) + Load<double>(src[i] + off), dst[i] + off);
+        BumpCount(dst[i], cnt_off, Load<int64_t>(src[i] + cnt_off));
+      }
+      return;
+    }
+    case GroupedAggKind::MINMAX:
+      DispatchNumericPhysicalType(
+          slot.val_type_.GetPhysicalType(), [&]<class T>() { CombineExtremeTyped<T>(slot, src, dst, count); },
+          [&]() { UNREACHABLE("CombineGroupedAggregate: MIN/MAX over a non-numeric state"); });
+      return;
+    case GroupedAggKind::MINMAX_DBL:
+      CombineExtremeTyped<double>(slot, src, dst, count);
+      return;
+    case GroupedAggKind::STR_MINMAX:
+      break;
+  }
+  UNREACHABLE("CombineGroupedAggregate: string MIN/MAX is combined by its table");
 }
 
 }  // namespace bumblebee

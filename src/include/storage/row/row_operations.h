@@ -152,6 +152,9 @@ inline void RowSetAllValid(data_ptr_t row, idx_t flag_width) {
 /** @brief Clear the validity bit for column `col_no` (mark it NULL). */
 inline void RowSetInvalid(data_ptr_t row, idx_t col_no) { row[col_no >> 3] &= ~(uint8_t(1) << (col_no & 7)); }
 
+/** @brief Set the validity bit for column `col_no` (mark it non-NULL). */
+inline void RowSetValid(data_ptr_t row, idx_t col_no) { row[col_no >> 3] |= uint8_t(1) << (col_no & 7); }
+
 /** @return True if column `col_no` of this row is valid (not NULL). */
 inline auto RowIsValid(const_data_ptr_t row, idx_t col_no) -> bool {
   return (row[col_no >> 3] & (uint8_t(1) << (col_no & 7))) != 0;

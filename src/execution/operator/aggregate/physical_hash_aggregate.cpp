@@ -64,128 +64,110 @@ static auto PartitionOf(hash_t hash) -> idx_t {
   return static_cast<idx_t>(hash >> kPartitionShift) & (kMergePartitions - 1);
 }
 
-// Column addressing for the group-table row and for every chunk shaped like it (the transport and
-// merge chunks): the group-by columns come first, then a (count, value) PAIR per aggregate.
-//
-// Spelling `num_groups + 2 * a` and `num_groups + 2 * a + 1` at each of the ~17 use sites is how a
-// count slot ends up read as a value slot, so the convention is named here instead.
-
-/** @return The column holding aggregate `a`'s running count. */
-static constexpr auto CountColumnOf(idx_t num_groups, idx_t a) -> idx_t { return num_groups + 2 * a; }
-
-/** @return The column holding aggregate `a`'s running value (or its off-row string index). */
-static constexpr auto ValueColumnOf(idx_t num_groups, idx_t a) -> idx_t { return num_groups + 2 * a + 1; }
-
-/** @return True when aggregate `a` is MIN/MAX over a VARCHAR — the string extreme needs off-row state. */
-static auto IsStringMinMax(AggregationType type, const LogicalType &out_type) -> bool {
-  return IsExtremeAgg(type) && out_type.GetPhysicalType() == PhysicalType::STRING;
+/** @return Each aggregate's argument type (what its state is shaped around). */
+static auto ArgTypes(const std::vector<AbstractExpressionRef> &aggregates) -> std::vector<LogicalType> {
+  std::vector<LogicalType> types;
+  types.reserve(aggregates.size());
+  for (const auto &a : aggregates) {
+    types.push_back(a->GetReturnType().GetType());
+  }
+  return types;
 }
 
-/** @brief Per-aggregate flag: is this a string MIN/MAX (1) or a numeric aggregate (0)? */
-static auto StringMinMaxFlags(const std::vector<AggregationType> &agg_types, const Schema &schema, idx_t num_groups)
-    -> std::vector<char> {
-  std::vector<char> flags(agg_types.size(), 0);
+/**
+ * @brief Each aggregate's state slot, with its row columns placed after the group-by columns in
+ * aggregate order. Byte offsets are filled in by the table that uses them.
+ */
+static auto MakeSlots(const std::vector<AggregationType> &agg_types, const std::vector<LogicalType> &arg_types,
+                      idx_t num_groups) -> std::vector<GroupedAggSlot> {
+  std::vector<GroupedAggSlot> slots;
+  slots.reserve(agg_types.size());
+  idx_t col = num_groups;
   for (idx_t a = 0; a < agg_types.size(); a++) {
-    flags[a] = IsStringMinMax(agg_types[a], schema.GetColumn(num_groups + a).GetType()) ? 1 : 0;
+    auto slot = MakeGroupedAggSlot(agg_types[a], arg_types[a]);
+    slot.val_col_ = col;
+    col += slot.ColumnCount();
+    slots.push_back(std::move(slot));
   }
-  return flags;
+  return slots;
 }
 
 /**
- * @brief The physical type of each aggregate's in-row value slot.
- *
- * A numeric aggregate accumulates a DOUBLE in place. A string MIN/MAX cannot store a growable
- * payload inside the fixed-width row, so its slot holds a BIGINT: a 1-based index (0 = "no value
- * yet") into the table's off-row `str_vals_`, whose bytes live in the table's own `StringHeap`.
+ * @brief The group-table layout: the group-by columns (the key), then each aggregate's state
+ * columns (see GroupedAggKind) — the state lives INSIDE the row, next to its key. One row = one
+ * group = one contiguous blob; no per-group heap allocations to chase (except a string MIN/MAX,
+ * whose extreme lives off-row via an index slot).
  */
-static auto RowValueTypes(const std::vector<char> &str_flags) -> std::vector<LogicalType> {
-  std::vector<LogicalType> types;
-  types.reserve(str_flags.size());
-  for (const char is_str : str_flags) {
-    types.emplace_back(is_str ? LogicalTypeId::BIGINT : LogicalTypeId::DOUBLE);
-  }
-  return types;
-}
-
-/**
- * @brief The physical type of each aggregate's value column when the state is TRANSPORTED between
- * tasks (Combine → merge buffers): VARCHAR for a string MIN/MAX (the extreme rides across as a real
- * string, re-homed into the buffer's heap), DOUBLE otherwise.
- */
-static auto TransportValueTypes(const std::vector<char> &str_flags, const Schema &schema, idx_t num_groups)
-    -> std::vector<LogicalType> {
-  std::vector<LogicalType> types;
-  types.reserve(str_flags.size());
-  for (idx_t a = 0; a < str_flags.size(); a++) {
-    types.emplace_back(str_flags[a] ? schema.GetColumn(num_groups + a).GetType() : LogicalType(LogicalTypeId::DOUBLE));
-  }
-  return types;
-}
-
-/**
- * @brief The group-table layout: the group-by columns (the key), then per aggregate a BIGINT count
- * and a value slot (`val_types[a]`) — the accumulator state lives INSIDE the row, next to its key.
- * One row = one group = one contiguous blob; no per-group heap allocations to chase (except a
- * string MIN/MAX, whose extreme lives off-row via the index slot). COUNT uses only the count; SUM
- * accumulates in the value; MIN/MAX keep the extreme in the value, where "state initialized" is
- * simply count > 0 (every non-NULL update bumps the count).
- */
-static auto GroupTableTypes(const std::vector<LogicalType> &group_types, const std::vector<LogicalType> &val_types)
+static auto GroupTableTypes(const std::vector<LogicalType> &group_types, const std::vector<GroupedAggSlot> &slots)
     -> std::vector<LogicalType> {
   auto types = group_types;
-  for (const auto &val_type : val_types) {
-    types.emplace_back(LogicalTypeId::BIGINT);
-    types.emplace_back(val_type);
+  for (const auto &slot : slots) {
+    types.push_back(slot.val_type_);
+    if (slot.kind_ == GroupedAggKind::AVG) {
+      types.emplace_back(LogicalTypeId::BIGINT);
+    }
   }
   return types;
 }
 
+/** @brief A one-value constant of `type`: zero, and NULL when `is_null` (a new group's initial state). */
+static auto ZeroConstant(const LogicalType &type, bool is_null) -> Vector {
+  Vector v(type, /*create_data=*/true, /*zero_data=*/true, 1);
+  v.SetVectorType(VectorType::CONSTANT_VECTOR);
+  ConstantVector::SetNull(v, is_null);
+  return v;
+}
+
 /**
- * @brief One aggregation table: the group rows with embedded state, plus the layout offsets of each
- * aggregate's count/value slot. Used both for a sink task's local table and for a source task's
- * per-partition final table.
+ * @brief One aggregation table: the group rows with embedded state. Used both for a sink task's
+ * local table and for a source task's per-partition final table (all share one row layout).
  *
  * String MIN/MAX aggregates keep their running extreme OFF the row: the row slot holds a 1-based
  * index into `str_vals_` (0 = unset), and the extreme's bytes are owned by `str_heap_`. Because the
  * table owns both, every group row referencing them stays valid for the table's whole lifetime.
  */
 struct GroupedAggState {
-  GroupedAggState(const std::vector<LogicalType> &group_types, const std::vector<AggregationType> &agg_types,
-                  std::vector<char> str_flags, const std::vector<LogicalType> &row_val_types,
+  GroupedAggState(const std::vector<LogicalType> &group_types, std::vector<GroupedAggSlot> slots,
                   idx_t initial_capacity = PRLHashTable::INITIAL_CAPACITY)
-      : ht_(GroupTableTypes(group_types, row_val_types), group_types.size(), /*null_equal_keys=*/true,
-            initial_capacity),
+      : ht_(GroupTableTypes(group_types, slots), group_types.size(), /*null_equal_keys=*/true, initial_capacity),
         num_groups_(group_types.size()),
-        agg_types_(agg_types),
-        str_flags_(std::move(str_flags)) {
+        slots_(std::move(slots)) {
     const auto &offsets = ht_.GetLayout().GetOffsets();
-    cnt_offs_.reserve(agg_types.size());
-    val_offs_.reserve(agg_types.size());
-    for (idx_t a = 0; a < agg_types.size(); a++) {
-      cnt_offs_.push_back(offsets[CountColumn(a)]);
-      val_offs_.push_back(offsets[ValueColumn(a)]);
+    for (auto &slot : slots_) {
+      slot.val_off_ = offsets[slot.val_col_];
+      switch (slot.kind_) {
+        case GroupedAggKind::COUNT:
+        case GroupedAggKind::STR_MINMAX:
+          init_.push_back(ZeroConstant(slot.val_type_, /*is_null=*/false));
+          break;
+        case GroupedAggKind::AVG:
+          slot.cnt_off_ = offsets[slot.val_col_ + 1];
+          init_.push_back(ZeroConstant(slot.val_type_, /*is_null=*/false));
+          init_.push_back(ZeroConstant(LogicalType(LogicalTypeId::BIGINT), /*is_null=*/false));
+          break;
+        default:
+          // SUM/MIN/MAX: no value yet, which the value column's validity bit records. The zero
+          // underneath is what a SUM adds its first value to.
+          init_.push_back(ZeroConstant(slot.val_type_, /*is_null=*/true));
+          break;
+      }
     }
+    init_chunk_.Initialize(ht_.GetTypes());
   }
-
-  /** @return The column holding aggregate `a`'s count, in this table's row layout. */
-  [[nodiscard]] auto CountColumn(idx_t a) const -> idx_t { return CountColumnOf(num_groups_, a); }
-
-  /** @return The column holding aggregate `a`'s value, in this table's row layout. */
-  [[nodiscard]] auto ValueColumn(idx_t a) const -> idx_t { return ValueColumnOf(num_groups_, a); }
 
   PRLHashTable ht_;
   idx_t num_groups_;
-  std::vector<AggregationType> agg_types_;
-  std::vector<char> str_flags_;
-  std::vector<idx_t> cnt_offs_;
-  std::vector<idx_t> val_offs_;
+  std::vector<GroupedAggSlot> slots_;
   /** Off-row running extremes for string MIN/MAX (index-referenced from the rows); bytes in `str_heap_`. */
   std::vector<string_t> str_vals_;
   StringHeap str_heap_;
+  /** A new group's initial state, one constant per state column; `init_chunk_` pairs them with keys. */
+  std::vector<Vector> init_;
+  DataChunk init_chunk_;
 
   /** @brief Fold one string into the group at `addr`'s extreme for aggregate `a` (allocates on first). */
   void FoldString(idx_t a, data_ptr_t addr, const string_t &incoming) {
-    const auto val_off = val_offs_[a];
+    const auto val_off = slots_[a].val_off_;
     const auto idx = Load<int64_t>(addr + val_off);
     if (idx == 0) {
       str_vals_.push_back(str_heap_.AddString(incoming));
@@ -193,155 +175,64 @@ struct GroupedAggState {
       return;
     }
     auto &cur = str_vals_[idx - 1];
-    if (TakesExtreme(agg_types_[a], cur, incoming)) {
+    if (TakesExtreme(slots_[a].type_, cur, incoming)) {
       cur = str_heap_.AddString(incoming);  // copy only once we know it wins
     }
   }
 
   /**
-   * @brief Sink path: find-or-create the groups of `group_chunk`; new groups start with zeroed state
-   * (the zero constants ride the scatter). Returns the group-row address of every input row.
+   * @brief Find-or-create the groups whose keys are `keys` (the group-by columns only); a new group
+   * starts with the initial state. Writes every row's group-row address to `addresses`.
    */
-  void AddGroups(DataChunk &group_chunk, Vector &hashes, Vector &addresses) {
-    const idx_t count = group_chunk.GetSize();
-    if (!add_scratch_ready_) {
-      // Reusable: a partitioned sink calls this up to kMergePartitions times per input chunk,
-      // so a per-call Initialize (an allocation per column) would dominate small sub-batches.
-      add_scratch_.Initialize(ht_.GetTypes());
-      add_scratch_ready_ = true;
-    }
+  void FindOrCreate(DataChunk &keys, Vector &hashes, Vector &addresses) {
     for (idx_t g = 0; g < num_groups_; g++) {
-      add_scratch_.data_[g].Reference(group_chunk.data_[g]);
+      init_chunk_.data_[g].Reference(keys.data_[g]);
     }
-    for (idx_t a = 0; a < agg_types_.size(); a++) {
-      add_scratch_.data_[CountColumn(a)].Reference(zero_cnt_);
-      add_scratch_.data_[ValueColumn(a)].Reference(str_flags_[a] ? zero_idx_ : zero_dbl_);
+    for (idx_t c = 0; c < init_.size(); c++) {
+      init_chunk_.data_[num_groups_ + c].Reference(init_[c]);
     }
-    add_scratch_.SetCardinality(count);
-    ht_.FindOrCreateGroups(hashes, add_scratch_, addresses);
+    init_chunk_.SetCardinality(keys.GetSize());
+    ht_.FindOrCreateGroups(hashes, init_chunk_, addresses);
   }
-
-  /** AddGroups scratch (see there) plus the shared zero-state constants new groups scatter with. */
-  DataChunk add_scratch_;
-  bool add_scratch_ready_{false};
-  Vector zero_cnt_{Value(static_cast<int64_t>(0))};
-  Vector zero_dbl_{Value(static_cast<double>(0))};
-  Vector zero_idx_{Value(static_cast<int64_t>(0))};  // string MIN/MAX: 0 = "no extreme yet"
 
   /** @brief Fold a whole vector of string arguments into aggregate `a` for each row's group. */
   void UpdateStringAggregate(idx_t a, Vector &arg, data_ptr_t *addrs, idx_t count) {
     VectorData vdata;
     arg.Orrify(count, vdata);
     const auto *data = reinterpret_cast<const string_t *>(vdata.data_);
-    const auto cnt_off = cnt_offs_[a];
     for (idx_t i = 0; i < count; i++) {
       const idx_t row = vdata.sel_->GetIndex(i);
       if (vdata.validity_ != nullptr && !vdata.validity_->RowIsValid(row)) {
         continue;  // NULL argument: MIN/MAX skip it
       }
-      auto *addr = addrs[i];
-      FoldString(a, addr, data[row]);
-      Store<int64_t>(Load<int64_t>(addr + cnt_off) + 1, addr + cnt_off);
+      FoldString(a, addrs[i], data[row]);
     }
   }
 
   /**
-   * @brief Merge path: fold a full-layout chunk (group columns + carried state columns) in.
+   * @brief Merge path: fold the group rows `src_rows` of table `src` (same layout) into this table.
    *
-   * A row whose group is NEW carries its numeric state into the table via the scatter itself; a row
-   * whose group already exists merges state-into-state (counts add; SUM adds values; MIN/MAX keep
-   * the extreme, where a zero source count means "no state to merge"). String MIN/MAX never rides
-   * the scatter (the row slot is only an index): its extreme is folded off-row for new and existing
-   * groups alike, and its count is bumped exactly like the numeric aggregates.
+   * Only the keys travel through vectors (`keys`, gathered from the source rows by the caller, with
+   * their stored `hashes`): the lookup yields each row's target row, and every state is combined
+   * straight from the source row into the target row — a new group's freshly initialized state
+   * included, so new and existing groups take the same path.
    */
-  void MergeChunk(DataChunk &full_chunk, Vector *stored_hashes = nullptr) {
-    const idx_t count = full_chunk.GetSize();
-    if (count == 0) {
-      return;
-    }
-    // Rows coming from another table carry their key hash: reuse it rather than re-hashing the keys
-    // (for long string keys the hash is a large share of the merge).
-    Vector hashes{LogicalType{LogicalTypeId::UBIGINT}, count};
-    if (stored_hashes != nullptr) {
-      hashes.Reference(*stored_hashes);
-    } else {
-      DataChunk group_view;
-      group_view.Initialize(std::vector<LogicalType>(ht_.GetTypes().begin(), ht_.GetTypes().begin() + num_groups_));
-      for (idx_t g = 0; g < num_groups_; g++) {
-        group_view.data_[g].Reference(full_chunk.data_[g]);
-      }
-      group_view.SetCardinality(count);
-      group_view.Hash(hashes);
-    }
-
-    // Scatter new groups using a ROW-typed view: the transported string columns are VARCHAR, but the
-    // row's string slot is a BIGINT index, so a new group's string slot must start at 0 (unset) —
-    // its extreme is folded off-row below, never through the scatter.
-    Vector zero_idx{Value(static_cast<int64_t>(0))};
-    DataChunk row_view;
-    row_view.Initialize(ht_.GetTypes());
-    for (idx_t g = 0; g < num_groups_; g++) {
-      row_view.data_[g].Reference(full_chunk.data_[g]);
-    }
-    for (idx_t a = 0; a < agg_types_.size(); a++) {
-      row_view.data_[CountColumn(a)].Reference(full_chunk.data_[CountColumn(a)]);
-      row_view.data_[ValueColumn(a)].Reference(str_flags_[a] ? zero_idx : full_chunk.data_[ValueColumn(a)]);
-    }
-    row_view.SetCardinality(count);
-
+  void Combine(const GroupedAggState &src, DataChunk &keys, Vector &hashes, const data_ptr_t *src_rows) {
+    const idx_t count = keys.GetSize();
     Vector addresses{LogicalType{LogicalTypeId::UBIGINT}, count};
-    SelectionVector new_sel(count);
-    idx_t new_count = 0;
-    ht_.FindOrCreateGroups(hashes, row_view, addresses, &new_sel, &new_count);
-
-    std::array<bool, STANDARD_VECTOR_SIZE> is_new{};
-    for (idx_t k = 0; k < new_count; k++) {
-      is_new[new_sel.GetIndex(k)] = true;
-    }
-
-    auto *addrs = FlatVector::GetData<data_ptr_t>(addresses);
-    for (idx_t a = 0; a < agg_types_.size(); a++) {
-      full_chunk.data_[CountColumn(a)].Normalify(count);
-      full_chunk.data_[ValueColumn(a)].Normalify(count);
-      const auto *src_cnt = FlatVector::GetData<int64_t>(full_chunk.data_[CountColumn(a)]);
-      const auto cnt_off = cnt_offs_[a];
-      const auto val_off = val_offs_[a];
-      const auto type = agg_types_[a];
-
-      if (str_flags_[a]) {
-        // A new group's count rode the scatter; an existing group's count adds. The extreme is
-        // folded off-row for both (the index slot started unset for a new group).
-        const auto *src_val = FlatVector::GetData<string_t>(full_chunk.data_[ValueColumn(a)]);
-        for (idx_t i = 0; i < count; i++) {
-          if (src_cnt[i] == 0) {
-            continue;
-          }
-          auto *addr = addrs[i];
-          FoldString(a, addr, src_val[i]);
-          if (!is_new[i]) {
-            Store<int64_t>(Load<int64_t>(addr + cnt_off) + src_cnt[i], addr + cnt_off);
-          }
-        }
+    FindOrCreate(keys, hashes, addresses);
+    const auto *dst = FlatVector::GetData<data_ptr_t>(addresses);
+    for (idx_t a = 0; a < slots_.size(); a++) {
+      const auto &slot = slots_[a];
+      if (slot.kind_ != GroupedAggKind::STR_MINMAX) {
+        CombineGroupedAggregate(slot, src_rows, dst, count);
         continue;
       }
-
-      const auto *src_val = FlatVector::GetData<double>(full_chunk.data_[ValueColumn(a)]);
-      const bool sum_like = IsSumLike(type);
       for (idx_t i = 0; i < count; i++) {
-        if (is_new[i] || src_cnt[i] == 0) {
-          continue;  // a new group's state rode the scatter; an empty source state merges to nothing
+        const auto idx = Load<int64_t>(src_rows[i] + slot.val_off_);
+        if (idx != 0) {
+          FoldString(a, dst[i], src.str_vals_[idx - 1]);
         }
-        auto *addr = addrs[i];
-        const auto dst_cnt = Load<int64_t>(addr + cnt_off);
-        const auto cur = Load<double>(addr + val_off);
-        if (sum_like) {
-          // AVG merges like SUM: add the partial value sums (and counts, handled below).
-          Store<double>(cur + src_val[i], addr + val_off);
-        } else if (IsExtremeAgg(type)) {
-          // dst_cnt == 0 means this group has no extreme yet, so the source's seeds it.
-          Store<double>(dst_cnt == 0 ? src_val[i] : FoldExtreme(type, cur, src_val[i]), addr + val_off);
-        }
-        Store<int64_t>(dst_cnt + src_cnt[i], addr + cnt_off);
       }
     }
   }
@@ -368,12 +259,10 @@ struct HashAggGlobalSinkState : GlobalSinkState {
   };
 
   std::vector<LogicalType> group_types_;
-  std::vector<char> str_flags_;
-  std::vector<LogicalType> row_val_types_;
-  /** Row layout (string value slots are BIGINT indices) — the hash table and the local/final scans. */
+  /** Every aggregate's state slot (offsets are per table, but all tables share one layout). */
+  std::vector<GroupedAggSlot> slots_;
+  /** The group-row layout — the hash tables and the final scan. */
   std::vector<LogicalType> row_types_;
-  /** Transport layout (string value columns are VARCHAR) — the merge buffers crossing tasks. */
-  std::vector<LogicalType> transport_types_;
   std::array<MergePartition, kMergePartitions> partitions_;
 };
 
@@ -386,11 +275,6 @@ struct HashAggLocalSinkState : LocalSinkState {
   /** Reused per Sink call: Execute() re-references their columns, so no per-chunk allocation. */
   DataChunk group_chunk_;
   DataChunk args_;
-
-  std::vector<char> str_flags_;
-  std::vector<LogicalType> row_val_types_;
-  std::vector<LogicalType> row_types_;
-  std::vector<LogicalType> transport_types_;
 };
 
 struct HashAggGlobalSourceState : GlobalSourceState {
@@ -412,11 +296,8 @@ auto PhysicalHashAggregate::GetGlobalSinkState(ClientContext & /*context*/) cons
   for (const auto &g : group_bys_) {
     gs->group_types_.push_back(g->GetReturnType().GetType());
   }
-  gs->str_flags_ = StringMinMaxFlags(agg_types_, *output_schema_, group_bys_.size());
-  gs->row_val_types_ = RowValueTypes(gs->str_flags_);
-  gs->row_types_ = GroupTableTypes(gs->group_types_, gs->row_val_types_);
-  gs->transport_types_ =
-      GroupTableTypes(gs->group_types_, TransportValueTypes(gs->str_flags_, *output_schema_, group_bys_.size()));
+  gs->slots_ = MakeSlots(agg_types_, ArgTypes(aggregates_), group_bys_.size());
+  gs->row_types_ = GroupTableTypes(gs->group_types_, gs->slots_);
   return gs;
 }
 
@@ -432,14 +313,8 @@ auto PhysicalHashAggregate::GetLocalSinkState(ExecutionContext &context) const -
     ls->agg_exec_->AddExpression(*a);
     ls->arg_types_.push_back(a->GetReturnType().GetType());
   }
-  auto str_flags = StringMinMaxFlags(agg_types_, *output_schema_, group_bys_.size());
-  auto row_val_types = RowValueTypes(str_flags);
-  ls->str_flags_ = str_flags;
-  ls->row_val_types_ = row_val_types;
-  ls->row_types_ = GroupTableTypes(ls->group_types_, row_val_types);
-  ls->transport_types_ =
-      GroupTableTypes(ls->group_types_, TransportValueTypes(str_flags, *output_schema_, group_bys_.size()));
-  ls->state_ = std::make_unique<GroupedAggState>(ls->group_types_, agg_types_, std::move(str_flags), row_val_types);
+  ls->state_ = std::make_unique<GroupedAggState>(ls->group_types_,
+                                                 MakeSlots(agg_types_, ls->arg_types_, group_bys_.size()));
   // Write each new group's row into its merge partition's blocks (DuckDB-style), so Combine hands
   // partitions off without copying and the merge reads each partition's rows sequentially.
   ls->state_->ht_.PartitionRows(kMergePartitions, kPartitionShift);
@@ -465,56 +340,20 @@ auto PhysicalHashAggregate::Sink(ExecutionContext & /*context*/, DataChunk &inpu
   ls.group_chunk_.Hash(hashes);
 
   Vector addresses{LogicalType{LogicalTypeId::UBIGINT}, count};
-  ls.state_->AddGroups(ls.group_chunk_, hashes, addresses);
+  ls.state_->FindOrCreate(ls.group_chunk_, hashes, addresses);
 
   // Fold each aggregate's whole argument vector into the row-embedded states: one typed columnar
   // kernel per aggregate for the numeric ones, an off-row lexicographic fold for string MIN/MAX.
   auto *addrs = FlatVector::GetData<data_ptr_t>(addresses);
-  for (idx_t a = 0; a < agg_types_.size(); a++) {
-    if (ls.state_->str_flags_[a]) {
+  const auto &slots = ls.state_->slots_;
+  for (idx_t a = 0; a < slots.size(); a++) {
+    if (slots[a].kind_ == GroupedAggKind::STR_MINMAX) {
       ls.state_->UpdateStringAggregate(a, ls.args_.data_[a], addrs, count);
     } else {
-      UpdateOneAggregate(agg_types_[a], ls.args_.data_[a], addrs, count, ls.state_->cnt_offs_[a],
-                         ls.state_->val_offs_[a]);
+      UpdateGroupedAggregate(slots[a], ls.args_.data_[a], addrs, count);
     }
   }
   return SinkResultType::NEED_MORE_INPUT;
-}
-
-/**
- * @brief Materialize a scanned row chunk (string value slots = indices) into a transport chunk
- * (string value columns = real VARCHAR), so the state can cross the merge boundary as strings.
- *
- * Numeric columns (groups, counts, numeric values) are referenced zero-copy; a string MIN/MAX value
- * column is rebuilt from `state.str_vals_` (an unset index — the group saw no non-NULL string —
- * becomes an empty string, which the merge drops because its count is 0).
- */
-static void BuildTransportChunk(const GroupedAggState &state, idx_t num_groups, DataChunk &row_chunk, DataChunk &out);
-
-static void BuildTransportChunk(const GroupedAggState &state, idx_t num_groups, DataChunk &row_chunk, DataChunk &out) {
-  const idx_t n = row_chunk.GetSize();
-  out.Reset();
-  for (idx_t c = 0; c < num_groups; c++) {
-    out.data_[c].Reference(row_chunk.data_[c]);
-  }
-  for (idx_t a = 0; a < state.agg_types_.size(); a++) {
-    const idx_t cnt_col = CountColumnOf(num_groups, a);
-    const idx_t val_col = ValueColumnOf(num_groups, a);
-    out.data_[cnt_col].Reference(row_chunk.data_[cnt_col]);
-    if (!state.str_flags_[a]) {
-      out.data_[val_col].Reference(row_chunk.data_[val_col]);
-      continue;
-    }
-    Vector &dst = out.data_[val_col];
-    dst.SetVectorType(VectorType::FLAT_VECTOR);
-    const auto *idxs = FlatVector::GetData<int64_t>(row_chunk.data_[val_col]);
-    auto *strs = FlatVector::GetData<string_t>(dst);
-    for (idx_t i = 0; i < n; i++) {
-      const auto idx = idxs[i];
-      strs[i] = idx == 0 ? StringVector::AddString(dst, "", 0) : StringVector::AddString(dst, state.str_vals_[idx - 1]);
-    }
-  }
-  out.SetCardinality(n);
 }
 
 void PhysicalHashAggregate::Combine(ExecutionContext & /*context*/, GlobalSinkState &gstate,
@@ -573,31 +412,24 @@ static auto PartitionRowCount(const HashAggGlobalSinkState::MergePartition &part
 /**
  * @brief Merge the slices of `parts` (their share of every sink table) into `table`.
  *
- * The rows are read where they are: the key columns are referenced in place (strings point into the
- * sink tables' rows, which stay alive until their slices are released) and the stored hashes are
- * reused. Batches are filled across slices — with many partitions one sink task's slice is often
- * only a few hundred rows, and merging slice by slice would run the lookup on tiny batches. (All
- * sink tables share one row layout, so one gather serves rows from any of them. The exception is a
+ * The rows are read where they are: only the key columns are gathered into vectors (strings point
+ * into the sink tables' rows, which stay alive until their slices are released), the stored hashes
+ * are reused, and every aggregate state is combined straight from the source row into its target
+ * row. Batches are filled across slices — with many partitions one sink task's slice is often only
+ * a few hundred rows, and merging slice by slice would run the lookup on tiny batches. (All sink
+ * tables share one row layout, so one gather serves rows from any of them. The exception is a
  * string MIN/MAX: its state indexes the source table's own side store, so then a batch never mixes
  * slices.) A slice drops its share of its sink table once all its rows are merged, so the last
  * partition to finish frees the table.
  */
-static void MergeSlices(const std::vector<HashAggGlobalSinkState::MergePartition *> &parts, GroupedAggState &table,
-                        idx_t num_groups, const std::vector<AggregationType> &agg_types,
-                        const std::vector<char> &str_flags, const std::vector<LogicalType> &row_val_types) {
-  std::vector<LogicalType> transport_vals;
-  transport_vals.reserve(agg_types.size());
+static void MergeSlices(const std::vector<HashAggGlobalSinkState::MergePartition *> &parts, GroupedAggState &table) {
+  const idx_t num_groups = table.num_groups_;
   bool has_string_state = false;
-  for (idx_t a = 0; a < agg_types.size(); a++) {
-    transport_vals.push_back(str_flags[a] ? LogicalType(LogicalTypeId::STRING) : row_val_types[a]);
-    has_string_state = has_string_state || str_flags[a] != 0;
+  for (const auto &slot : table.slots_) {
+    has_string_state = has_string_state || slot.kind_ == GroupedAggKind::STR_MINMAX;
   }
-  DataChunk scan_chunk;
-  scan_chunk.Initialize(table.ht_.GetTypes());
-  DataChunk transport_chunk;
-  transport_chunk.Initialize(GroupTableTypes(std::vector<LogicalType>(table.ht_.GetTypes().begin(),
-                                                                      table.ht_.GetTypes().begin() + num_groups),
-                                             transport_vals));
+  DataChunk keys;
+  keys.Initialize(std::vector<LogicalType>(table.ht_.GetTypes().begin(), table.ht_.GetTypes().begin() + num_groups));
   Vector rows{LogicalType{LogicalTypeId::UBIGINT}, STANDARD_VECTOR_SIZE};
   Vector hashes{LogicalType{LogicalTypeId::UBIGINT}, STANDARD_VECTOR_SIZE};
   auto *row_buf = FlatVector::GetData<data_ptr_t>(rows);
@@ -623,14 +455,13 @@ static void MergeSlices(const std::vector<HashAggGlobalSinkState::MergePartition
     if (fill == 0) {
       return;
     }
-    scan_chunk.Reset();
-    for (idx_t c = 0; c < scan_chunk.ColumnCount(); c++) {
-      RowOperations::FullScanColumn(batch_source->ht_.GetLayout(), rows, scan_chunk.data_[c], fill, c,
+    keys.Reset();
+    for (idx_t c = 0; c < num_groups; c++) {
+      RowOperations::FullScanColumn(batch_source->ht_.GetLayout(), rows, keys.data_[c], fill, c,
                                     /*copy_strings=*/false);
     }
-    scan_chunk.SetCardinality(fill);
-    BuildTransportChunk(*batch_source, num_groups, scan_chunk, transport_chunk);
-    table.MergeChunk(transport_chunk, &hashes);
+    keys.SetCardinality(fill);
+    table.Combine(*batch_source, keys, hashes, row_buf);
     fill = 0;
   };
 
@@ -673,8 +504,7 @@ static void MergeSlices(const std::vector<HashAggGlobalSinkState::MergePartition
  */
 static auto BuildPartitionTable(const std::vector<HashAggGlobalSinkState::MergePartition *> &parts,
                                 const std::vector<LogicalType> &group_types,
-                                const std::vector<AggregationType> &agg_types, const std::vector<char> &str_flags,
-                                const std::vector<LogicalType> &row_val_types) -> std::unique_ptr<GroupedAggState> {
+                                const std::vector<GroupedAggSlot> &slots) -> std::unique_ptr<GroupedAggState> {
   // The partitions' rows (from every sink task) bound their group count, so the directory can be
   // sized once — a high-cardinality partition (millions of mostly-unique groups) would otherwise
   // pay a dozen grow-and-rehash passes on the way up from the default capacity.
@@ -686,70 +516,61 @@ static auto BuildPartitionTable(const std::vector<HashAggGlobalSinkState::MergeP
   while (static_cast<double>(capacity) * PRLHashTable::LOAD_FACTOR <= static_cast<double>(total_rows)) {
     capacity <<= 1;
   }
-  auto table = std::make_unique<GroupedAggState>(group_types, agg_types, str_flags, row_val_types, capacity);
+  auto table = std::make_unique<GroupedAggState>(group_types, slots, capacity);
   // Partitions never share a group, so several can be merged into one table exactly as one is.
-  MergeSlices(parts, *table, group_types.size(), agg_types, str_flags, row_val_types);
+  MergeSlices(parts, *table);
   return table;
 }
 
 /**
- * @brief Finalize ONE numeric aggregate's output column from its (count, value) state columns.
+ * @brief Finalize ONE aggregate's output column from its state columns in the scanned row chunk.
  *
- * COUNT emits the count; SUM/MIN/MAX emit the value with "zero non-NULL inputs" turned into NULL.
- * The state column is referenced zero-copy when its physical type already matches the output
- * column, cast in one vectorized pass otherwise. (String MIN/MAX is finalized separately, from the
- * off-row extremes, since its state column is an index rather than a value.)
+ * A SUM/MIN/MAX value column already carries its NULLs (the "no value yet" validity bit), so it is
+ * referenced as is — or cast in one vectorized pass when the state type is not the output type
+ * (COUNT's BIGINT to INTEGER, a DOUBLE SUM to DECIMAL). AVG divides; string MIN/MAX reads the
+ * off-row extremes.
  */
-static void FinalizeAggregateColumn(AggregationType type, Vector &cnt_vec, Vector &val_vec, Vector &out,
-                                    const LogicalType &out_type, idx_t n) {
-  if (type == AggregationType::AvgAggregate) {
-    // AVG = value-sum / count, as DOUBLE; a zero-count group (all inputs NULL) is NULL.
-    const auto *cnt = FlatVector::GetData<int64_t>(cnt_vec);
-    const auto *val = FlatVector::GetData<double>(val_vec);
-    auto *out_data = FlatVector::GetData<double>(out);
-    auto &validity = FlatVector::Validity(out);
-    for (idx_t i = 0; i < n; i++) {
-      if (cnt[i] == 0) {
-        validity.SetInvalid(i);
-      } else {
-        out_data[i] = val[i] / static_cast<double>(cnt[i]);
+static void FinalizeAggregateColumn(const GroupedAggState &state, const GroupedAggSlot &slot, DataChunk &rows,
+                                    Vector &out, const LogicalType &out_type, idx_t n) {
+  Vector &val_vec = rows.data_[slot.val_col_];
+  switch (slot.kind_) {
+    case GroupedAggKind::AVG: {
+      // AVG = value-sum / count, as DOUBLE; a zero-count group (all inputs NULL) is NULL.
+      const auto *cnt = FlatVector::GetData<int64_t>(rows.data_[slot.val_col_ + 1]);
+      const auto *val = FlatVector::GetData<double>(val_vec);
+      out.SetVectorType(VectorType::FLAT_VECTOR);
+      auto *out_data = FlatVector::GetData<double>(out);
+      auto &validity = FlatVector::Validity(out);
+      for (idx_t i = 0; i < n; i++) {
+        if (cnt[i] == 0) {
+          validity.SetInvalid(i);
+        } else {
+          out_data[i] = val[i] / static_cast<double>(cnt[i]);
+        }
       }
+      return;
     }
-    return;
-  }
-  const bool is_count = type == AggregationType::CountStarAggregate || type == AggregationType::CountAggregate;
-  Vector &result_src = is_count ? cnt_vec : val_vec;
-  if (result_src.GetLogicalType().GetPhysicalType() == out_type.GetPhysicalType()) {
-    out.Reference(result_src);
-  } else {
-    VectorOperations::Cast(result_src, out, n);
-  }
-  if (is_count) {
-    return;  // a count is never NULL
-  }
-  const auto *cnt = FlatVector::GetData<int64_t>(cnt_vec);
-  auto &validity = FlatVector::Validity(out);
-  for (idx_t i = 0; i < n; i++) {
-    if (cnt[i] == 0) {
-      validity.SetInvalid(i);
+    case GroupedAggKind::STR_MINMAX: {
+      const auto *idxs = FlatVector::GetData<int64_t>(val_vec);
+      out.SetVectorType(VectorType::FLAT_VECTOR);
+      auto *out_data = FlatVector::GetData<string_t>(out);
+      auto &validity = FlatVector::Validity(out);
+      for (idx_t i = 0; i < n; i++) {
+        if (idxs[i] == 0) {
+          validity.SetInvalid(i);  // no non-NULL string in the group
+        } else {
+          out_data[i] = StringVector::AddString(out, state.str_vals_[idxs[i] - 1]);
+        }
+      }
+      return;
     }
-  }
-}
-
-/** @brief Finalize a string MIN/MAX column: read each group's off-row extreme (NULL when count 0). */
-static void FinalizeStringAggregateColumn(const GroupedAggState &state, Vector &cnt_vec, Vector &val_vec, Vector &out,
-                                          idx_t n) {
-  const auto *cnt = FlatVector::GetData<int64_t>(cnt_vec);
-  const auto *idxs = FlatVector::GetData<int64_t>(val_vec);
-  out.SetVectorType(VectorType::FLAT_VECTOR);
-  auto *out_data = FlatVector::GetData<string_t>(out);
-  auto &validity = FlatVector::Validity(out);
-  for (idx_t i = 0; i < n; i++) {
-    if (cnt[i] == 0 || idxs[i] == 0) {
-      validity.SetInvalid(i);  // no non-NULL string in the group
-    } else {
-      out_data[i] = StringVector::AddString(out, state.str_vals_[idxs[i] - 1]);
-    }
+    default:
+      if (val_vec.GetLogicalType().GetPhysicalType() == out_type.GetPhysicalType()) {
+        out.Reference(val_vec);
+      } else {
+        VectorOperations::Cast(val_vec, out, n);
+      }
+      return;
   }
 }
 
@@ -781,7 +602,7 @@ auto PhysicalHashAggregate::GetData(ExecutionContext & /*context*/, DataChunk &o
       if (claimed.empty()) {
         return SourceResultType::FINISHED;
       }
-      ls.table_ = BuildPartitionTable(claimed, sink.group_types_, agg_types_, sink.str_flags_, sink.row_val_types_);
+      ls.table_ = BuildPartitionTable(claimed, sink.group_types_, sink.slots_);
       ls.scan_offset_ = 0;
     }
 
@@ -799,14 +620,8 @@ auto PhysicalHashAggregate::GetData(ExecutionContext & /*context*/, DataChunk &o
       output.data_[g].Reference(scan_chunk.data_[g]);
     }
     for (idx_t a = 0; a < agg_types_.size(); a++) {
-      Vector &cnt_vec = scan_chunk.data_[CountColumnOf(num_groups, a)];
-      Vector &val_vec = scan_chunk.data_[ValueColumnOf(num_groups, a)];
-      if (sink.str_flags_[a]) {
-        FinalizeStringAggregateColumn(*ls.table_, cnt_vec, val_vec, output.data_[num_groups + a], n);
-      } else {
-        FinalizeAggregateColumn(agg_types_[a], cnt_vec, val_vec, output.data_[num_groups + a],
-                                output_schema_->GetColumn(num_groups + a).GetType(), n);
-      }
+      FinalizeAggregateColumn(*ls.table_, ls.table_->slots_[a], scan_chunk, output.data_[num_groups + a],
+                              output_schema_->GetColumn(num_groups + a).GetType(), n);
     }
     output.SetCardinality(n);
     return SourceResultType::HAVE_MORE_OUTPUT;
