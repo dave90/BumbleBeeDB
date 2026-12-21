@@ -287,6 +287,104 @@ TEST(PRLHashTableTest, GroupModeResizeKeepsEveryGroup) {
   EXPECT_EQ(offset, kGroups);
 }
 
+/** @brief Insert keys `[base, base + n)` (INTEGER key + BIGINT payload key*10) in group mode. */
+static void InsertIntGroups(PRLHashTable &ht, const std::vector<LogicalType> &types, idx_t base, idx_t n) {
+  DataChunk groups;
+  groups.Initialize(types);
+  for (idx_t i = 0; i < n; i++) {
+    groups.SetValue(0, i, Value(static_cast<int32_t>(base + i)));
+    groups.SetValue(1, i, Value(static_cast<int64_t>(base + i) * 10));
+  }
+  groups.SetCardinality(n);
+  DataChunk keys;
+  keys.InitializeEmpty({types[0]});
+  keys.data_[0].Reference(groups.data_[0]);
+  keys.SetCardinality(n);
+  auto hashes = HashOf(keys);
+  Vector addresses{LogicalType{LogicalTypeId::UBIGINT}, n};
+  ht.FindOrCreateGroups(hashes, groups, addresses);
+}
+
+// Partitioned rows: every row lands in exactly one partition list, the one its hash selects, and
+// the rows of one partition are written into that partition's blocks (in insertion order).
+TEST(PRLHashTableTest, PartitionRowsListsEveryRowUnderItsHashPartition) {
+  std::vector<LogicalType> types{LogicalTypeId::INTEGER, LogicalTypeId::BIGINT};
+  PRLHashTable ht(types, 1, /*null_equal_keys=*/true);
+  constexpr idx_t kParts = 8;
+  constexpr idx_t kShift = 61;  // top 3 bits
+  ht.PartitionRows(kParts, kShift);
+  ASSERT_TRUE(ht.IsRowPartitioned());
+
+  constexpr idx_t kGroups = 5000;
+  for (idx_t base = 0; base < kGroups; base += STANDARD_VECTOR_SIZE) {
+    InsertIntGroups(ht, types, base, std::min<idx_t>(STANDARD_VECTOR_SIZE, kGroups - base));
+  }
+  ASSERT_EQ(ht.Count(), kGroups);
+
+  std::vector<int> seen(kGroups, 0);
+  for (idx_t p = 0; p < kParts; p++) {
+    const auto &rows = ht.PartitionRowIndices(p);
+    for (idx_t k = 0; k < rows.size(); k++) {
+      const auto r = rows[k];
+      ASSERT_LT(r, kGroups);
+      seen[r]++;
+      EXPECT_EQ((ht.RowHashes()[r] >> kShift) & (kParts - 1), p) << "row filed under the wrong partition";
+      if (k > 0) {
+        EXPECT_LT(rows[k - 1], r) << "a partition's rows are listed in insertion order";
+      }
+    }
+  }
+  for (idx_t r = 0; r < kGroups; r++) {
+    ASSERT_EQ(seen[r], 1) << "row " << r << " must be listed exactly once";
+  }
+  // Lookups are unaffected: re-inserting every key creates nothing.
+  for (idx_t base = 0; base < kGroups; base += STANDARD_VECTOR_SIZE) {
+    InsertIntGroups(ht, types, base, std::min<idx_t>(STANDARD_VECTOR_SIZE, kGroups - base));
+  }
+  EXPECT_EQ(ht.Count(), kGroups);
+}
+
+// A capped directory never grows past its cap: once full it is cleared, so a key seen again after a
+// clear creates a second row (the caller merges duplicates). Every row stays scannable and listed.
+TEST(PRLHashTableTest, CapDirectoryClearsInsteadOfGrowing) {
+  std::vector<LogicalType> types{LogicalTypeId::INTEGER, LogicalTypeId::BIGINT};
+  PRLHashTable ht(types, 1, /*null_equal_keys=*/true);
+  ht.PartitionRows(4, 62);
+  ht.CapDirectory(PRLHashTable::INITIAL_CAPACITY);  // 1024 slots: ~768 groups before a clear
+
+  constexpr idx_t kKeys = 3000;
+  for (int pass = 0; pass < 2; pass++) {
+    for (idx_t base = 0; base < kKeys; base += 256) {
+      InsertIntGroups(ht, types, base, std::min<idx_t>(256, kKeys - base));
+      EXPECT_LE(ht.Capacity(), PRLHashTable::INITIAL_CAPACITY) << "the directory grew past its cap";
+    }
+  }
+  // Far more rows than keys: the second pass re-created keys whose directory entries were cleared.
+  EXPECT_GT(ht.Count(), kKeys);
+  idx_t listed = 0;
+  for (idx_t p = 0; p < 4; p++) {
+    listed += ht.PartitionRowIndices(p).size();
+  }
+  EXPECT_EQ(listed, ht.Count());
+  // Every key is present at least once, every row carries its key's payload.
+  std::vector<int> per_key(kKeys, 0);
+  DataChunk out;
+  out.Initialize(types);
+  idx_t offset = 0;
+  while (idx_t n = ht.Scan(offset, out)) {
+    for (idx_t i = 0; i < n; i++) {
+      const auto k = out.GetValue(0, i).GetAs<int32_t>();
+      ASSERT_EQ(out.GetValue(1, i).GetAs<int64_t>(), static_cast<int64_t>(k) * 10);
+      per_key[k]++;
+    }
+    offset += n;
+    out.Reset();
+  }
+  for (idx_t k = 0; k < kKeys; k++) {
+    ASSERT_GE(per_key[k], 1) << "key " << k << " lost";
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------
 // PRLHashTable — join mode (Append + Probe, bag semantics)
 // ---------------------------------------------------------------------------------------------------

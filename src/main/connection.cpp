@@ -835,7 +835,7 @@ void Connection::ApplyConfig(ClientContext &client) const {
   client.config_.max_memory_ = config.max_memory_;
   client.config_.morsel_pages_ = std::max<idx_t>(1, config.morsel_pages_);
   client.config_.morsel_size_ = config.morsel_size_;
-  client.config_.agg_partition_threshold_ = config.aggregate_partition_threshold_;
+  client.config_.agg_sink_directory_cap_ = config.aggregate_sink_directory_cap_;
   // Planning sees the database ceiling. Immediately before execution AcquireQueryWorkers narrows it
   // to the slots this query actually owns, so Pipeline and Executor can never oversubscribe the
   // database-wide worker budget.

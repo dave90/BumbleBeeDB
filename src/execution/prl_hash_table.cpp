@@ -105,6 +105,37 @@ auto PRLHashTable::AllocateRow(idx_t size) -> data_ptr_t {
   return row;
 }
 
+void PRLHashTable::PartitionRows(idx_t partition_count, idx_t shift) {
+  BUMBLEBEE_ASSERT(count_ == 0, "PartitionRows must be called on an empty table");
+  BUMBLEBEE_ASSERT(partition_count > 0 && (partition_count & (partition_count - 1)) == 0,
+                   "the partition count is a power of two");
+  part_cursors_.assign(partition_count, PartitionCursor{});
+  part_rows_.assign(partition_count, {});
+  part_shift_ = shift;
+}
+
+void PRLHashTable::CapDirectory(idx_t max_capacity) {
+  BUMBLEBEE_ASSERT(count_ == 0 && !part_cursors_.empty(), "CapDirectory needs an empty, row-partitioned table");
+  dir_cap_ = std::max<idx_t>(NextPowerOfTwo(max_capacity), INITIAL_CAPACITY);
+}
+
+auto PRLHashTable::AllocatePartitionRow(idx_t size, idx_t partition) -> data_ptr_t {
+  // Blocks start small and double up to BLOCK_SIZE: a low-cardinality aggregate touches only a few
+  // rows per partition and must not pay partition_count full-size blocks per task.
+  constexpr idx_t FIRST_PARTITION_BLOCK = 4 * 1024;
+  auto &cur = part_cursors_[partition];
+  if (cur.block_ == nullptr || cur.used_ + size > cur.capacity_) {
+    const idx_t grown = cur.capacity_ == 0 ? FIRST_PARTITION_BLOCK : std::min<idx_t>(BLOCK_SIZE, cur.capacity_ * 2);
+    cur.capacity_ = std::max<idx_t>(grown, size);
+    blocks_.push_back(std::make_unique<data_t[]>(cur.capacity_));
+    cur.block_ = blocks_.back().get();
+    cur.used_ = 0;
+  }
+  auto row = cur.block_ + cur.used_;
+  cur.used_ += size;
+  return row;
+}
+
 auto PRLHashTable::ComputeRowSizes(DataChunk &chunk) const -> std::vector<uint32_t> {
   const idx_t count = chunk.GetSize();
   std::vector<uint32_t> sizes(count, static_cast<uint32_t>(layout_.GetFixedRowWidth()));
@@ -142,9 +173,18 @@ void PRLHashTable::FindOrCreateGroups(Vector &hashes, DataChunk &groups, Vector 
                    "PRLHashTable::FindOrCreateGroups: the chunk must carry every layout column");
   BUMBLEBEE_ASSERT(!directory_stale_, "PRLHashTable::FindOrCreateGroups: call BuildDirectory after Merge");
 
-  // Keep the directory under the load factor even if every row creates a group.
-  while (count_ + count >= capacity_ ||
-         static_cast<float>(count_ + count) / static_cast<float>(capacity_) > LOAD_FACTOR) {
+  // Keep the directory under the load factor even if every row creates a group. A capped directory
+  // that would outgrow its cap is cleared instead: the rows stay (in their partitions, with their
+  // hashes), only the lookup index starts over.
+  const idx_t occupied = dir_cap_ != 0 ? dir_count_ : count_;
+  auto over_load = [&](idx_t used) {
+    return used + count >= capacity_ || static_cast<float>(used + count) / static_cast<float>(capacity_) > LOAD_FACTOR;
+  };
+  if (dir_cap_ != 0 && over_load(occupied) && capacity_ * 2 > dir_cap_) {
+    std::fill(directory_.begin(), directory_.end(), HTEntry{});
+    dir_count_ = 0;
+  }
+  while (over_load(dir_cap_ != 0 ? dir_count_ : count_)) {
     Resize(capacity_ * 2);
   }
 
@@ -181,7 +221,15 @@ void PRLHashTable::FindOrCreateGroups(Vector &hashes, DataChunk &groups, Vector 
       const idx_t idx = sel.GetIndex(i);
       auto &entry = directory_[buckets[idx]];
       if (entry.row_ == nullptr) {
-        auto row = AllocateRow(sizes[idx]);
+        data_ptr_t row;
+        if (part_cursors_.empty()) {
+          row = AllocateRow(sizes[idx]);
+        } else {
+          const idx_t p = static_cast<idx_t>(hash_data[idx] >> part_shift_) & (part_cursors_.size() - 1);
+          row = AllocatePartitionRow(sizes[idx], p);
+          part_rows_[p].push_back(static_cast<uint32_t>(count_));
+          dir_count_++;
+        }
         entry.hash_ = hash_data[idx];
         entry.row_ = row;
         addr_data[idx] = row;

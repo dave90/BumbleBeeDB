@@ -210,6 +210,40 @@ class PRLHashTable {
    * rows leave the table (a high-cardinality aggregate merge re-partitions by this hash). */
   auto RowHashes() const -> const std::vector<hash_t> & { return row_hashes_; }
 
+  /**
+   * @brief Group mode: write each NEW group's row into the block chain of its hash partition,
+   * `(hash >> shift) & (partition_count - 1)`, and record its row index per partition.
+   *
+   * The directory still indexes every row, so lookups are unchanged; what changes is that a
+   * partition's rows sit together in memory, so a later per-partition merge reads them
+   * sequentially instead of picking every Nth row out of the whole table. Call before any insert.
+   *
+   * @param partition_count Number of partitions (a power of two).
+   * @param shift Right shift applied to the hash before masking.
+   */
+  void PartitionRows(idx_t partition_count, idx_t shift);
+
+  /** @return Partition `p`'s row indices (into `RowAddresses()`/`RowHashes()`), in insertion order. */
+  auto PartitionRowIndices(idx_t p) -> std::vector<uint32_t> & { return part_rows_[p]; }
+
+  /**
+   * @brief Group mode: never grow the directory past `max_capacity` slots (rounded up to a power of
+   * two, at least INITIAL_CAPACITY); when a batch would, CLEAR
+   * the directory instead (rows, hashes and partition lists stay).
+   *
+   * Turns the table into a cache-resident pre-aggregation: later rows of an already-seen group may
+   * then create a second row for it, so the table's rows are no longer one per group — the caller
+   * must merge them by key afterwards (the aggregate's per-partition merge does). Requires
+   * `PartitionRows` mode; call before any insert.
+   */
+  void CapDirectory(idx_t max_capacity);
+
+  /** @return True once `PartitionRows` was called. */
+  auto IsRowPartitioned() const -> bool { return !part_cursors_.empty(); }
+
+  /** @brief Every row's address, in insertion order (parallel to `RowHashes()`). */
+  auto RowAddresses() const -> const std::vector<data_ptr_t> & { return row_addrs_; }
+
   /** @brief Grow the directory to `new_capacity` (a power of two, >= the current capacity) and
    * rehash every entry. Public so a merge that knows its final group count can presize once. */
   void Resize(idx_t new_capacity);
@@ -218,6 +252,7 @@ class PRLHashTable {
 
   /** @brief Bump-allocate `size` bytes for one row. */
   auto AllocateRow(idx_t size) -> data_ptr_t;
+  auto AllocatePartitionRow(idx_t size, idx_t partition) -> data_ptr_t;
 
   /** @brief The byte size of every row of `chunk`: the fixed width plus its varlen payloads. */
   auto ComputeRowSizes(DataChunk &chunk) const -> std::vector<uint32_t>;
@@ -241,6 +276,18 @@ class PRLHashTable {
   std::vector<data_ptr_t> row_addrs_;
   /** Every row's key hash, parallel to `row_addrs_` — lets `BuildDirectory` run without key bytes. */
   std::vector<hash_t> row_hashes_;
+  /** Partitioned-rows mode (see `PartitionRows`): one bump cursor and one row-index list per partition. */
+  struct PartitionCursor {
+    data_ptr_t block_{nullptr};
+    idx_t used_{0};
+    idx_t capacity_{0};
+  };
+  std::vector<PartitionCursor> part_cursors_;
+  std::vector<std::vector<uint32_t>> part_rows_;
+  idx_t part_shift_{0};
+  /** CapDirectory: the directory's slot cap (0 = uncapped) and how many slots are occupied now. */
+  idx_t dir_cap_{0};
+  idx_t dir_count_{0};
   /** True while rows appended by `AppendUnbuilt`/`Merge` are missing from the directory. */
   bool directory_stale_{false};
 };

@@ -68,11 +68,11 @@ static void SeedHeap(BumbleBeeInstance &db, const std::string &name, int n, cons
 }
 
 /** @brief Force intra-query parallelism: several workers and one heap page per parallel-scan morsel. */
-static auto ParallelConfig(idx_t aggregate_partition_threshold = 0) -> DatabaseConfig {
+static auto ParallelConfig(idx_t aggregate_sink_directory_cap = 0) -> DatabaseConfig {
   DatabaseConfig config;
   config.worker_threads_ = 8;  // database cap; one query may borrow all eight while they are idle
   config.morsel_pages_ = 1;    // one page per morsel => many morsels => real parallel build
-  config.aggregate_partition_threshold_ = aggregate_partition_threshold;
+  config.aggregate_sink_directory_cap_ = aggregate_sink_directory_cap;
   return config;
 }
 
@@ -332,14 +332,14 @@ TEST(ParallelExecutionTest, ParallelUngroupedAggregateMatchesSerial) {
   }
 }
 
-// High-cardinality aggregate: the lowered partitioning threshold pushes every sink task onto the
-// adaptive-partitioning path, so this exercises the repartition scan, the partitioned insert
-// path, the whole-table Combine hand-off, and the source's adopt-and-merge — none of which the
-// small aggregates above ever reach. Totals must still be exact on every repeat.
+// High-cardinality aggregate with a tiny sink directory cap: every sink task clears its directory
+// many times (~75k groups per worker against a 1024-slot cap), so this exercises partitioned row
+// storage, the slice hand-off in Combine and the source's per-partition merge at scale. Totals
+// must still be exact on every repeat.
 TEST(ParallelExecutionTest, ParallelHighCardinalityAggregateMatchesSerial) {
   const int kRows = 600000;  // every row its own group; ~75k groups per worker
 
-  BumbleBeeInstance db(ParallelConfig(10000));
+  BumbleBeeInstance db(ParallelConfig(1024));
   NoopWriter noop;
   ASSERT_TRUE(db.ExecuteSql("CREATE TABLE t(k INT, v INT);", noop));
   // Every row its own group; v = k % 97 gives a checkable SUM.
@@ -364,10 +364,68 @@ TEST(ParallelExecutionTest, ParallelHighCardinalityAggregateMatchesSerial) {
   }
 }
 
-// String MIN/MAX across the adaptive partitioning boundary: the lowered threshold forces the
-// partitioned path, so the string extremes must survive the repartition scan (index -> transport
-// VARCHAR -> re-fold) and the source's adopt-and-merge.
-TEST(ParallelExecutionTest, HighCardinalityStringMinMaxSurvivesRepartition) {
+// Groups that REPEAT across sink-directory clears: with 5000 keys against a 1024-slot cap, a sink
+// task clears its directory long before it has seen every key, so one group ends up as several
+// rows in the same task's table. The per-partition merge must fold those duplicates (counts and
+// sums add, extremes fold) exactly as it folds rows from different tasks.
+TEST(ParallelExecutionTest, RepeatedGroupsAcrossSinkDirectoryClearsMerge) {
+  const int kRows = 400000;
+  const int kKeys = 5000;
+
+  BumbleBeeInstance db(ParallelConfig(1024));
+  NoopWriter noop;
+  ASSERT_TRUE(db.ExecuteSql("CREATE TABLE t(k INT, v INT);", noop));
+  SeedHeap(db, "t", kRows, [&](int i) { return i % kKeys; }, [](int i) { return i % 13; });
+  ASSERT_TRUE(db.ExecuteSql("CREATE TABLE s(g INT, s VARCHAR);", noop));
+  auto sval = [](int i) {
+    const auto v = static_cast<int>(static_cast<unsigned>(i) * 2654435761u % 100000u);
+    std::string str = std::to_string(v);
+    return std::string(5 - str.size(), '0') + str;
+  };
+  SeedStringHeap(db, "s", kRows, [&](int i) { return i % kKeys; }, sval);
+
+  long expected_sum = 0;
+  std::vector<int> group_min(kKeys, std::numeric_limits<int>::max());
+  std::vector<int> group_max(kKeys, -1);
+  for (int i = 0; i < kRows; i++) {
+    expected_sum += i % 13;
+    const int v = std::stoi(sval(i));
+    group_min[i % kKeys] = std::min(group_min[i % kKeys], v);
+    group_max[i % kKeys] = std::max(group_max[i % kKeys], v);
+  }
+  long expected_min_sum = 0;
+  long expected_max_sum = 0;
+  for (int g = 0; g < kKeys; g++) {
+    expected_min_sum += group_min[g];
+    expected_max_sum += group_max[g];
+  }
+
+  for (int rep = 0; rep < 3; rep++) {
+    auto rows = RunIntRows(db,
+                           "SELECT COUNT(*), MIN(c), MAX(c), SUM(sv) FROM "
+                           "(SELECT k, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY k);",
+                           4);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], kKeys) << "a repeated group was emitted twice or lost, repeat " << rep;
+    EXPECT_EQ(rows[0][1], kRows / kKeys) << "a group's duplicate rows were not all merged, repeat " << rep;
+    EXPECT_EQ(rows[0][2], kRows / kKeys) << "a group's duplicate rows were merged twice, repeat " << rep;
+    EXPECT_EQ(rows[0][3], expected_sum) << "sums mismatch, repeat " << rep;
+
+    auto srows = RunIntRows(db,
+                            "SELECT COUNT(*), SUM(CAST(mn AS INT)), SUM(CAST(mx AS INT)) FROM "
+                            "(SELECT g, MIN(s) AS mn, MAX(s) AS mx FROM s GROUP BY g);",
+                            3);
+    ASSERT_EQ(srows.size(), 1U);
+    EXPECT_EQ(srows[0][0], kKeys);
+    EXPECT_EQ(srows[0][1], expected_min_sum) << "string MIN lost a duplicate's extreme, repeat " << rep;
+    EXPECT_EQ(srows[0][2], expected_max_sum) << "string MAX lost a duplicate's extreme, repeat " << rep;
+  }
+}
+
+// String MIN/MAX at high cardinality under a tiny sink directory cap: every row is its own group,
+// so the string extremes must survive the slice hand-off and the source's per-partition merge
+// (index -> transport VARCHAR -> re-fold).
+TEST(ParallelExecutionTest, HighCardinalityStringMinMaxSurvivesSinkMerge) {
   const int kRows = 300000;
   auto grp = [](int i) { return i; };  // every row its own group
   auto sval = [](int i) {
@@ -376,7 +434,7 @@ TEST(ParallelExecutionTest, HighCardinalityStringMinMaxSurvivesRepartition) {
     return std::string(5 - s.size(), '0') + s;
   };
 
-  BumbleBeeInstance db(ParallelConfig(10000));
+  BumbleBeeInstance db(ParallelConfig(1024));
   NoopWriter noop;
   ASSERT_TRUE(db.ExecuteSql("CREATE TABLE t(g INT, s VARCHAR);", noop));
   SeedStringHeap(db, "t", kRows, grp, sval);

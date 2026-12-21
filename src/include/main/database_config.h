@@ -39,8 +39,8 @@ struct DatabaseConfig {
   idx_t morsel_pages_{MORSEL_PAGES};
   /** Reserved target rows per columnar morsel. */
   idx_t morsel_size_{MORSEL_SIZE};
-  /** Test/advanced override for hash-aggregate partitioning; zero uses the operator default. */
-  idx_t aggregate_partition_threshold_{0};
+  /** Test/advanced override for the hash-aggregate sink directory cap; zero uses the operator default. */
+  idx_t aggregate_sink_directory_cap_{0};
 };
 
 }  // namespace bumblebee

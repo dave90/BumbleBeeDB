@@ -1,0 +1,90 @@
+# Hash aggregate with more groups per sink task than its lookup directory holds (the cap is
+# ~98k groups): every task clears its directory several times, so the same key can be stored as
+# several rows in one task and in several tasks. The per-partition merge must fold all of them, so
+# every group comes out exactly once with exact totals. Keys 1..262144, each inserted twice.
+# config: threads=4 morsel_pages=1
+
+statement ok
+CREATE TABLE t(k INT, v INT, s VARCHAR(12));
+
+statement ok
+INSERT INTO t VALUES (1, 1, '1'), (2, 1, '2');
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k + (SELECT MAX(k) FROM t), v, CAST(k + (SELECT MAX(k) FROM t) AS VARCHAR) FROM t;
+
+statement ok
+INSERT INTO t SELECT k, v, s FROM t;
+
+query I
+SELECT COUNT(*) FROM t;
+----
+524288
+
+# integer key: 262144 groups, each with exactly the two copies, sums exact
+query IIII
+SELECT COUNT(*), MIN(c), MAX(c), SUM(sv) FROM (SELECT k, COUNT(*) AS c, SUM(v) AS sv FROM t GROUP BY k);
+----
+262144 2 2 524288
+
+# string key and string MIN/MAX: each group's extremes are its own key
+query III
+SELECT COUNT(*), SUM(CAST(mn AS BIGINT)), SUM(CAST(mx AS BIGINT)) FROM (SELECT s, MIN(s) AS mn, MAX(s) AS mx FROM t GROUP BY s);
+----
+262144 34359869440 34359869440
+
+# top-N over the high-cardinality aggregate (the ClickBench q32/q33 shape)
+query II
+SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY k DESC LIMIT 3;
+----
+262144 2
+262143 2
+262142 2
