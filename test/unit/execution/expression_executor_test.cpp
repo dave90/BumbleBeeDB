@@ -12,7 +12,9 @@
 
 #include "execution/expression_executor.h"
 
+#include <algorithm>
 #include <memory>
+#include <regex>
 #include <optional>
 #include <vector>
 
@@ -167,6 +169,59 @@ TEST(ExpressionExecutorTest, LikePercentInDataMatchesWildcard) {
   ExpressionExecutor e2(*contains);
   SelectionVector s2(chunk.GetSize());
   ASSERT_EQ(e2.Select(chunk, s2), 2);  // both http... rows: "http" + <anything> + "rleurl"
+}
+
+// The %-only fast path (prefix / suffix / in-order substrings) against a regex oracle, over every
+// short pattern and string on a tiny alphabet: overlapping pieces ("aab" in "aaab"), a prefix and
+// suffix that would overlap ("a%a" vs "a"), empty pieces ("%%"), and literal '%' bytes in the data.
+TEST(ExpressionExecutorTest, PercentOnlyLikeMatchesRegexOracle) {
+  const std::string alphabet = "ab%";
+  std::vector<std::string> strings{""};
+  std::vector<std::string> frontier{""};
+  for (int len = 1; len <= 5; len++) {
+    std::vector<std::string> next;
+    for (const auto &f : frontier) {
+      for (const char c : alphabet) {
+        next.push_back(f + c);
+      }
+    }
+    strings.insert(strings.end(), next.begin(), next.end());
+    frontier = std::move(next);
+  }
+  std::vector<std::string> data;  // strings over {a, b, %} up to length 5
+  std::vector<std::string> patterns;  // patterns up to length 4
+  for (const auto &s : strings) {
+    data.push_back(s);
+    if (s.size() <= 4) {
+      patterns.push_back(s);
+    }
+  }
+  for (idx_t start = 0; start < data.size(); start += STANDARD_VECTOR_SIZE) {
+    const idx_t n = std::min<idx_t>(STANDARD_VECTOR_SIZE, data.size() - start);
+    auto chunk = MakeStringChunk(std::vector<std::string>(data.begin() + start, data.begin() + start + n));
+    for (const auto &p : patterns) {
+      std::string re;
+      for (const char c : p) {
+        re += c == '%' ? std::string(".*") : std::string(1, c);  // in a pattern '%' is always the wildcard
+      }
+      const std::regex oracle(re);
+      for (const bool negated : {false, true}) {
+        auto like = std::make_shared<LikeExpression>(StrCol(), Pattern(p), negated);
+        ExpressionExecutor exec(*like);
+        SelectionVector sel(n);
+        const idx_t matched = exec.Select(chunk, sel);
+        std::vector<bool> got(n, false);
+        for (idx_t k = 0; k < matched; k++) {
+          got[sel.GetIndex(k)] = true;
+        }
+        for (idx_t i = 0; i < n; i++) {
+          const bool want = std::regex_match(data[start + i], oracle) != negated;
+          ASSERT_EQ(got[i], want) << "'" << data[start + i] << "' " << (negated ? "NOT LIKE" : "LIKE") << " '" << p
+                                  << "'";
+        }
+      }
+    }
+  }
 }
 
 TEST(ExpressionExecutorTest, InSelectsListMembers) {

@@ -25,6 +25,10 @@
 #include "common/macros.h"
 #include "execution/expression_executor.h"
 #include "execution/expressions/column_value_expression.h"
+#include "execution/expressions/comparison_expression.h"
+#include "execution/expressions/in_expression.h"
+#include "execution/expressions/like_expression.h"
+#include "execution/expressions/logic_expression.h"
 #include "fmt/format.h"
 #include "parallel/pipeline_builder.h"
 #include "storage/parquet/external_schema.h"
@@ -56,6 +60,13 @@ struct ParquetScanGlobalState : GlobalSourceState {
   // Row-level filter pushdown: the output columns the pushed WHERE reads. Non-empty ⟺ the scan
   // evaluates the predicate itself (the plan carries no Filter operator above it).
   std::vector<idx_t> filter_columns_;
+  /** The pushed WHERE split at its top-level ANDs, cheapest part first (see FilterStageCost). */
+  struct FilterStage {
+    const AbstractExpression *expr_;  // owned by the operator's predicate
+    std::vector<idx_t> new_columns_;  // columns no earlier stage decoded
+    std::vector<idx_t> expr_columns_;  // every column `expr_` reads
+  };
+  std::vector<FilterStage> filter_stages_;
 
   auto MaxThreads() -> idx_t override { return std::max<idx_t>(1, morsels_.size()); }
 };
@@ -65,11 +76,43 @@ struct ParquetScanLocalState : LocalSourceState {
   std::unique_ptr<ParquetReaderScanState> state_;
   idx_t file_idx_{0};
   idx_t next_rid_base_{0};  // absolute row offset in the file of the next chunk's first row
-  // Pushed-filter evaluation state (one per worker): the executor over the scan predicate and a
-  // reusable selection the reader callback folds into its row mask.
-  std::unique_ptr<ExpressionExecutor> filter_exec_;
+  // Pushed-filter evaluation state (one per worker): an executor per filter stage, reusable
+  // selections, and a view chunk holding just the still-live rows a later stage evaluates.
+  std::vector<std::unique_ptr<ExpressionExecutor>> filter_execs_;
   SelectionVector filter_sel_;
+  SelectionVector live_sel_;
+  DataChunk live_view_;
 };
+
+/** @brief The top-level AND parts of `e` (a non-AND expression is its own single part). */
+static void SplitConjuncts(const AbstractExpression &e, std::vector<const AbstractExpression *> &out) {
+  if (const auto *logic = dynamic_cast<const LogicExpression *>(&e);
+      logic != nullptr && logic->logic_type_ == LogicType::And) {
+    SplitConjuncts(*logic->GetChildAt(0), out);
+    SplitConjuncts(*logic->GetChildAt(1), out);
+    return;
+  }
+  out.push_back(&e);
+}
+
+/**
+ * @brief Rough per-row cost class of one WHERE part, to run the cheap ones first: a plain
+ * comparison or IN list is a tight vectorized kernel, a LIKE scans each string, anything else
+ * (an OR, a function) may do more. Cheap parts usually reject most rows, and every rejected row
+ * is one the later parts' columns never decode.
+ */
+static auto FilterStageCost(const AbstractExpression &e) -> int {
+  if (dynamic_cast<const ComparisonExpression *>(&e) != nullptr) {
+    return 0;
+  }
+  if (dynamic_cast<const InExpression *>(&e) != nullptr) {
+    return 1;
+  }
+  if (dynamic_cast<const LikeExpression *>(&e) != nullptr) {
+    return 2;
+  }
+  return 3;
+}
 
 void PhysicalParquetScan::BuildPipelines(Pipeline &current, PipelineBuilder & /*builder*/) const {
   current.source_ = this;  // a scan closes the pipeline: it is a source only
@@ -140,22 +183,38 @@ auto PhysicalParquetScan::GetGlobalSourceState(ClientContext &context, GlobalSin
 
   // Row-level filter pushdown (mirrors the plan-time decision in PhysicalPlanGenerator: a
   // non-RID parquet scan gets no Filter operator above it, so the scan MUST apply the predicate).
-  // Collect the output columns the predicate reads: they are decoded first, then the evaluation
-  // callback prunes the reader's row mask.
+  // The predicate is split at its top-level ANDs into stages, cheapest first: each stage decodes
+  // the columns it newly needs (only for rows still alive) and prunes the reader's row mask, so a
+  // selective cheap part spares an expensive part's column most of its decoding.
   if (predicate_ != nullptr && !emit_rids_) {
-    std::function<void(const AbstractExpression &)> collect = [&](const AbstractExpression &e) {
-      if (const auto *col = dynamic_cast<const ColumnValueExpression *>(&e); col != nullptr) {
-        BUMBLEBEE_ASSERT(col->GetTupleIdx() == 0, "a scan predicate reads tuple 0 only");
-        if (std::find(gs->filter_columns_.begin(), gs->filter_columns_.end(), col->GetColIdx()) ==
-            gs->filter_columns_.end()) {
-          gs->filter_columns_.push_back(col->GetColIdx());
+    std::function<void(const AbstractExpression &, std::vector<idx_t> &)> collect =
+        [&](const AbstractExpression &e, std::vector<idx_t> &cols) {
+          if (const auto *col = dynamic_cast<const ColumnValueExpression *>(&e); col != nullptr) {
+            BUMBLEBEE_ASSERT(col->GetTupleIdx() == 0, "a scan predicate reads tuple 0 only");
+            if (std::find(cols.begin(), cols.end(), col->GetColIdx()) == cols.end()) {
+              cols.push_back(col->GetColIdx());
+            }
+          }
+          for (const auto &child : e.GetChildren()) {
+            collect(*child, cols);
+          }
+        };
+    std::vector<const AbstractExpression *> parts;
+    SplitConjuncts(*predicate_, parts);
+    std::stable_sort(parts.begin(), parts.end(), [](const AbstractExpression *a, const AbstractExpression *b) {
+      return FilterStageCost(*a) < FilterStageCost(*b);
+    });
+    for (const auto *part : parts) {
+      ParquetScanGlobalState::FilterStage stage{part, {}, {}};
+      collect(*part, stage.expr_columns_);
+      for (const auto c : stage.expr_columns_) {
+        if (std::find(gs->filter_columns_.begin(), gs->filter_columns_.end(), c) == gs->filter_columns_.end()) {
+          gs->filter_columns_.push_back(c);
+          stage.new_columns_.push_back(c);
         }
       }
-      for (const auto &child : e.GetChildren()) {
-        collect(*child);
-      }
-    };
-    collect(*predicate_);
+      gs->filter_stages_.push_back(std::move(stage));
+    }
     for (const auto c : gs->filter_columns_) {
       // Column pruning collects the scan's own filter refs, so a filter column is always decoded.
       BUMBLEBEE_ENSURE(gs->column_ids_[c] != COLUMN_IDENTIFIER_ROW_ID,
@@ -163,6 +222,50 @@ auto PhysicalParquetScan::GetGlobalSourceState(ClientContext &context, GlobalSin
     }
   }
   return gs;
+}
+
+/**
+ * @brief Evaluate one filter stage over the rows still alive in `mask` and clear the bits of the
+ * rows it rejects.
+ *
+ * Rows an earlier stage rejected were never decoded into this stage's columns (they hold stale
+ * values from the previous batch), so they must not be evaluated: when some rows are dead the
+ * stage reads a view sliced down to the live rows, and its matches are mapped back.
+ */
+static void EvaluateFilterStage(ParquetScanLocalState &ls, const ParquetScanGlobalState::FilterStage &stage,
+                                ExpressionExecutor &exec, DataChunk &chunk, idx_t count, parquet_filter_t &mask) {
+  idx_t live = 0;
+  for (idx_t i = 0; i < count; i++) {
+    if (mask[i]) {
+      ls.live_sel_.SetIndex(live++, i);
+    }
+  }
+  if (live == 0) {
+    return;
+  }
+  parquet_filter_t pass;  // starts all-clear
+  if (live == count) {
+    const idx_t n = exec.Select(chunk, ls.filter_sel_);
+    if (n == count) {
+      return;  // everything matched — the mask stays as-is
+    }
+    for (idx_t k = 0; k < n; k++) {
+      pass.set(ls.filter_sel_.GetIndex(k));
+    }
+  } else {
+    if (ls.live_view_.ColumnCount() == 0) {
+      ls.live_view_.InitializeEmpty(chunk.GetTypes());
+    }
+    for (const auto c : stage.expr_columns_) {
+      ls.live_view_.data_[c].Slice(chunk.data_[c], ls.live_sel_, live);
+    }
+    ls.live_view_.SetCardinality(live);
+    const idx_t n = exec.Select(ls.live_view_, ls.filter_sel_);
+    for (idx_t k = 0; k < n; k++) {
+      pass.set(ls.live_sel_.GetIndex(ls.filter_sel_.GetIndex(k)));
+    }
+  }
+  mask &= pass;
 }
 
 auto PhysicalParquetScan::GetLocalSourceState(ExecutionContext & /*context*/, GlobalSourceState & /*gstate*/) const
@@ -208,23 +311,23 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
     ls.batch_idx_ = morsel_idx;  // the serial-order position of every chunk this morsel emits
     ls.state_ = std::make_unique<ParquetReaderScanState>();
     gs.readers_[morsel.file_idx_]->InitializeScan(*ls.state_, gs.column_ids_, {morsel.group_idx_});
-    if (!gs.filter_columns_.empty()) {
-      if (ls.filter_exec_ == nullptr) {
-        ls.filter_exec_ = std::make_unique<ExpressionExecutor>(*predicate_);
+    if (!gs.filter_stages_.empty()) {
+      if (ls.filter_execs_.empty()) {
+        for (const auto &stage : gs.filter_stages_) {
+          ls.filter_execs_.push_back(std::make_unique<ExpressionExecutor>(*stage.expr_));
+        }
         ls.filter_sel_.Initialize(STANDARD_VECTOR_SIZE);
+        ls.live_sel_.Initialize(STANDARD_VECTOR_SIZE);
       }
       ls.state_->filter_columns_ = gs.filter_columns_;
-      ls.state_->row_filter_ = [&ls](DataChunk &chunk, idx_t count, parquet_filter_t &mask) {
-        const idx_t n = ls.filter_exec_->Select(chunk, ls.filter_sel_);
-        if (n == count) {
-          return;  // everything matched — the mask stays as-is
-        }
-        parquet_filter_t pass;  // starts all-clear
-        for (idx_t k = 0; k < n; k++) {
-          pass.set(ls.filter_sel_.GetIndex(k));
-        }
-        mask &= pass;
-      };
+      ls.state_->filter_stages_.clear();
+      for (idx_t k = 0; k < gs.filter_stages_.size(); k++) {
+        const auto *stage = &gs.filter_stages_[k];
+        ls.state_->filter_stages_.push_back(
+            {stage->new_columns_, [&ls, stage, k](DataChunk &chunk, idx_t count, parquet_filter_t &mask) {
+               EvaluateFilterStage(ls, *stage, *ls.filter_execs_[k], chunk, count, mask);
+             }});
+      }
     }
   }
 }

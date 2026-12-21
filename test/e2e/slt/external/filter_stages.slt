@@ -1,0 +1,47 @@
+# Staged in-scan filtering on external parquet tables: the pushed WHERE is split at its ANDs and
+# run cheapest part first (comparisons, then IN, then LIKE), each part decoding its own columns
+# only for the rows earlier parts kept. Rows a part rejected hold stale values in the later
+# columns, so later parts must evaluate only the surviving rows. Expected values come from DuckDB
+# over the same file. Also covers the %-only LIKE fast path (substring / prefix) and the general
+# matcher for '_'.
+# fixture: lineitem-arrow.parquet
+
+statement ok
+CREATE TABLE li () WITH (format='parquet', location='${TMPDIR}');
+
+# LIKE written first, run after the comparison.
+query
+SELECT COUNT(*), SUM(l_orderkey) FROM li WHERE l_comment LIKE '%furious%' AND l_quantity < 10;
+----
+116 353735
+
+# Three parts on three columns.
+query
+SELECT COUNT(*), SUM(l_partkey) FROM li WHERE l_comment LIKE '%ly%' AND l_shipmode = 'RAIL' AND l_discount > 0.05;
+----
+231 24121
+
+# The cheap part rejects every row: the LIKE part never sees a live row.
+query
+SELECT COUNT(*) FROM li WHERE l_comment LIKE '%a%' AND l_partkey = 999999;
+----
+0
+
+# NOT LIKE after an IN list.
+query
+SELECT COUNT(*), SUM(l_orderkey) FROM li WHERE l_comment NOT LIKE '%the%' AND l_shipmode IN ('AIR', 'MAIL');
+----
+1079 3217722
+
+# A pattern with '_' takes the general matcher.
+query
+SELECT COUNT(*), SUM(l_orderkey) FROM li WHERE l_comment LIKE '%f_rious%' AND l_quantity > 40;
+----
+120 343251
+
+# Prefix pattern; rows come out of the scan already filtered.
+query
+SELECT l_orderkey, l_linenumber FROM li WHERE l_comment LIKE 'quick%' AND l_quantity < 3 ORDER BY l_orderkey, l_linenumber;
+----
+70 3
+5831 1

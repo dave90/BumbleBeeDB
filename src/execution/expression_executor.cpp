@@ -15,7 +15,9 @@
 #include <cctype>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "common/exception.h"
 #include "execution/expressions/arithmetic_expression.h"
@@ -216,6 +218,99 @@ static auto LikeMatch(const char *s, size_t slen, const char *p, size_t plen) ->
   return pi == plen;
 }
 
+/** @brief First occurrence of `needle` in `hay`, or nullptr: memchr to each candidate first byte,
+ * then memcmp of the rest (the same strategy as DuckDB's `contains`). `nlen` must be > 0. */
+static auto FindBytes(const char *hay, size_t hlen, const char *needle, size_t nlen) -> const char * {
+  if (nlen > hlen) {
+    return nullptr;
+  }
+  const char *end = hay + (hlen - nlen) + 1;  // one past the last possible start
+  const char first = needle[0];
+  for (const char *cur = hay; cur < end;) {
+    const auto *hit = static_cast<const char *>(std::memchr(cur, first, static_cast<size_t>(end - cur)));
+    if (hit == nullptr) {
+      return nullptr;
+    }
+    if (std::memcmp(hit + 1, needle + 1, nlen - 1) == 0) {
+      return hit;
+    }
+    cur = hit + 1;
+  }
+  return nullptr;
+}
+
+/**
+ * @brief A LIKE pattern with no `_`, compiled once per call: the literal pieces between `%`s, and
+ * whether the first/last piece is anchored to the string's start/end (no leading/trailing `%`).
+ *
+ * Such a pattern matches iff the anchored pieces are a prefix/suffix and the others occur in order
+ * between them — leftmost-first search is exact for `%`-only patterns, so no backtracking is
+ * needed. This is the common shape (`'%google%'`, `'abc%'`, `'%.com'`), and turns the per-row cost
+ * from a byte-at-a-time backtracking walk into one substring search per piece.
+ */
+struct PercentOnlyLike {
+  bool anchored_start_{false};
+  bool anchored_end_{false};
+  std::vector<std::string_view> parts_;
+
+  /** @return False when the pattern has a `_` (the general matcher then handles it). */
+  auto Compile(const char *p, size_t plen) -> bool {
+    if (std::memchr(p, '_', plen) != nullptr) {
+      return false;
+    }
+    anchored_start_ = plen == 0 || p[0] != '%';
+    anchored_end_ = plen == 0 || p[plen - 1] != '%';
+    size_t start = 0;
+    for (size_t i = 0; i <= plen; i++) {
+      if (i == plen || p[i] == '%') {
+        if (i > start) {
+          parts_.emplace_back(p + start, i - start);
+        }
+        start = i + 1;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] auto Match(const char *s, size_t slen) const -> bool {
+    if (parts_.empty()) {
+      return !(anchored_start_ && anchored_end_) || slen == 0;  // '%...%' matches all; '' only ''
+    }
+    if (anchored_start_ && anchored_end_ && parts_.size() == 1) {
+      return slen == parts_[0].size() && std::memcmp(s, parts_[0].data(), slen) == 0;
+    }
+    size_t pos = 0;
+    size_t end = slen;
+    size_t first = 0;
+    size_t last = parts_.size();
+    if (anchored_start_) {
+      const auto &pre = parts_[0];
+      if (slen < pre.size() || std::memcmp(s, pre.data(), pre.size()) != 0) {
+        return false;
+      }
+      pos = pre.size();
+      first = 1;
+    }
+    if (anchored_end_) {
+      const auto &suf = parts_[last - 1];
+      if (end - pos < suf.size() || std::memcmp(s + end - suf.size(), suf.data(), suf.size()) != 0) {
+        return false;
+      }
+      end -= suf.size();
+      last--;
+    }
+    for (size_t k = first; k < last; k++) {
+      const auto &part = parts_[k];
+      const char *hit = FindBytes(s + pos, end - pos, part.data(), part.size());
+      if (hit == nullptr) {
+        return false;
+      }
+      pos = static_cast<size_t>(hit - s) + part.size();
+    }
+    return true;
+  }
+};
+
 /** @brief Evaluate `input [NOT] LIKE pattern` -> BOOLEAN. Reads both string operands through
  * Orrify so any encoding (flat, dictionary, constant, sequence) is handled by one loop; a NULL
  * operand yields false (never matches in a WHERE, mirroring how a NULL comparison selects nothing). */
@@ -229,6 +324,23 @@ static auto RunLike(bool negated, Vector &input, Vector &pattern, idx_t count) -
 
   Vector result{LogicalType(LogicalTypeId::BOOLEAN)};
   auto *out = FlatVector::GetData<uint8_t>(result);
+
+  // A constant pattern without `_` (the usual case) is compiled once and matched by substring search.
+  PercentOnlyLike fast;
+  if (pattern.GetVectorType() == VectorType::CONSTANT_VECTOR && !ConstantVector::IsNull(pattern) &&
+      fast.Compile(pat_strs[0].GetDataUnsafe(), pat_strs[0].Size())) {
+    for (idx_t i = 0; i < count; i++) {
+      const auto irow = in.sel_->GetIndex(i);
+      if (!in.validity_->RowIsValid(irow)) {
+        out[i] = 0;
+        continue;
+      }
+      const auto &s = in_strs[irow];
+      out[i] = static_cast<uint8_t>((fast.Match(s.GetDataUnsafe(), s.Size()) != negated) ? 1 : 0);
+    }
+    return result;
+  }
+
   for (idx_t i = 0; i < count; i++) {
     const auto irow = in.sel_->GetIndex(i);
     const auto prow = pat.sel_->GetIndex(i);

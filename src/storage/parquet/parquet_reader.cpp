@@ -382,15 +382,15 @@ auto ParquetReader::ScanInternal(ParquetReaderScanState &state, DataChunk &resul
 
   auto *root_reader = static_cast<StructColumnReader *>(state.root_reader_.get());
 
-  // Filter pushdown: decode the predicate's columns first and let the callback clear the mask
-  // bit of every failing row, so the remaining columns skip conversion for those rows.
-  const bool pushdown = state.row_filter_ != nullptr;
-  if (pushdown) {
-    for (const auto out_col_idx : state.filter_columns_) {
+  // Filter pushdown, stage by stage: decode a stage's columns, let its callback clear the mask bit
+  // of every failing row, so every later column (later stages' included) skips those rows.
+  const bool pushdown = !state.filter_stages_.empty();
+  for (auto &stage : state.filter_stages_) {
+    for (const auto out_col_idx : stage.columns_) {
       root_reader->GetChildReader(state.column_ids_[out_col_idx])
           ->Read(result.GetSize(), filter_mask, define_ptr, repeat_ptr, result.data_[out_col_idx]);
     }
-    state.row_filter_(result, this_output_chunk_rows, filter_mask);
+    stage.filter_(result, this_output_chunk_rows, filter_mask);
   }
 
   for (idx_t out_col_idx = 0; out_col_idx < result.ColumnCount(); out_col_idx++) {

@@ -56,14 +56,23 @@ struct ParquetReaderScanState {
   ResizeableBuffer define_buf_;
   ResizeableBuffer repeat_buf_;
 
-  /** In-scan filter pushdown (both empty/null = decode everything, the default). The scan decodes
-   * `filter_columns_` first, calls `row_filter_` to evaluate the pushed WHERE over them — the
-   * callback clears the mask bit of every failing row — then decodes the remaining columns with
-   * that mask (their conversion is skipped for dead rows) and emits the chunk already sliced down
-   * to the surviving rows. The callback is the execution layer's hook: the reader stays free of
-   * expression machinery. */
-  std::vector<idx_t> filter_columns_;  // output-column indexes the pushed predicate reads
-  std::function<void(DataChunk &chunk, idx_t count, parquet_filter_t &mask)> row_filter_;
+  /**
+   * One step of in-scan filter pushdown: decode `columns_` (with the row mask as it stands, so
+   * rows an earlier step rejected are skipped, not converted), then call `filter_` to clear the
+   * mask bit of every row failing this step's part of the WHERE. The callback is the execution
+   * layer's hook: the reader stays free of expression machinery.
+   */
+  struct FilterStage {
+    std::vector<idx_t> columns_;  // output-column indexes first needed by this step
+    std::function<void(DataChunk &chunk, idx_t count, parquet_filter_t &mask)> filter_;
+  };
+
+  /** In-scan filter pushdown (empty = decode everything, the default). The scan runs the stages
+   * in order — a cheap, selective first stage spares the later stages' columns most of their
+   * decoding — then decodes the remaining columns with the final mask and emits the chunk
+   * already sliced down to the surviving rows. */
+  std::vector<FilterStage> filter_stages_;
+  std::vector<idx_t> filter_columns_;  // every column some stage decodes (the union of `columns_`)
 
   /** The output columns the readers actually write (set by InitializeScan): the retry loop in
    * Scan resets only these between batches, leaving pruned/synthetic columns untouched. */
