@@ -307,8 +307,10 @@ void ParquetReader::InitializeScan(ParquetReaderScanState &state, std::vector<id
   state.column_ids_ = std::move(column_ids);
   state.group_offset_ = 0;
   state.group_idx_list_ = std::move(groups_to_read);
-  state.file_handle_ = ParquetFileHandle::OpenForRead(file_handle_->path_);
-  state.thrift_file_proto_ = CreateThriftProtocol(allocator_, *state.file_handle_);
+  // Read through the handle opened with the footer (positional reads, so scanners can share it)
+  // instead of reopening the path: a writer unlinks the files it replaced right after committing,
+  // and only an open handle keeps such a file readable for the scans that started before.
+  state.thrift_file_proto_ = CreateThriftProtocol(allocator_, *file_handle_);
   state.root_reader_ = CreateReader(GetFileMetadata());
 
   state.define_buf_.Resize(allocator_, STANDARD_VECTOR_SIZE);
