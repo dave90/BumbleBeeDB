@@ -14,13 +14,10 @@
 
 #include <algorithm>
 #include <atomic>
-#include <filesystem>
 #include <functional>
 #include <set>
 #include <vector>
 
-#include "catalog/catalog.h"
-#include "execution/operator/resolve_table_storage.h"
 #include "common/exception.h"
 #include "common/macros.h"
 #include "execution/expression_executor.h"
@@ -32,11 +29,8 @@
 #include "execution/sort/top_n_dynamic_filter.h"
 #include "fmt/format.h"
 #include "parallel/pipeline_builder.h"
-#include "storage/parquet/external_schema.h"
-#include "storage/parquet/parquet_manifest.h"
 #include "storage/parquet/parquet_reader.h"
 #include "storage/parquet/parquet_zone_filter.h"
-#include "storage/table/parquet_table.h"
 #include "type/value.h"
 
 namespace bumblebee {
@@ -50,7 +44,7 @@ struct ParquetMorsel {
 
 /** @brief The manifest snapshot + flattened row-group morsel space, shared by all workers. */
 struct ParquetScanGlobalState : GlobalSourceState {
-  std::vector<std::unique_ptr<ParquetReader>> readers_;  // one per live file, footer parsed once
+  std::shared_ptr<ParquetSnapshot> snapshot_;  // the live files, footers parsed once
   std::vector<ParquetMorsel> morsels_;
   std::atomic<idx_t> next_morsel_{0};
   std::vector<idx_t> column_ids_;    // file column per output column (identity + optional RID tail)
@@ -123,10 +117,6 @@ void PhysicalParquetScan::BuildPipelines(Pipeline &current, PipelineBuilder & /*
 
 auto PhysicalParquetScan::GetGlobalSourceState(ClientContext &context, GlobalSinkState * /*own*/) const
     -> std::unique_ptr<GlobalSourceState> {
-  auto *parquet = ResolveTableStorage<ParquetTable>(context, table_oid_, "ParquetScan", "an external parquet table");
-  const auto &dir = parquet->GetPath();
-  const auto &schema = *parquet->GetSchema();
-
   auto gs = std::make_unique<ParquetScanGlobalState>();
 
   // Zone pruning: provable `col <op> const` conjuncts of the WHERE, checked against each row
@@ -135,22 +125,13 @@ auto PhysicalParquetScan::GetGlobalSourceState(ClientContext &context, GlobalSin
   std::vector<ZonePredicate> zone_predicates;
   ExtractZonePredicates(predicate_, zone_predicates);
 
-  // The statement-level snapshot: the newest manifest, read exactly once per scan.
-  auto manifest = ParquetManifestIO::ReadLatest(dir);
-  if (!manifest.has_value()) {
-    throw ExecutionException(
-        fmt::format("external table '{}': no manifest found at '{}' (was the folder cleared?)", table_name_, dir));
-  }
+  // The statement-level snapshot: the newest manifest, read exactly once per scan (or once for the
+  // scan and the operator that resolves its row ids).
+  gs->snapshot_ = shared_snapshot_ != nullptr ? shared_snapshot_->GetOrOpen(context, table_oid_, table_name_)
+                                              : ParquetSnapshot::Open(context, table_oid_, table_name_);
 
-  for (idx_t file_idx = 0; file_idx < manifest->entries_.size(); file_idx++) {
-    const auto &entry = manifest->entries_[file_idx];
-    auto file_path = (std::filesystem::path(dir) / entry.file_name_).string();
-    auto reader = std::make_unique<ParquetReader>(GlobalParquetAllocator(), file_path);
-    // Guard against externally replaced files: the footer must still match the catalog schema.
-    if (!ExternalSchemaMatches(schema, reader->names_, reader->return_types_)) {
-      throw ExecutionException(fmt::format("external table '{}': parquet file '{}' no longer matches the table schema",
-                                           table_name_, entry.file_name_));
-    }
+  for (idx_t file_idx = 0; file_idx < gs->snapshot_->readers_.size(); file_idx++) {
+    const auto &reader = gs->snapshot_->readers_[file_idx];
     // Flatten this file's row groups into the morsel space, skipping groups whose statistics
     // prove no row can satisfy the predicate.
     idx_t row_start = 0;
@@ -162,14 +143,14 @@ auto PhysicalParquetScan::GetGlobalSourceState(ClientContext &context, GlobalSin
       }
       row_start += metadata->row_groups[g].num_rows;
     }
-    gs->readers_.push_back(std::move(reader));
   }
 
   // Output columns map 1:1 onto file columns (validated above); a trailing RID column, when
   // present, has no file column behind it. Pruned columns get the same "no file column" marker,
   // so the reader never touches their pages at all.
+  const idx_t column_count = output_schema_->GetColumnCount() - (emit_rids_ ? 1 : 0);
   std::set<idx_t> wanted(projection_.begin(), projection_.end());
-  for (idx_t i = 0; i < schema.GetColumnCount(); i++) {
+  for (idx_t i = 0; i < column_count; i++) {
     const bool pruned = !projection_.empty() && !wanted.contains(i);
     gs->column_ids_.push_back(pruned ? COLUMN_IDENTIFIER_ROW_ID : i);
     if (pruned) {
@@ -179,9 +160,9 @@ auto PhysicalParquetScan::GetGlobalSourceState(ClientContext &context, GlobalSin
   if (emit_rids_) {
     gs->column_ids_.push_back(COLUMN_IDENTIFIER_ROW_ID);
   }
-  gs->null_vectors_.resize(schema.GetColumnCount());
+  gs->null_vectors_.resize(column_count);
   for (auto c : gs->null_columns_) {
-    gs->null_vectors_[c] = std::make_unique<Vector>(Value::Null(schema.GetColumn(c).GetType()));
+    gs->null_vectors_[c] = std::make_unique<Vector>(Value::Null(output_schema_->GetColumn(c).GetType()));
   }
 
   // Row-level filter pushdown (mirrors the plan-time decision in PhysicalPlanGenerator: a
@@ -191,11 +172,12 @@ auto PhysicalParquetScan::GetGlobalSourceState(ClientContext &context, GlobalSin
   // selective cheap part spares an expensive part's column most of its decoding.
   // The TopN's dynamic filter runs before every WHERE part: its column is a cheap integer, and
   // once the cutoff settles it rejects nearly every row.
-  if (dynamic_filter_ != nullptr && !emit_rids_ && gs->column_ids_[dynamic_filter_->ScanColumn()] != COLUMN_IDENTIFIER_ROW_ID) {
+  if (dynamic_filter_ != nullptr && FiltersRows() &&
+      gs->column_ids_[dynamic_filter_->ScanColumn()] != COLUMN_IDENTIFIER_ROW_ID) {
     gs->dynamic_ = true;
     gs->filter_columns_.push_back(dynamic_filter_->ScanColumn());
   }
-  if (predicate_ != nullptr && !emit_rids_) {
+  if (predicate_ != nullptr && FiltersRows()) {
     std::function<void(const AbstractExpression &, std::vector<idx_t> &)> collect =
         [&](const AbstractExpression &e, std::vector<idx_t> &cols) {
           if (const auto *col = dynamic_cast<const ColumnValueExpression *>(&e); col != nullptr) {
@@ -369,7 +351,7 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
 
   while (true) {
     if (ls.state_) {
-      gs.readers_[ls.file_idx_]->Scan(*ls.state_, output);
+      gs.snapshot_->readers_[ls.file_idx_]->Scan(*ls.state_, output);
       if (output.GetSize() > 0) {
         if (!gs.null_columns_.empty() &&
             output.data_[gs.null_columns_.front()].GetVectorType() != VectorType::CONSTANT_VECTOR) {
@@ -377,12 +359,12 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
             output.data_[c].Reference(*gs.null_vectors_[c]);
           }
         }
-        if (emit_rids_) {
+        if (emit_rids_ && ls.state_->filter_stages_.empty()) {
           // rid = (file_index << 32) | row_index_in_file, for rows [next_rid_base_, +size).
           auto *rids = FlatVector::GetData<int64_t>(output.data_[output.ColumnCount() - 1]);
-          const auto base = (static_cast<uint64_t>(ls.file_idx_) << 32U) | ls.next_rid_base_;
+          const auto base = MakeParquetRid(ls.file_idx_, ls.next_rid_base_);
           for (idx_t i = 0; i < output.GetSize(); i++) {
-            rids[i] = static_cast<int64_t>(base + i);
+            rids[i] = base + static_cast<int64_t>(i);
           }
           ls.next_rid_base_ += output.GetSize();
         }
@@ -398,7 +380,7 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
     if (gs.dynamic_) {
       const auto cutoff = dynamic_filter_->Cutoff();
       if (cutoff != TopNDynamicFilter::NO_CUTOFF &&
-          !RowGroupCanQualify(*dynamic_filter_, cutoff, *gs.readers_[morsel.file_idx_], morsel.group_idx_)) {
+          !RowGroupCanQualify(*dynamic_filter_, cutoff, *gs.snapshot_->readers_[morsel.file_idx_], morsel.group_idx_)) {
         continue;  // no row of this group can make the TopN any more: never read it
       }
     }
@@ -406,7 +388,7 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
     ls.next_rid_base_ = morsel.file_row_start_;
     ls.batch_idx_ = morsel_idx;  // the serial-order position of every chunk this morsel emits
     ls.state_ = std::make_unique<ParquetReaderScanState>();
-    gs.readers_[morsel.file_idx_]->InitializeScan(*ls.state_, gs.column_ids_, {morsel.group_idx_});
+    gs.snapshot_->readers_[morsel.file_idx_]->InitializeScan(*ls.state_, gs.column_ids_, {morsel.group_idx_});
     if (!gs.filter_stages_.empty() || gs.dynamic_) {
       if (ls.filter_execs_.empty()) {
         for (const auto &stage : gs.filter_stages_) {
@@ -431,6 +413,19 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
                EvaluateFilterStage(ls, *stage, *ls.filter_execs_[k], chunk, count, mask);
              }});
       }
+      if (emit_rids_) {
+        // The reader is about to slice the chunk down to the surviving rows: number the rows while
+        // the batch still holds all of them, and the ids are sliced along with everything else.
+        const auto group_rid = MakeParquetRid(morsel.file_idx_, morsel.file_row_start_);
+        ls.state_->filter_stages_.push_back(
+            {{}, [&ls, group_rid](DataChunk &chunk, idx_t count, parquet_filter_t & /*mask*/) {
+               auto *rids = FlatVector::GetData<int64_t>(chunk.data_[chunk.ColumnCount() - 1]);
+               const auto base = group_rid + static_cast<int64_t>(ls.state_->group_offset_);
+               for (idx_t i = 0; i < count; i++) {
+                 rids[i] = base + static_cast<int64_t>(i);
+               }
+             }});
+      }
     }
   }
 }
@@ -438,7 +433,7 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
 auto PhysicalParquetScan::ParamsToString() const -> std::string {
   const std::string topn =
       dynamic_filter_ != nullptr ? fmt::format(", topn_filter=#0.{}", dynamic_filter_->ScanColumn()) : "";
-  if (predicate_ != nullptr && !emit_rids_) {
+  if (predicate_ != nullptr && FiltersRows()) {
     return fmt::format("{{ table={}, storage=parquet, filter={}{} }}", table_name_, predicate_, topn);
   }
   return fmt::format("{{ table={}, storage=parquet{} }}", table_name_, topn);

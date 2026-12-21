@@ -19,6 +19,9 @@
 #include <vector>
 
 #include "common/exception.h"
+#include "execution/expressions/column_value_expression.h"
+#include "execution/expressions/comparison_expression.h"
+#include "execution/expressions/constant_value_expression.h"
 #include "execution/operator/scan/physical_parquet_scan.h"
 #include "gtest/gtest.h"
 #include "operator_test_util.h"
@@ -162,6 +165,47 @@ TEST_F(PhysicalParquetScanTest, EmitRidsEncodesFileAndRow) {
     rids.insert(r[2].GetAs<int64_t>());
   }
   EXPECT_EQ(rids, (std::set<int64_t>{0, 1, (int64_t{1} << 32) | 0}));
+}
+
+// Late materialization's scan: with FilterWithRids() the WHERE is applied in the scan and the ids
+// follow the surviving rows, instead of numbering a dense chunk.
+TEST_F(PhysicalParquetScanTest, FilterWithRidsKeepsTheSurvivingRowsIds) {
+  auto schema = TwoIntSchema();
+  auto oid = MakeTable(schema, {{Row(1, 10), Row(2, 20), Row(3, 30)}, {Row(4, 40), Row(2, 50)}});
+  auto rid_schema = MakeSchemaOf({{"k", kInt}, {"v", kInt}, {"__rid", kBigint}});
+  auto predicate = std::make_shared<ComparisonExpression>(
+      std::make_shared<ColumnValueExpression>(0, 0, schema->GetColumn(0)),
+      std::make_shared<ConstantValueExpression>(Value(static_cast<int32_t>(2))), ComparisonType::Equal);
+  auto scan = std::make_unique<PhysicalParquetScan>(rid_schema, oid, "t", 5, /*emit_rids=*/true, predicate,
+                                                    std::vector<idx_t>{0});
+  scan->FilterWithRids();
+  auto rows = RunScan(std::move(scan));
+  ASSERT_EQ(rows.size(), 2U);
+  std::set<int64_t> rids;
+  for (const auto &r : rows) {
+    EXPECT_EQ(r[0].GetAs<int32_t>(), 2);
+    EXPECT_TRUE(r[1].IsNull()) << "a pruned column stays NULL";
+    rids.insert(r[2].GetAs<int64_t>());
+  }
+  EXPECT_EQ(rids, (std::set<int64_t>{1, (int64_t{1} << 32) | 1}));
+}
+
+// Row ids index into one file list: whoever asks for the shared snapshot after a newer manifest was
+// committed must still get the one the ids were produced from.
+TEST_F(PhysicalParquetScanTest, SharedSnapshotSurvivesALaterCommit) {
+  auto schema = TwoIntSchema();
+  auto oid = MakeTable(schema, {{Row(1, 10)}, {Row(2, 20)}});
+  SharedParquetSnapshot shared;
+  const auto first = shared.GetOrOpen(h_.client, oid, "t");
+  ASSERT_EQ(first->readers_.size(), 2U);
+
+  auto manifest = *ParquetManifestIO::ReadLatest(dir_.string());
+  manifest.version_++;
+  manifest.entries_.erase(manifest.entries_.begin());
+  ParquetManifestIO::Write(dir_.string(), manifest);
+
+  EXPECT_EQ(shared.GetOrOpen(h_.client, oid, "t"), first);
+  EXPECT_EQ(ParquetSnapshot::Open(h_.client, oid, "t")->readers_.size(), 1U);
 }
 
 namespace {

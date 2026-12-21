@@ -102,6 +102,9 @@ class Optimizer {
   /** Compute the `SUM(x + k)`s that share a column x from one SUM(x) and one COUNT(x). */
   auto OptimizeSumRewrite(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
 
+  /** Split a small TopN over an external table into finding the row ids and fetching those rows. */
+  auto OptimizeLateMaterialization(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
+
   /** Not implemented yet — see the note in column_pruning.cpp. */
   auto OptimizeColumnPruning(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
 

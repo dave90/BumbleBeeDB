@@ -95,6 +95,8 @@ auto PhysicalOperator::GetName() const -> std::string {
       return "TableScan";
     case PhysicalOperatorType::PARQUET_SCAN:
       return "ParquetScan";
+    case PhysicalOperatorType::PARQUET_ROW_FETCH:
+      return "ParquetRowFetch";
     case PhysicalOperatorType::PARQUET_INSERT:
       return "ParquetInsert";
     case PhysicalOperatorType::PARQUET_UPDATE:

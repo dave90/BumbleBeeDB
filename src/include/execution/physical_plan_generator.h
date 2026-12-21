@@ -57,6 +57,7 @@ class PhysicalPlanGenerator {
   auto CreateSort(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator>;
   auto CreateLimit(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator>;
   auto CreateTopN(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator>;
+  auto CreateParquetRowFetch(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator>;
   /** @brief Lower a DML source (scan/filter) so the scan appends a RID column; sets `rid_column`. */
   auto LowerDmlChild(const AbstractPlanNodeRef &child, idx_t &rid_column) -> std::unique_ptr<PhysicalOperator>;
 

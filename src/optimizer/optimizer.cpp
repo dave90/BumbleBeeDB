@@ -75,6 +75,10 @@ auto Optimizer::Optimize(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef
   if (prunable) {
     p = OptimizeColumnPruning(p);
   }
+  // After pruning, whose column lists it splits; the Limit guard is what a TopN was made from.
+  if (has(PlanType::Limit)) {
+    p = OptimizeLateMaterialization(p);
+  }
   return p;
 }
 
