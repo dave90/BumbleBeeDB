@@ -28,13 +28,12 @@ namespace bumblebee {
 class LateMaterializationTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    dir_ = std::filesystem::temp_directory_path() /
-           ("bumblebee_late_mat_" + std::to_string(::getpid()) + "_" +
-            ::testing::UnitTest::GetInstance()->current_test_info()->name());
+    dir_ = std::filesystem::temp_directory_path() / ("bumblebee_late_mat_" + std::to_string(::getpid()) + "_" +
+                                                     ::testing::UnitTest::GetInstance()->current_test_info()->name());
     std::filesystem::remove_all(dir_);
     std::filesystem::create_directories(dir_);
-    Run("CREATE TABLE t (k BIGINT, a INT, b VARCHAR, c INT, d INT) WITH (format='parquet', location='" +
-        dir_.string() + "');");
+    Run("CREATE TABLE t (k BIGINT, a INT, b VARCHAR, c INT, d INT) WITH (format='parquet', location='" + dir_.string() +
+        "');");
   }
   void TearDown() override { std::filesystem::remove_all(dir_); }
 

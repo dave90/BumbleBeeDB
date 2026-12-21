@@ -36,8 +36,7 @@ static auto OptimizedAggregates(const std::string &query) -> std::vector<Aggrega
   return dynamic_cast<const AggregationPlanNode &>(*agg).GetAggregateTypes();
 }
 
-static const std::vector<AggregationType> SUM_AND_COUNT{AggregationType::SumAggregate,
-                                                        AggregationType::CountAggregate};
+static const std::vector<AggregationType> SUM_AND_COUNT{AggregationType::SumAggregate, AggregationType::CountAggregate};
 
 TEST(SumRewriteTest, SharesOneSumAndOneCount) {
   EXPECT_EQ(OptimizedAggregates("SELECT SUM(i), SUM(i + 1), SUM(2 + i), SUM(i - 3) FROM w"), SUM_AND_COUNT);
