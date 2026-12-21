@@ -83,43 +83,87 @@ The console prints avg/min per test plus deltas; the CSV has the full detail. Th
 | `xfail-PASS`| an xfail test **succeeded** — the feature landed; drop the `xfail` marker  |
 | `-`         | correctness not compared (all DML tests: no comparable rows)              |
 
-## Ported-but-unsupported queries (xfail)
+## Expected failures (xfail)
 
-The full TPC-H + ClickBench corpus is ported, **including queries that use SQL
-BumbleBeeDB does not implement yet**, so the suite already exercises them the day a
-feature lands. These carry an `"xfail": "<feature>"` marker in the config: the harness
-still runs and times them, but an error is expected, not a regression. When the marker
-turns into `xfail-PASS`, the feature works — remove the marker.
+A test can carry an `"xfail": "<feature>"` marker in its config for SQL BumbleBeeDB
+does not implement yet: the harness still runs and times it, but an error is expected,
+not a regression. When the marker turns into `xfail-PASS`, the feature works — remove
+the marker. **No test carries one today**: every ported TPC-H and ClickBench query runs.
 
-Current xfail features, ordered by how many queries they block (from the 2026-07-23
-Release run):
+## Results (2026-12-21, Release, best of runs)
 
-* **`ORDER BY <alias>`** — the biggest gap: ordering by an aliased/computed output
-  column (`ORDER BY count DESC`, `ORDER BY revenue DESC`) fails with "column … not
-  found"; ordering by a base column in the SELECT list works. Blocks clickbench
-  q07/q12/q14/q30/q32/q33/q36 and tpch q03/q05/q10.
-* `AVG` — clickbench q02/q03/q30/q32, tpch q01/q17
-* `LIKE` — clickbench q20/q21, tpch q02
-* scalar / correlated subqueries (`T_SubLink`) — tpch q02/q04/q15/q17
-* `printf` — clickbench q03
-* `IN` — DML `point_in` (batched point update)
+Apple M4 (10 cores, 16 GB), DuckDB v1.4.1 rerun in the same sitting, ClickBench
+`hits.parquet` (≈100M rows), TPC-H with a 30M-row `lineitem` (≈SF5). Engine at commit
+`ceed9ab` (branch `perf/duckdb-gap`, issue #3). Ratio = BumbleBeeDB ÷ reference: below
+1 is faster. Geometric means: **ClickBench 1.18x**, **TPC-H 1.56x**, OLAP overall
+**1.30x** DuckDB (was 1.34x / 2.46x / 1.66x at `01565dc`); DML **1.93x** SQLite.
 
-## Baseline results (2026-07-23, Release, cold per-query)
+### ClickBench vs DuckDB
 
-Against `hits.parquet` (≈100M rows) and TPC-H SF1, vs the DuckDB reference:
+| Query | DuckDB (s) | BumbleBeeDB (s) | Ratio |
+|---|---:|---:|---:|
+| q00 | 0.046 | 0.095 | 2.08x |
+| q01 | 0.063 | 0.065 | 1.03x |
+| q02 | 0.091 | 0.096 | 1.06x |
+| q03 † | 0.115 | 0.083 | 0.72x |
+| q06 | 0.073 | 0.061 | 0.84x |
+| q07 | 0.075 | 0.091 | 1.22x |
+| q12 | 0.619 | 1.059 | 1.71x |
+| q14 | 0.793 | 1.038 | 1.31x |
+| q19 | 0.086 | 0.118 | 1.38x |
+| q20 | 1.438 | 1.724 | 1.20x |
+| q21 | 1.244 | 1.410 | 1.13x |
+| q25 | 0.406 | 0.621 | 1.53x |
+| q26 | 0.177 | 0.140 | 0.79x |
+| q30 | 0.779 | 1.038 | 1.33x |
+| q32 | 3.974 | 6.034 | 1.52x |
+| q33 | 4.492 | 4.731 | 1.05x |
+| q36 † | 0.066 | 0.061 | 0.92x |
 
-* **6 queries produce output verified equal to DuckDB**: clickbench q00, q01, q06,
-  q19, q25, q26. BumbleBeeDB is *faster* than DuckDB's cold run on q00 (0.74s vs
-  3.28s) and q06, slower on the point-lookup q19 (2.0s vs 0.16s — it full-scans the
-  external parquet, no index) and the ORDER BY … LIMIT scans q25/q26.
-* **18 queries are `xfail`** on the features above — they parse-fail in ~50ms and
-  their timings are not meaningful.
-* **1 genuine `ERROR`**: `tpch_mq07` (a 6-way join) does not finish — capped at a
-  60s/1-try timeout here. DuckDB runs it in 0.2s, so this is a real join
-  execution/scaling bug, not a missing feature. Left un-`xfail`ed and visible.
+† Output differs from DuckDB: q03's `SUM(UserID)` overflows the 64-bit accumulator
+(DuckDB sums in 128 bits); q36's `EventDate` is stored as an integer in the parquet
+file, so its date-string comparison behaves differently. Every other query matches.
 
-Re-run after implementing a feature: an `xfail` flipping to `xfail-PASS` means it
-landed (drop the marker); a `mismatch` appearing means the output is wrong.
+### TPC-H vs DuckDB
+
+| Query | DuckDB (s) | BumbleBeeDB (s) | Ratio |
+|---|---:|---:|---:|
+| q01 | 0.177 | 0.320 | 1.81x |
+| q02 | 0.051 | 0.064 | 1.26x |
+| q03 | 0.160 | 0.196 | 1.22x |
+| q04 | 0.107 | 0.177 | 1.65x |
+| q05 | 0.165 | 0.282 | 1.70x |
+| q10 | 0.220 | 0.248 | 1.13x |
+| q15 | 0.152 | 0.247 | 1.62x |
+| q17 | 0.124 | 0.258 | 2.08x |
+| mq07 | 0.143 | 0.263 | 1.83x |
+
+All outputs match the DuckDB reference.
+
+### DML vs SQLite
+
+| Test | SQLite (s) | BumbleBeeDB (s) | Ratio |
+|---|---:|---:|---:|
+| load | 0.024 | 0.067 | 2.78x |
+| update_pred | 0.010 | 0.028 | 2.80x |
+| point_range | 0.007 | 0.018 | 2.39x |
+| point_in | 0.008 | 0.018 | 2.27x |
+| delete_pred | 0.009 | 0.020 | 2.32x |
+| txn_autocommit | 0.209 | 0.031 | 0.15x |
+| txn_single | 0.009 | 0.030 | 3.30x |
+| insert_join | 0.014 | 0.048 | 3.44x |
+| update_join | 0.016 | 0.038 | 2.40x |
+| delete_join | 0.014 | 0.037 | 2.62x |
+| update_join_in | 0.014 | 0.024 | 1.66x |
+| delete_join_in | 0.015 | 0.024 | 1.59x |
+
+`txn_autocommit` is N single-statement transactions: BumbleBeeDB's commit is far cheaper
+than SQLite's fsync-per-commit. The rest is dominated by per-statement fixed cost at
+these 20–70 ms timings.
+
+**Measuring a change.** This machine slows down over long runs, so compare two builds
+interleaved (A, B, B, A) and prefer CPU time (user + sys) over wall time; a wall-time gap
+that flips sign when the order flips is no change.
 
 ## Notes & caveats
 
