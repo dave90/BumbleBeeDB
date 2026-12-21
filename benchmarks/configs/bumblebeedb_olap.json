@@ -54,6 +54,12 @@
       "timeout": 300
     },
     {
+      "test": "clickbench_q17",
+      "file": "clickbench/q17.sql",
+      "timeout": 300,
+      "note": "deviation from the official query: ORDER BY UserID, SearchPhrase added, without it the 10 rows are arbitrary"
+    },
+    {
       "test": "clickbench_q19",
       "file": "clickbench/q19.sql",
       "timeout": 300
@@ -69,6 +75,11 @@
       "timeout": 300
     },
     {
+      "test": "clickbench_q23",
+      "file": "clickbench/q23.sql",
+      "timeout": 300
+    },
+    {
       "test": "clickbench_q25",
       "file": "clickbench/q25.sql",
       "timeout": 300
@@ -79,9 +90,20 @@
       "timeout": 300
     },
     {
+      "test": "clickbench_q29",
+      "file": "clickbench/q29.sql",
+      "timeout": 300
+    },
+    {
       "test": "clickbench_q30",
       "file": "clickbench/q30.sql",
       "timeout": 300
+    },
+    {
+      "test": "clickbench_q31",
+      "file": "clickbench/q31.sql",
+      "timeout": 300,
+      "note": "deviation from the official query: WatchID DESC, ClientIP DESC tie-breaker added (every group has c = 1)"
     },
     {
       "test": "clickbench_q32",
@@ -94,9 +116,25 @@
       "timeout": 300
     },
     {
+      "test": "clickbench_q34",
+      "file": "clickbench/q34.sql",
+      "timeout": 300
+    },
+    {
+      "test": "clickbench_q35",
+      "file": "clickbench/q35.sql",
+      "timeout": 300
+    },
+    {
       "test": "clickbench_q36",
       "file": "clickbench/q36.sql",
       "timeout": 300
+    },
+    {
+      "test": "clickbench_q37",
+      "file": "clickbench/q37.sql",
+      "timeout": 300,
+      "note": "deviation from the official query: dates are day numbers (15887 = 2013-07-01, 15917 = 2013-07-31), EventDate is an integer in the parquet file"
     },
     {
       "test": "tpch_q01",

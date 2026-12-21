@@ -93,10 +93,17 @@ the marker. **No test carries one today**: every ported TPC-H and ClickBench que
 ## Results (2026-12-21, Release, best of runs)
 
 Apple M4 (10 cores, 16 GB), DuckDB v1.4.1 rerun in the same sitting, ClickBench
-`hits.parquet` (≈100M rows), TPC-H with a 30M-row `lineitem` (≈SF5). Engine at commit
-`ceed9ab` (branch `perf/duckdb-gap`, issue #3). Ratio = BumbleBeeDB ÷ reference: below
-1 is faster. Geometric means: **ClickBench 1.18x**, **TPC-H 1.56x**, OLAP overall
-**1.30x** DuckDB (was 1.34x / 2.46x / 1.66x at `01565dc`); DML **1.93x** SQLite.
+`hits.parquet` (≈100M rows), TPC-H with a 30M-row `lineitem` (≈SF5). Ratio = BumbleBeeDB ÷
+reference: below 1 is faster. Geometric means: **ClickBench 1.35x** (23 queries),
+**TPC-H 1.56x** DuckDB; DML **1.97x** SQLite.
+
+TPC-H was measured at commit `ceed9ab` (issue #3). ClickBench and DML were rerun later the same
+day, after issue #15 added 7 queries and the gaps they exposed were closed (below): ClickBench went
+from 1.62x before those fixes to 1.35x. The machine ran slower in that last sitting, by about
+10–25% on queries no change touches (q33: 4.1 s → 4.9 s; SQLite itself 5–10% slower on DML). An
+interleaved A/B of the builds before and after the fixes showed the same CPU time on TPC-H, so
+its earlier numbers stand, and on the DML join tests, so DML's move from 1.92x to 1.97x is
+noise: each DML test runs once.
 
 ### ClickBench vs DuckDB
 
@@ -105,9 +112,39 @@ Apple M4 (10 cores, 16 GB), DuckDB v1.4.1 rerun in the same sitting, ClickBench
 
 ![ClickBench: BumbleBeeDB vs DuckDB time per query](images/clickbench.svg)
 
-Two queries' output differs from DuckDB: q03's `SUM(UserID)` overflows the 64-bit accumulator
-(DuckDB sums in 128 bits); q36's `EventDate` is stored as an integer in the parquet
-file, so its date-string comparison behaves differently. Every other query matches.
+24 of the 43 ClickBench queries are in the suite. Two have no matching output:
+
+* **q03**: `SUM(UserID)` overflows the 64-bit accumulator (DuckDB sums in 128 bits).
+* **q36**: `EventDate` is an integer (days since 1970) in the parquet file, and the query
+  compares it with a date string. DuckDB rejects that with a conversion error and BumbleBeeDB
+  returns no rows, so q36 is left out of the chart and the mean.
+
+Every other query matches. The 7 queries added by issue #15 (best of 3, seconds; "before" is the
+run before the fixes below):
+
+| Query | DuckDB | BumbleBeeDB | Ratio | Before | Change from the official query |
+|---|---:|---:|---:|---:|---|
+| q17 | 1.166 | 1.647 | 1.41x | 1.36x | `ORDER BY UserID, SearchPhrase` added: without it the 10 rows are arbitrary |
+| q23 | 0.448 | 0.469 | 1.05x | 4.49x | none |
+| q29 | 0.087 | 0.093 | 1.07x | 17.85x | none (all 90 `SUM` terms) |
+| q31 | 0.728 | 1.205 | 1.66x | 1.67x | `WatchID DESC, ClientIP DESC` tie-breaker added: every group has `c = 1` |
+| q34 | 3.702 | 4.310 | 1.16x | 1.20x | none |
+| q35 | 0.652 | 1.015 | 1.56x | 3.39x | none |
+| q37 | 0.112 | 0.113 | 1.01x | 0.77x | dates written as day numbers (15887 to 15917), for the reason q36 fails |
+
+Three of them exposed engine gaps, now closed:
+
+* **q35** (`GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3`): combining the key
+  hashes as `(a * C) ^ b` left the low bits, which pick the hash table slot, depending on the
+  keys' low bits alone, and keys derived from one another cancelled out there (the lowest bit
+  was always 0). 80k groups landed on 10k slots. A final mix of the combined hash fixed it.
+* **q29** (`SUM(x), SUM(x + 1), ..., SUM(x + 89)`): the optimizer now computes `SUM(x + k)` as
+  `SUM(x) + k * COUNT(x)`, one SUM and one COUNT per row instead of 90 sums (DuckDB's
+  `sum_rewriter` does the same).
+* **q23** (`SELECT * ... WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10`): late
+  materialization. A narrow TopN over `URL` and `EventTime` finds the 10 rows' ids, then only
+  the row groups holding them are read for the other 103 columns, instead of every row group the
+  TopN cutoff could not exclude.
 
 ### TPC-H vs DuckDB
 
