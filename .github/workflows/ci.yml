@@ -186,7 +186,7 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y clang-tidy uuid-dev ninja-build
       - name: Configure (for compile_commands.json)
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_CXX_SCAN_FOR_MODULES=OFF
       - name: Build generated sources only
         run: cmake --build build -j --target duckdb_pg_query
       - name: Run clang-tidy on changed files
