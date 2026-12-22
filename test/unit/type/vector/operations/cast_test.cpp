@@ -11,10 +11,12 @@
 //===----------------------------------------------------------------------===//
 
 #include <memory>
+#include <cmath>
 #include <string>
 #include <vector>
 
 #include "bumble_base_test.h"
+#include "common/limits.h"
 #include "common/numeric_utils.h"
 #include "gtest/gtest.h"
 #include "type/decimal.h"
@@ -247,6 +249,96 @@ TEST_F(VectorOperationsCastTest, TryCastDecimalIntoDecimal2) {
 // A failed conversion under Cast() (the non-Try form) must turn the row into a genuine NULL —
 // not the NullValue<T>() sentinel, which surfaces as a plausible 0 / INT_MIN and corrupts the
 // read. The successful rows are unaffected.
+// A string is scaled by the DECIMAL's scale instead of being taken as its backing integer (issue #27).
+TEST_F(VectorOperationsCastTest, StringIntoDecimal) {
+  struct Case {
+    std::string input_;
+    int width_;
+    int scale_;
+    std::string expected_;  // empty: the cast fails
+  };
+  const std::vector<Case> cases = {
+      {"3", 18, 2, "3.00"},
+      {"3.5", 4, 2, "3.50"},
+      {"-3.5", 9, 2, "-3.50"},
+      {" +3.25 ", 9, 2, "3.25"},
+      {".5", 4, 2, "0.50"},
+      {"5.", 4, 2, "5.00"},
+      {"-0.01", 4, 2, "-0.01"},
+      {"0.005", 4, 2, "0.01"},
+      {"-0.005", 4, 2, "-0.01"},
+      {"0.00499999999999999999999999", 4, 2, "0.00"},
+      {"1.25e1", 4, 2, "12.50"},
+      {"125E-1", 4, 2, "12.50"},
+      {"5e-3", 4, 2, "0.01"},
+      {"5e-9999999999999999999999", 4, 2, "0.00"},
+      {"0e9999999999999999999999", 4, 2, "0.00"},
+      {"000000000000000000000000001", 4, 2, "1.00"},
+      {"99.99", 4, 2, "99.99"},
+      {"9999999.99", 9, 2, "9999999.99"},
+      {"-999999999999999999", 18, 0, "-999999999999999999"},
+      {"0.999999999999999999", 18, 18, "0.999999999999999999"},
+      {"100", 4, 2, ""},
+      {"99.995", 4, 2, ""},
+      {"10000000", 9, 2, ""},
+      {"1e18", 18, 0, ""},
+      {"1e9999999999999999999999", 18, 0, ""},
+      {"", 4, 2, ""},
+      {".", 4, 2, ""},
+      {"-", 4, 2, ""},
+      {"1.2.3", 4, 2, ""},
+      {"1 2", 4, 2, ""},
+      {"1e", 4, 2, ""},
+      {"abc", 4, 2, ""},
+  };
+  for (const auto &c : cases) {
+    Vector input(LogicalType(LogicalTypeId::STRING), 1);
+    input.SetValue(0, Value(c.input_));
+    Vector result(LogicalType::Decimal(c.width_, c.scale_), 1);
+    std::string error;
+    const bool ok = VectorOperations::TryCast(input, result, 1, &error);
+    EXPECT_EQ(ok, !c.expected_.empty()) << "'" << c.input_ << "' " << error;
+    EXPECT_EQ(result.GetValue(0).IsNull(), !ok) << c.input_;
+    if (ok) {
+      EXPECT_EQ(result.GetValue(0).ToString(), c.expected_) << c.input_;
+    }
+  }
+}
+
+// A number with more digits than the DECIMAL's width fails instead of wrapping around, and integers
+// keep their precision past 2^53.
+TEST_F(VectorOperationsCastTest, NumberIntoDecimalIsChecked) {
+  const auto cast = [](const Value &value, const LogicalType &type) {
+    Vector input(value.GetType(), 1);
+    input.SetValue(0, value);
+    Vector result(type, 1);
+    std::string error;
+    return VectorOperations::TryCast(input, result, 1, &error) ? result.GetValue(0).ToString() : "failed";
+  };
+  EXPECT_EQ(cast(Value(int32_t{99}), LogicalType::Decimal(4, 2)), "99.00");
+  EXPECT_EQ(cast(Value(int32_t{100}), LogicalType::Decimal(4, 2)), "failed");
+  EXPECT_EQ(cast(Value(int32_t{-100}), LogicalType::Decimal(4, 2)), "failed");
+  EXPECT_EQ(cast(Value(NumericLimits<int64_t>::Minimum()), LogicalType::Decimal(18, 0)), "failed");
+  EXPECT_EQ(cast(Value(int64_t{12345678901234567}), LogicalType::Decimal(18, 1)), "12345678901234567.0");
+  EXPECT_EQ(cast(Value(99.994), LogicalType::Decimal(4, 2)), "99.99");
+  EXPECT_EQ(cast(Value(99.996), LogicalType::Decimal(4, 2)), "failed");
+  EXPECT_EQ(cast(Value(std::nan("")), LogicalType::Decimal(4, 2)), "failed");
+  EXPECT_EQ(cast(Value(1.7), LogicalType::Decimal(4, 0)), "2");
+
+  // DECIMAL to a narrower DECIMAL.
+  const auto shrink = [](int64_t raw, const LogicalType &type) {
+    Vector input(LogicalType::Decimal(18, 3), 1);
+    FlatVector::GetData<int64_t>(input)[0] = raw;
+    Vector result(type, 1);
+    std::string error;
+    return VectorOperations::TryCast(input, result, 1, &error) ? result.GetValue(0).ToString() : "failed";
+  };
+  EXPECT_EQ(shrink(12345, LogicalType::Decimal(4, 2)), "12.35");
+  EXPECT_EQ(shrink(-12345, LogicalType::Decimal(4, 2)), "-12.35");
+  EXPECT_EQ(shrink(12344, LogicalType::Decimal(4, 2)), "12.34");
+  EXPECT_EQ(shrink(99995, LogicalType::Decimal(4, 2)), "failed");
+}
+
 TEST_F(VectorOperationsCastTest, CastOverflowRowBecomesNull) {
   std::vector<uint64_t> data = {1, 65536, 7};  // 65536 does not fit a USMALLINT
   Vector input = GenerateVector(PhysicalType::UBIGINT, data);
