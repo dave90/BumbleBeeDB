@@ -56,6 +56,7 @@
 #include "common/util/string_util.h"
 #include "fmt/format.h"
 #include "fmt/ranges.h"
+#include "planner/planner.h"
 #include "nodes/nodes.hpp"
 #include "nodes/parsenodes.hpp"
 #include "nodes/pg_list.hpp"
@@ -1158,34 +1159,63 @@ auto Binder::BindExplain(duckdb_libpgquery::PGExplainStmt *stmt) -> std::unique_
 auto Binder::ResolveOrderByFromSelectList(const std::vector<std::unique_ptr<BoundExpression>> &select_list,
                                           const std::string &name) -> std::unique_ptr<BoundExpression> {
   const auto lname = StringUtil::Lower(name);
+  // Several columns may go by the name as long as they compute the same thing: any of them gives the same
+  // order. `found` is the item sorted by, which `candidate` must then repeat.
+  const auto check_unambiguous = [&](const BoundExpression *found, const BoundExpression &candidate) {
+    if (found != nullptr && !Planner::SameExpression(*found, candidate)) {
+      throw BinderException(fmt::format("ORDER BY {} is ambiguous: several SELECT-list columns have that name", name));
+    }
+  };
+
   // The names the output columns carry come first: in `SELECT b AS c, a AS b ... ORDER BY b`, b is a.
   // The reference returned must reproduce exactly how the projection names that column.
+  const BoundExpression *found = nullptr;
+  std::unique_ptr<BoundExpression> result = nullptr;
   for (const auto &item : select_list) {
     if (item->type_ == ExpressionType::ALIAS) {
       const auto &alias = dynamic_cast<const BoundAlias &>(*item);
       if (StringUtil::Lower(alias.alias_) == lname) {
-        return std::make_unique<BoundColumnRef>(std::vector{alias.alias_});
+        check_unambiguous(found, *alias.child_);
+        if (found == nullptr) {
+          found = alias.child_.get();
+          result = std::make_unique<BoundColumnRef>(std::vector{alias.alias_});
+        }
       }
     } else if (item->type_ == ExpressionType::COLUMN_REF) {
       // A bare column keeps its (possibly table-qualified) name through the projection.
       const auto &column = dynamic_cast<const BoundColumnRef &>(*item);
       if (StringUtil::Lower(column.col_name_.back()) == lname) {
-        return std::make_unique<BoundColumnRef>(column.col_name_);
+        check_unambiguous(found, column);
+        if (found == nullptr) {
+          found = &column;
+          result = std::make_unique<BoundColumnRef>(column.col_name_);
+        }
       }
     }
   }
-  // Only then the column behind an alias: `col AS x` can also be ordered by `col`.
+  if (result != nullptr) {
+    return result;
+  }
+  // Only then the column behind an alias: `col AS x` can also be ordered by `col`. Its own name is
+  // returned, not the alias, which another column may carry too.
   for (const auto &item : select_list) {
     if (item->type_ != ExpressionType::ALIAS) {
       continue;
     }
-    const auto &alias = dynamic_cast<const BoundAlias &>(*item);
-    if (alias.child_->type_ == ExpressionType::COLUMN_REF &&
-        StringUtil::Lower(dynamic_cast<const BoundColumnRef &>(*alias.child_).col_name_.back()) == lname) {
-      return std::make_unique<BoundColumnRef>(std::vector{alias.alias_});
+    const auto &child = *dynamic_cast<const BoundAlias &>(*item).child_;
+    if (child.type_ != ExpressionType::COLUMN_REF) {
+      continue;
+    }
+    const auto &column = dynamic_cast<const BoundColumnRef &>(child);
+    if (StringUtil::Lower(column.col_name_.back()) == lname) {
+      check_unambiguous(found, column);
+      if (found == nullptr) {
+        found = &column;
+        result = std::make_unique<BoundColumnRef>(column.col_name_);
+      }
     }
   }
-  return nullptr;
+  return result;
 }
 
 auto Binder::BindSort(duckdb_libpgquery::PGList *list, const std::vector<std::unique_ptr<BoundExpression>> &select_list)
