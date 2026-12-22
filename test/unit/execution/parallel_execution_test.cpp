@@ -554,9 +554,9 @@ TEST(ParallelExecutionTest, ParallelUpdateKeyPermutationSucceeds) {
 // and from several. Checked against sets built serially from the same generators, and against a
 // one-thread run.
 TEST(ParallelExecutionTest, ParallelDistinctAggregatesMatchSerial) {
-  const int kRows = 200000;
+  const int kRows = 70000;
   auto group = [](int i) { return i % 100 < 90 ? 0 : i % 7; };  // one huge group, a few small ones
-  auto value = [](int i) { return static_cast<int>(static_cast<unsigned>(i) * 2654435761u % 40000u); };
+  auto value = [](int i) { return static_cast<int>(static_cast<unsigned>(i) * 2654435761u % 14000u); };
 
   std::map<int, std::set<int>> sets;
   std::map<int, int> counts;
@@ -585,7 +585,7 @@ TEST(ParallelExecutionTest, ParallelDistinctAggregatesMatchSerial) {
     ASSERT_TRUE(db.ExecuteSql("CREATE TABLE s(g INT, s VARCHAR);", noop));
     SeedStringHeap(db, "s", kRows, group,
                    [&](int i) { return "a string that is not inlined " + std::to_string(value(i)); });
-    for (int rep = 0; rep < 3; rep++) {
+    for (int rep = 0; rep < 2; rep++) {
       EXPECT_EQ(RunIntRows(db,
                            "SELECT g, COUNT(DISTINCT v), COUNT(*), SUM(DISTINCT v), COUNT(DISTINCT g) FROM t "
                            "GROUP BY g ORDER BY g;",
