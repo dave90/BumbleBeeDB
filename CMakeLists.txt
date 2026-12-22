@@ -133,6 +133,12 @@ list(FILTER SRC_FILES EXCLUDE REGEX ".*main\\.cpp")
 # bumblebee_lib as well would duplicate every symbol.
 list(FILTER SRC_FILES EXCLUDE REGEX ".*/third_party/libpg_query/.*")
 
+# RE2 includes its own headers as "re2/..." and "util/...". Only its sources and the one file that
+# uses it get that include path, so those generic names never shadow a header of ours.
+file(GLOB RE2_FILES ${PROJECT_SOURCE_DIR}/third_party/re2/*/*.cc)
+set_source_files_properties(${RE2_FILES} ${PROJECT_SOURCE_DIR}/src/type/regexp_replacer.cpp PROPERTIES
+        INCLUDE_DIRECTORIES ${PROJECT_SOURCE_DIR}/third_party/re2)
+
 add_library(bumblebee_lib ${SRC_FILES})
 set_target_properties(bumblebee_lib PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(bumblebee_lib PUBLIC
