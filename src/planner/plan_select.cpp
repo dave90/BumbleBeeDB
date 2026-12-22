@@ -498,9 +498,6 @@ auto Planner::PlanSelectList(const SelectStatement &statement, const std::vector
 
 auto Planner::PlanSelect(const SelectStatement &statement) -> AbstractPlanNodeRef {
   auto ctx_guard = NewContext();
-  if (!statement.ctes_.empty()) {
-    ctx_.cte_list_ = &statement.ctes_;
-  }
 
   AbstractPlanNodeRef plan = nullptr;
 
@@ -667,10 +664,7 @@ auto Planner::PlanSubqueryPredicate(const BoundSubqueryExpr &subquery, AbstractP
 
   // The subquery plans in its own scope; the eval hook propagates so nested scalar subqueries
   // pre-execute the same way.
-  Planner sub_planner(catalog_);
-  sub_planner.subquery_eval_ = subquery_eval_;
-  sub_planner.PlanQuery(*subquery.subquery_);
-  auto subplan = sub_planner.plan_;
+  auto subplan = PlanNestedSelect(*subquery.subquery_);
 
   if (subquery.kind_ == SubqueryKind::ANY) {
     // `x [NOT] IN (SELECT y ...)` -> a null-aware SEMI/ANTI hash join: outer probes (left), the
@@ -720,10 +714,7 @@ auto Planner::PlanCorrelatedExists(const BoundSubqueryExpr &subquery, AbstractPl
     sq.select_list_.push_back(std::move(pair.inner_));
   }
 
-  Planner sub_planner(catalog_);
-  sub_planner.subquery_eval_ = subquery_eval_;
-  sub_planner.PlanQuery(sq);
-  auto subplan = sub_planner.plan_;
+  auto subplan = PlanNestedSelect(sq);
 
   std::vector<AbstractExpressionRef> left_keys;
   std::vector<AbstractExpressionRef> right_keys;
@@ -918,10 +909,7 @@ auto Planner::PlanCorrelatedScalarSubquery(const BoundSubqueryExpr &subquery, Ab
   auto &sq = *subquery.subquery_;
   auto pairs = RewriteScalarSubqueryForDecorrelation(sq);
 
-  Planner sub_planner(catalog_);
-  sub_planner.subquery_eval_ = subquery_eval_;
-  sub_planner.PlanQuery(sq);
-  auto subplan = sub_planner.plan_;
+  auto subplan = PlanNestedSelect(sq);
 
   // Cut the aggregation down to the keys the outer query can actually probe. Restricting on ONE
   // correlation key is enough (and the common case is that there is only one), so the first key

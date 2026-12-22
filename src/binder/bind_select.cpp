@@ -316,7 +316,7 @@ auto Binder::BindRangeVar(duckdb_libpgquery::PGRangeVar *table_ref) -> std::uniq
       if (cte->alias_ == table_ref->relname) {
         std::string bound_name =
             table_ref->alias != nullptr ? table_ref->alias->aliasname : std::string(table_ref->relname);
-        return std::make_unique<BoundCTERef>(cte->alias_, std::move(bound_name));
+        return std::make_unique<BoundCTERef>(*cte, std::move(bound_name));
       }
     }
   }
@@ -379,17 +379,11 @@ auto Binder::GetAllColumns(const BoundTableRef &scope) -> std::vector<std::uniqu
     }
     case TableReferenceType::CTE: {
       const auto &cte_ref = dynamic_cast<const BoundCTERef &>(scope);
-      for (const auto &cte : *cte_scope_) {
-        if (cte_ref.cte_name_ == cte->alias_) {
-          auto columns = GetAllColumns(*cte);
-          for (auto &column : columns) {
-            auto &column_ref = dynamic_cast<BoundColumnRef &>(*column);
-            column_ref.col_name_[0] = cte_ref.alias_;
-          }
-          return columns;
-        }
+      auto columns = GetAllColumns(cte_ref.cte_);
+      for (auto &column : columns) {
+        dynamic_cast<BoundColumnRef &>(*column).col_name_[0] = cte_ref.alias_;
       }
-      UNREACHABLE("CTE not found");
+      return columns;
     }
     default:
       throw BinderException("select * cannot be used with this table reference type");
@@ -736,8 +730,8 @@ auto Binder::ResolveColumnRefFromSelectList(const std::vector<std::vector<std::s
 auto Binder::ResolveColumnRefFromSubqueryRef(const BoundSubqueryRef &subquery_ref, const std::string &alias,
                                              const std::vector<std::string> &col_name)
     -> std::unique_ptr<BoundColumnRef> {
-  std::unique_ptr<BoundColumnRef> direct_resolved_expr = BoundColumnRef::Prepend(
-      ResolveColumnRefFromSelectList(subquery_ref.select_list_name_, col_name), subquery_ref.alias_);
+  std::unique_ptr<BoundColumnRef> direct_resolved_expr =
+      BoundColumnRef::Prepend(ResolveColumnRefFromSelectList(subquery_ref.select_list_name_, col_name), alias);
 
   std::unique_ptr<BoundColumnRef> strip_resolved_expr = nullptr;
 
@@ -745,11 +739,11 @@ auto Binder::ResolveColumnRefFromSubqueryRef(const BoundSubqueryRef &subquery_re
     auto strip_column_name = col_name;
     strip_column_name.erase(strip_column_name.begin());
     strip_resolved_expr = BoundColumnRef::Prepend(
-        ResolveColumnRefFromSelectList(subquery_ref.select_list_name_, strip_column_name), subquery_ref.alias_);
+        ResolveColumnRefFromSelectList(subquery_ref.select_list_name_, strip_column_name), alias);
   }
 
   if (strip_resolved_expr != nullptr && direct_resolved_expr != nullptr) {
-    throw BinderException(fmt::format("{} is ambiguous in subquery {}", fmt::join(col_name, "."), subquery_ref.alias_));
+    throw BinderException(fmt::format("{} is ambiguous in subquery {}", fmt::join(col_name, "."), alias));
   }
   if (strip_resolved_expr != nullptr) {
     return strip_resolved_expr;
@@ -794,12 +788,7 @@ auto Binder::ResolveColumnInternal(const BoundTableRef &table_ref, const std::ve
     }
     case TableReferenceType::CTE: {
       const auto &cte_ref = dynamic_cast<const BoundCTERef &>(table_ref);
-      for (const auto &cte : *cte_scope_) {
-        if (cte_ref.cte_name_ == cte->alias_) {
-          return ResolveColumnRefFromSubqueryRef(*cte, cte_ref.alias_, col_name);
-        }
-      }
-      UNREACHABLE("CTE not found");
+      return ResolveColumnRefFromSubqueryRef(cte_ref.cte_, cte_ref.alias_, col_name);
     }
     default:
       throw BinderException("unsupported table reference type");

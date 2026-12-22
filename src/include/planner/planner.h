@@ -94,9 +94,6 @@ class PlannerContext {
    * repeats key i there reads output column i: the columns it was computed from are gone.
    */
   const std::vector<std::unique_ptr<BoundExpression>> *group_keys_{nullptr};
-
-  /** The CTEs visible at this point. */
-  const CTEList *cte_list_{nullptr};
 };
 
 /**
@@ -125,6 +122,23 @@ class Planner {
   auto PlanTableRef(const BoundTableRef &table_ref) -> AbstractPlanNodeRef;
 
   auto PlanSubquery(const BoundSubqueryRef &table_ref, const std::string &alias) -> AbstractPlanNodeRef;
+
+  /**
+   * @brief Plan the SELECT of a subquery expression (scalar, IN, EXISTS) with a planner of its own.
+   *
+   * It shares the plans of the CTEs with this one, and nothing else of its state.
+   */
+  auto PlanNestedSelect(const SelectStatement &statement) -> AbstractPlanNodeRef;
+
+  /**
+   * @brief Put a projection over a planned subquery that names its columns after `alias`.
+   *
+   * @param table_ref The subquery, for the names of its SELECT list.
+   * @param alias The name the subquery is known by in the outer scope.
+   * @param select_node The plan of its SELECT.
+   */
+  auto PlanSubqueryNames(const BoundSubqueryRef &table_ref, const std::string &alias, AbstractPlanNodeRef select_node)
+      -> AbstractPlanNodeRef;
 
   auto PlanBaseTableRef(const BoundBaseTableRef &table_ref) -> AbstractPlanNodeRef;
 
@@ -335,13 +349,13 @@ class Planner {
  private:
   PlannerContext ctx_;
 
+  /** The plan of every CTE referenced so far, shared by all its references. */
+  std::unordered_map<const BoundSubqueryRef *, AbstractPlanNodeRef> cte_plans_;
+
   /** Saves and restores the planner scope across a nested plan. */
   class ContextGuard {
    public:
-    explicit ContextGuard(PlannerContext *ctx) : old_ctx_(std::move(*ctx)), ctx_ptr_(ctx) {
-      *ctx = PlannerContext();
-      ctx->cte_list_ = old_ctx_.cte_list_;
-    }
+    explicit ContextGuard(PlannerContext *ctx) : old_ctx_(std::move(*ctx)), ctx_ptr_(ctx) { *ctx = PlannerContext(); }
     ~ContextGuard() { *ctx_ptr_ = std::move(old_ctx_); }
 
     ContextGuard(const ContextGuard &) = delete;

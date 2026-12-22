@@ -311,6 +311,25 @@ TEST(PlannerTest, OrderByHiddenColumnNeedsOneValuePerRow) {
   EXPECT_NO_THROW(TryPlan(*catalog, "SELECT DISTINCT z FROM y ORDER BY z + 1"));
 }
 
+// Every reference to a CTE names its columns after its own alias, and planning one reference leaves the
+// CTE intact for the next, also from inside a subquery (issue #25).
+TEST(PlannerTest, PlanCteReferences) {
+  auto catalog = MakeTestCatalog();
+  auto plan = TryPlan(*catalog, "with c as (select x as k from y) select d.k from c as d");
+  EXPECT_EQ(plan->OutputSchema().GetColumn(0).GetName(), "d.k");
+  EXPECT_THROW(TryPlan(*catalog, "with c as (select x as k from y) select c.k from c as d"), Exception);
+
+  const std::string with = "with c as (select x as k, count(*) as n from y group by x) ";
+  plan = TryPlan(*catalog, with + "select a.k, b.n from c as a join c as b on a.k = b.k");
+  auto join = FindPlanNode(plan, PlanType::NestedLoopJoin);
+  ASSERT_NE(join, nullptr);
+  for (const auto &side : join->GetChildren()) {
+    EXPECT_NE(FindPlanNode(side, PlanType::Aggregation), nullptr);
+  }
+  EXPECT_NO_THROW(TryPlan(*catalog, with + "select k from c where n = (select max(n) from c)"));
+  EXPECT_NO_THROW(TryPlan(*catalog, with + "select k from c where n in (select n from c as d)"));
+}
+
 TEST(PlannerTest, PlanSubqueryInFrom) {
   auto catalog = MakeTestCatalog();
   auto plan = TryPlan(*catalog, "SELECT * FROM (SELECT x, z FROM y) s WHERE s.x > 1");

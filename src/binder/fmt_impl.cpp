@@ -46,7 +46,7 @@ auto BoundExpressionListRef::ToString() const -> std::string {
 }
 
 auto BoundCTERef::ToString() const -> std::string {
-  return fmt::format("BoundCTERef {{ alias={}, cte={} }}", alias_, cte_name_);
+  return fmt::format("BoundCTERef {{ alias={}, cte={} }}", alias_, cte_.alias_);
 }
 
 // Out of line because BoundSubqueryRef only forward-declares SelectStatement; see
