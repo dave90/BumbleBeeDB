@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "execution/expressions/abstract_expression.h"
+#include "type/regexp_replacer.h"
 #include "type/vector/data_chunk.h"
 #include "type/vector/selection_vector.h"
 #include "type/vector/vector.h"
@@ -108,6 +109,8 @@ class ExpressionExecutor {
   idx_t narrow_scratch_size_{0};
   /** Prepared IN lists, keyed by the InExpression node (stable for the query). */
   std::unordered_map<const AbstractExpression *, ConstantInList> in_lists_;
+  /** The compiled pattern of each regexp_replace node: once per thread, not per chunk. */
+  std::unordered_map<const AbstractExpression *, RegexpReplacer> regexp_replacers_;
 };
 
 }  // namespace bumblebee

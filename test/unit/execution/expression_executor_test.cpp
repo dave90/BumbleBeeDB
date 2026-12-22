@@ -16,6 +16,8 @@
 #include <memory>
 #include <regex>
 #include <optional>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "catalog/column.h"
@@ -28,6 +30,7 @@
 #include "execution/expressions/is_null_expression.h"
 #include "execution/expressions/like_expression.h"
 #include "execution/expressions/logic_expression.h"
+#include "execution/expressions/regexp_replace_expression.h"
 #include "gtest/gtest.h"
 #include "type/logical_type.h"
 #include "type/value.h"
@@ -411,6 +414,44 @@ TEST(ExpressionExecutorTest, CastFromUnknownIsNullBroadcast) {
       EXPECT_TRUE(out.GetValue(i).IsNull());
     }
   }
+}
+
+// Parallel tasks share the expression tree, each with an executor of its own.
+TEST(ExpressionExecutorTest, ConcurrentRegexpReplaceOverASharedExpression) {
+  const LogicalType string_type(LogicalTypeId::STRING);
+  auto string_constant = [](const char *text) { return std::make_shared<ConstantValueExpression>(Value(text)); };
+  const RegexpReplaceExpression original(std::make_shared<ColumnValueExpression>(0, 0, Column::Make("s", string_type)),
+                                         string_constant("^https?://([^/]+)/.*$"), string_constant("\\1"), "");
+  // A rewritten tree is a clone: it must keep the options and the pattern.
+  const std::shared_ptr<AbstractExpression> expr = original.CloneWithChildren(original.GetChildren());
+
+  constexpr idx_t ROWS = 500;
+  constexpr int THREADS = 4;
+  std::vector<int> matching(THREADS, 0);
+  std::vector<std::thread> threads;
+  for (int t = 0; t < THREADS; t++) {
+    threads.emplace_back([&, t] {
+      ExpressionExecutor exec(*expr);
+      for (int round = 0; round < 3; round++) {
+        DataChunk chunk;
+        chunk.Initialize(std::vector<LogicalType>{string_type});
+        for (idx_t i = 0; i < ROWS; i++) {
+          chunk.SetValue(0, i,
+                         Value("http://a-host-too-long-to-inline-" + std::to_string(i) + "/" + std::to_string(t)));
+        }
+        chunk.SetCardinality(ROWS);
+        Vector result(string_type);
+        exec.ExecuteExpression(chunk, result);
+        for (idx_t i = 0; i < ROWS; i++) {
+          matching[t] += result.GetValue(i).GetString() == "a-host-too-long-to-inline-" + std::to_string(i) ? 1 : 0;
+        }
+      }
+    });
+  }
+  for (auto &thread : threads) {
+    thread.join();
+  }
+  EXPECT_EQ(matching, std::vector<int>(THREADS, 3 * ROWS));
 }
 
 }  // namespace bumblebee
