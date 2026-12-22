@@ -25,10 +25,10 @@
 namespace bumblebee {
 
 /**
- * Emits the `n_` smallest tuples of its child by the sort keys.
+ * Emits the `n_` smallest tuples of its child by the sort keys, after skipping the `offset_` smallest.
  *
  * This is what a Sort directly under a Limit collapses into: it only has to keep
- * `n` tuples in flight rather than materializing and ordering the whole input.
+ * `offset + n` tuples in flight rather than materializing and ordering the whole input.
  */
 class TopNPlanNode : public AbstractPlanNode {
  public:
@@ -39,14 +39,22 @@ class TopNPlanNode : public AbstractPlanNode {
    * @param child The child plan.
    * @param order_bys The sort keys, most significant first.
    * @param n How many tuples to emit.
+   * @param offset How many tuples, in sort order, to skip first.
    */
-  TopNPlanNode(SchemaRef output, AbstractPlanNodeRef child, std::vector<OrderBy> order_bys, std::size_t n)
-      : AbstractPlanNode(std::move(output), {std::move(child)}), order_bys_(std::move(order_bys)), n_{n} {}
+  TopNPlanNode(SchemaRef output, AbstractPlanNodeRef child, std::vector<OrderBy> order_bys, std::size_t n,
+               std::size_t offset = 0)
+      : AbstractPlanNode(std::move(output), {std::move(child)}),
+        order_bys_(std::move(order_bys)),
+        n_{n},
+        offset_{offset} {}
 
   auto GetType() const -> PlanType override { return PlanType::TopN; }
 
   /** @return How many tuples to emit. */
   auto GetN() const -> std::size_t { return n_; }
+
+  /** @return How many tuples, in sort order, to skip before the first one emitted. */
+  auto GetOffset() const -> std::size_t { return offset_; }
 
   /** @return The sort keys, most significant first. */
   auto GetOrderBy() const -> const std::vector<OrderBy> & { return order_bys_; }
@@ -63,6 +71,8 @@ class TopNPlanNode : public AbstractPlanNode {
   std::vector<OrderBy> order_bys_;
   /** How many tuples to emit. */
   std::size_t n_;
+  /** How many tuples, in sort order, to skip before the first one emitted. */
+  std::size_t offset_;
 
  protected:
   auto PlanNodeToString() const -> std::string override;

@@ -477,6 +477,16 @@ TEST(OptimizerTest, SkippingInapplicablePassesLeavesPlansUnchanged) {
   EXPECT_EQ(CountPlanNodes(topn_plan, PlanType::TopN), 1U);
   EXPECT_EQ(CountPlanNodes(topn_plan, PlanType::Sort), 0U);
 
+  // An OFFSET travels into the TopN; without a LIMIT nothing bounds the heap, so the Sort stays.
+  auto offset_plan = TryOptimize(*catalog, "SELECT x FROM y ORDER BY x LIMIT 3 OFFSET 7");
+  auto offset_topn = FindPlanNode(offset_plan, PlanType::TopN);
+  ASSERT_NE(offset_topn, nullptr);
+  EXPECT_EQ(dynamic_cast<const TopNPlanNode &>(*offset_topn).GetN(), 3U);
+  EXPECT_EQ(dynamic_cast<const TopNPlanNode &>(*offset_topn).GetOffset(), 7U);
+  auto offset_only_plan = TryOptimize(*catalog, "SELECT x FROM y ORDER BY x OFFSET 7");
+  EXPECT_EQ(CountPlanNodes(offset_only_plan, PlanType::TopN), 0U);
+  EXPECT_EQ(CountPlanNodes(offset_only_plan, PlanType::Sort), 1U);
+
   // And a plan with none of those trigger nodes (INSERT ... VALUES) survives with its shape intact.
   auto insert_plan = TryOptimize(*catalog, "INSERT INTO a VALUES (1, 2)");
   EXPECT_EQ(CountPlanNodes(insert_plan, PlanType::Insert), 1U);

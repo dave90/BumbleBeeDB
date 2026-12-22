@@ -18,6 +18,7 @@
 #include "execution/plans/abstract_plan.h"
 #include "execution/plans/aggregation_plan.h"
 #include "execution/plans/hash_join_plan.h"
+#include "execution/plans/limit_plan.h"
 #include "execution/plans/nested_loop_join_plan.h"
 #include "execution/plans/projection_plan.h"
 #include "execution/plans/seq_scan_plan.h"
@@ -172,8 +173,17 @@ auto SortPlanNode::PlanNodeToString() const -> std::string {
   return fmt::format("Sort {{ order_bys={} }}", order_bys_);
 }
 
+auto LimitPlanNode::PlanNodeToString() const -> std::string {
+  if (!limit_.has_value()) {
+    return fmt::format("Limit {{ offset={} }}", offset_);
+  }
+  const auto offset = offset_ > 0 ? fmt::format(", offset={}", offset_) : std::string{};
+  return fmt::format("Limit {{ limit={}{} }}", *limit_, offset);
+}
+
 auto TopNPlanNode::PlanNodeToString() const -> std::string {
-  return fmt::format("TopN {{ n={}, order_bys={} }}", n_, order_bys_);
+  const auto offset = offset_ > 0 ? fmt::format(", offset={}", offset_) : std::string{};
+  return fmt::format("TopN {{ n={}{}, order_bys={} }}", n_, offset, order_bys_);
 }
 
 auto UpdatePlanNode::PlanNodeToString() const -> std::string {

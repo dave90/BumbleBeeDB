@@ -48,7 +48,7 @@ auto PhysicalTopN::MakeHeap() const -> std::unique_ptr<TopNHeap> {
   for (const auto &ob : order_bys_) {
     key_types.push_back(std::get<2>(ob)->GetReturnType().GetType());
   }
-  return std::make_unique<TopNHeap>(output_schema_->GetTypes(), key_types, modifiers_, n_);
+  return std::make_unique<TopNHeap>(output_schema_->GetTypes(), key_types, modifiers_, n_ == 0 ? 0 : offset_ + n_);
 }
 
 auto PhysicalTopN::GetGlobalSinkState(ClientContext & /*context*/) const -> std::unique_ptr<GlobalSinkState> {
@@ -100,6 +100,7 @@ auto PhysicalTopN::GetGlobalSourceState(ClientContext & /*context*/, GlobalSinkS
     -> std::unique_ptr<GlobalSourceState> {
   auto src = std::make_unique<TopNGlobalSourceState>();
   src->sink_ = own_sink_state;
+  src->cursor_ = offset_;
   return src;
 }
 

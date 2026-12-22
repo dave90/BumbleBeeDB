@@ -363,7 +363,7 @@ auto PhysicalPlanGenerator::CreateSort(const AbstractPlanNodeRef &plan) -> std::
 auto PhysicalPlanGenerator::CreateLimit(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator> {
   const auto &limit = dynamic_cast<const LimitPlanNode &>(*plan);
   auto child = CreatePlan(limit.GetChildPlan());
-  return std::make_unique<PhysicalLimit>(plan->output_schema_, limit.GetLimit(), std::move(child));
+  return std::make_unique<PhysicalLimit>(plan->output_schema_, limit.GetLimit(), limit.GetOffset(), std::move(child));
 }
 
 /**
@@ -404,7 +404,8 @@ auto PhysicalPlanGenerator::CreateTopN(const AbstractPlanNodeRef &plan) -> std::
   const auto &topn = dynamic_cast<const TopNPlanNode &>(*plan);
   auto child = CreatePlan(topn.GetChildPlan());
   auto *child_op = child.get();
-  auto op = std::make_unique<PhysicalTopN>(plan->output_schema_, topn.GetOrderBy(), topn.GetN(), std::move(child));
+  auto op = std::make_unique<PhysicalTopN>(plan->output_schema_, topn.GetOrderBy(), topn.GetN(), topn.GetOffset(),
+                                           std::move(child));
 
   // Dynamic filter: when the first sort key is an integer column read straight from a parquet
   // scan in the same pipeline, the TopN shares its running cutoff with that scan, which then

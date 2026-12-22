@@ -91,6 +91,14 @@ TEST_F(LateMaterializationTest, FetchesTheRightRowsAcrossChunksAndFiles) {
   EXPECT_NE(out.find("row number 10001"), std::string::npos);
 }
 
+// The OFFSET belongs to the first phase alone: applying it again over the fetched rows would lose them.
+TEST_F(LateMaterializationTest, OffsetIsAppliedOnce) {
+  InsertRange(0, 3000);
+  const std::string sql = "SELECT * FROM t ORDER BY k LIMIT 2 OFFSET 1500;";
+  EXPECT_TRUE(Rewritten(sql));
+  EXPECT_EQ(Run(sql), "1500\t1500\t'row number 1500'\t1500\t1500\t\n1501\t1501\t'row number 1501'\t1501\t1501\t\n");
+}
+
 // The two phases must see one file list although a writer keeps rewriting files (shifting row ids).
 // Every row read must be internally consistent, whichever version of the table it came from.
 TEST_F(LateMaterializationTest, ConcurrentRewritesNeverMixRows) {

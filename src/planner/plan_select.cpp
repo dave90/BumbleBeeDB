@@ -329,7 +329,7 @@ static auto ConjoinBound(std::vector<std::unique_ptr<BoundExpression>> conjuncts
 }
 
 /**
- * @brief Read a LIMIT / OFFSET clause, which must be an integer literal.
+ * @brief Read a LIMIT / OFFSET clause, which must be a non-negative integer literal.
  *
  * @param expr The bound clause.
  * @param clause_name "LIMIT" or "OFFSET", for the error message.
@@ -342,7 +342,11 @@ static auto PlanLimitValue(const BoundExpression &expr, const char *clause_name)
   if (expr.type_ == ExpressionType::CONSTANT) {
     const auto &constant_expr = dynamic_cast<const BoundConstant &>(expr);
     if (!constant_expr.val_.IsNull() && constant_expr.val_.GetType() == LogicalType(LogicalTypeId::INTEGER)) {
-      return std::make_optional(static_cast<size_t>(constant_expr.val_.GetAs<int32_t>()));
+      const auto value = constant_expr.val_.GetAs<int32_t>();
+      if (value < 0) {
+        throw PlannerException(fmt::format("the {} clause must not be negative", clause_name));
+      }
+      return std::make_optional(static_cast<size_t>(value));
     }
   }
   throw NotImplementedException(fmt::format("the {} clause must be an integer constant", clause_name));
@@ -418,12 +422,10 @@ auto Planner::PlanSelect(const SelectStatement &statement) -> AbstractPlanNodeRe
 
   const auto limit = PlanLimitValue(*statement.limit_count_, "LIMIT");
   const auto offset = PlanLimitValue(*statement.limit_offset_, "OFFSET");
-  if (offset.has_value()) {
-    throw NotImplementedException("the OFFSET clause is not supported yet");
-  }
-  if (limit.has_value()) {
+  if (limit.has_value() || offset.value_or(0) > 0) {
     // A Sort directly under this Limit becomes a TopN in the optimizer.
-    plan = std::make_shared<LimitPlanNode>(std::make_shared<Schema>(plan->OutputSchema()), plan, *limit);
+    plan = std::make_shared<LimitPlanNode>(std::make_shared<Schema>(plan->OutputSchema()), plan, limit,
+                                           offset.value_or(0));
   }
 
   return plan;
@@ -531,12 +533,13 @@ auto Planner::PlanCorrelatedExists(const BoundSubqueryExpr &subquery, AbstractPl
   auto &sq = *subquery.subquery_;
   // Shapes the join rewrite would silently distort are refused: an ungrouped aggregate
   // subquery yields one row even over zero input (EXISTS would be constantly true), and a
-  // LIMIT applies to the whole subquery, not per correlation key.
+  // LIMIT / OFFSET applies to the whole subquery, not per correlation key.
   const bool has_agg = std::any_of(sq.select_list_.begin(), sq.select_list_.end(),
                                    [](const auto &item) { return item->HasAggregation(); });
-  if (has_agg || !sq.group_by_.empty() || !sq.having_->IsInvalid() || !sq.limit_count_->IsInvalid()) {
+  if (has_agg || !sq.group_by_.empty() || !sq.having_->IsInvalid() || !sq.limit_count_->IsInvalid() ||
+      !sq.limit_offset_->IsInvalid()) {
     throw NotImplementedException(
-        "correlated EXISTS does not support aggregation, GROUP BY, HAVING or LIMIT in the subquery");
+        "correlated EXISTS does not support aggregation, GROUP BY, HAVING, LIMIT or OFFSET in the subquery");
   }
   std::vector<CorrelationPair> pairs;
   std::vector<std::unique_ptr<BoundExpression>> remaining;
@@ -695,7 +698,8 @@ static auto RewriteScalarSubqueryForDecorrelation(SelectStatement &sq) -> std::v
   // Only the aggregate shape decorrelates soundly: the GROUP BY on the correlation key guarantees
   // one value per key, which is what a scalar subquery must produce per outer row.
   if (sq.select_list_.size() != 1 || !sq.select_list_[0]->HasAggregation() || !sq.group_by_.empty() ||
-      !sq.having_->IsInvalid() || !sq.sort_.empty() || !sq.limit_count_->IsInvalid() || sq.is_distinct_) {
+      !sq.having_->IsInvalid() || !sq.sort_.empty() || !sq.limit_count_->IsInvalid() ||
+      !sq.limit_offset_->IsInvalid() || sq.is_distinct_) {
     throw NotImplementedException(
         "a correlated scalar subquery must be a single ungrouped aggregate over the correlated table");
   }

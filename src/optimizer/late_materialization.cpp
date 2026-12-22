@@ -113,7 +113,8 @@ static auto LateMaterialize(const TopNPlanNode &topn, const Catalog &catalog) ->
     return nullptr;
   }
 
-  // Phase one: the same TopN over a scan of just the deciding columns, carrying the row id along.
+  // Phase one: the same TopN (OFFSET included, so skipped rows are never fetched) over a scan of just the deciding
+  // columns, carrying the row id along.
   std::vector<Column> scan_columns = scan->OutputSchema().GetColumns();
   const auto rid_idx = static_cast<uint32_t>(scan_columns.size());
   const Column rid_column("__rid", LogicalType(LogicalTypeId::BIGINT));
@@ -137,18 +138,19 @@ static auto LateMaterialize(const TopNPlanNode &topn, const Catalog &catalog) ->
   const auto narrow_schema = std::make_shared<const Schema>(narrow_columns);
   auto narrow_projection =
       std::make_shared<ProjectionPlanNode>(narrow_schema, std::move(narrow_exprs), std::move(narrow_scan));
-  auto narrow_topn =
-      std::make_shared<TopNPlanNode>(narrow_schema, std::move(narrow_projection), std::move(narrow_order), topn.GetN());
+  auto narrow_topn = std::make_shared<TopNPlanNode>(narrow_schema, std::move(narrow_projection),
+                                                    std::move(narrow_order), topn.GetN(), topn.GetOffset());
 
   // Phase two: fetch those rows, then run the original projection and TopN over them. The latter
-  // keeps every row; it is there because the fetch does not preserve order.
+  // keeps every row, the OFFSET being already applied; it is there because the fetch does not
+  // preserve order.
   AbstractPlanNodeRef fetch = std::make_shared<ParquetRowFetchPlanNode>(
       scan->output_schema_, scan->GetTableOid(), scan->table_name_, std::vector<idx_t>(fetched.begin(), fetched.end()),
       std::move(narrow_topn));
   if (projection != nullptr) {
     fetch = projection->CloneWithChildren({std::move(fetch)});
   }
-  return topn.CloneWithChildren({std::move(fetch)});
+  return std::make_shared<TopNPlanNode>(topn.output_schema_, std::move(fetch), topn.GetOrderBy(), topn.GetN());
 }
 
 /**

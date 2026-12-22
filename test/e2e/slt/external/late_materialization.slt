@@ -37,6 +37,13 @@ SELECT * FROM t ORDER BY k LIMIT 4;
 11 'a google b' 5 'a long string that is not inlined 5' NULL 50
 20 'google' 7 'b7' 7.5 NULL
 
+# An OFFSET skips rows while the row ids are found; the fetch must not skip again.
+query
+SELECT * FROM t ORDER BY k LIMIT 2 OFFSET 2;
+----
+11 'a google b' 5 'a long string that is not inlined 5' NULL 50
+20 'google' 7 'b7' 7.5 NULL
+
 # DESC keeps NULL keys first.
 query
 SELECT * FROM t WHERE s LIKE '%google%' ORDER BY k DESC LIMIT 2;

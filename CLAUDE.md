@@ -186,19 +186,20 @@ node and retries (`prefer_external` forces the out-of-core variants up front).
 
 Supported: CREATE/DROP TABLE (incl. external parquet tables via `WITH (format='parquet',
 location=...)`), INSERT/UPDATE/DELETE, SELECT with joins (inner/left), GROUP BY + aggregates,
-DISTINCT, ORDER BY (multi-key ASC/DESC), LIMIT, subqueries, BEGIN/COMMIT/ROLLBACK (autocommit
+DISTINCT, ORDER BY (multi-key ASC/DESC), LIMIT / OFFSET, subqueries, BEGIN/COMMIT/ROLLBACK (autocommit
 otherwise), EXPLAIN (incl. physical), VARCHAR/INT/BIGINT/DECIMAL/DATE/TIMESTAMP/... types, NULLs,
 `CAST(x AS T)` / `x::T` (strict: failed conversions error), string literals coercing into
 DATE/TIMESTAMP columns and predicates.
 
 Current limitations to keep in mind (several are pinned by tests in `test/e2e/slt/unsupported/`):
 
-- No `OFFSET` (LimitPlanNode carries only the limit).
+- `LIMIT` / `OFFSET` take only non-negative integer literals (no expressions, no `LIMIT NULL`).
 - `ORDER BY` can only reference columns in the SELECT list ("column does not exist" otherwise).
 - `NULLS FIRST/LAST` is parsed but **ignored**; the fixed convention is NULLs last in ASC, first
   in DESC.
-- `ORDER BY x LIMIT n` always collapses to TopN (`OptimizeSortLimitAsTopN`) — bounded memory,
-  never spills, no cost-based cutoff for huge n.
+- `ORDER BY x LIMIT n [OFFSET m]` always collapses to TopN (`OptimizeSortLimitAsTopN`), whose heap
+  keeps `m + n` rows — bounded memory, never spills, no cost-based cutoff for huge n or m. An OFFSET
+  without a LIMIT stays a full Sort under a streaming Limit.
 - Every HEAP table has a primary key: a visible auto `BIGINT _id` (column 0, usable unquoted) is
   added when none is declared; a B+tree index enforces PK uniqueness; index maintenance is
   INSERT-only. External parquet tables have NO `_id`, PK, or index, and their writes are
