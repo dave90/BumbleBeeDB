@@ -43,6 +43,34 @@ SELECT COUNT(DISTINCT a, b) FROM t;
 statement error
 SELECT COUNT(DISTINCT *) FROM t;
 
+# Aggregate modifiers that change the result must be refused, never ignored.
+statement error FILTER
+SELECT COUNT(*) FILTER (WHERE a > 100) FROM t;
+
+statement error FILTER
+SELECT COUNT(DISTINCT a) FILTER (WHERE a > 100) FROM t;
+
+statement error FILTER
+SELECT b, SUM(a) FILTER (WHERE a > 100) FROM t GROUP BY b;
+
+statement error FILTER
+SELECT b FROM t GROUP BY b HAVING MAX(a) FILTER (WHERE a > 100) > 0;
+
+statement error WITHIN GROUP
+SELECT COUNT() WITHIN GROUP (ORDER BY a) FROM t;
+
+statement error EXPORT_STATE
+SELECT SUM(a) EXPORT_STATE FROM t;
+
+statement error VARIADIC
+SELECT COUNT(VARIADIC a) FROM t;
+
+# These two cannot change the result of an aggregate the engine has, so they are accepted.
+query
+SELECT SUM(a ORDER BY b), COUNT(DISTINCT a ORDER BY a), MIN(s IGNORE NULLS) FROM t;
+----
+1 1 'x'
+
 # A DOUBLE, in which these sums are computed, cannot tell every 18-digit decimal apart.
 statement error more than 15 digits
 SELECT SUM(DISTINCT CAST(a AS DECIMAL(18, 2))) FROM t;

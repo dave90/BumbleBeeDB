@@ -614,6 +614,20 @@ auto Binder::BindFuncCall(duckdb_libpgquery::PGFuncCall *root) -> std::unique_pt
     if (root->over != nullptr) {
       throw NotImplementedException("window functions are not supported");
     }
+    // Refused rather than ignored: each of these changes the result. ORDER BY and IGNORE NULLS inside the
+    // call are accepted, since no aggregate here depends on the input order or looks at a NULL argument.
+    if (root->agg_filter != nullptr) {
+      throw NotImplementedException("FILTER on an aggregate is not supported");
+    }
+    if (root->agg_within_group) {
+      throw NotImplementedException("WITHIN GROUP is not supported");
+    }
+    if (root->export_state) {
+      throw NotImplementedException("EXPORT_STATE is not supported");
+    }
+    if (root->func_variadic) {
+      throw NotImplementedException("VARIADIC arguments to an aggregate are not supported");
+    }
 
     return std::make_unique<BoundAggCall>(function_name, root->agg_distinct, std::move(children));
   }
