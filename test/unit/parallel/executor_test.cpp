@@ -361,4 +361,43 @@ TEST(ExecutorTest, AFailedFinalizeTaskFailsTheQuery) {
   EXPECT_EQ(op.ran_when_read_.load(), 0u) << "the dependent pipeline must not run";
 }
 
+/** @brief Fails when the executor asks how many tasks to read it with, once it has been finalized. */
+class MockUnschedulableSource : public MockParallelFinalize {
+ public:
+  explicit MockUnschedulableSource(std::unique_ptr<PhysicalOperator> child, idx_t tasks)
+      : MockParallelFinalize(std::move(child), tasks, /*fail=*/false) {}
+
+  struct GlobalState : GlobalSourceState {
+    explicit GlobalState(const MockUnschedulableSource &op) : op_(op) {}
+    auto MaxThreads() -> idx_t override {
+      if (op_.ran_.load() != 0) {
+        throw ExecutionException("cannot schedule");
+      }
+      return 1;
+    }
+    const MockUnschedulableSource &op_;
+  };
+  auto GetGlobalSourceState(ClientContext & /*ctx*/, GlobalSinkState * /*own*/) const
+      -> std::unique_ptr<GlobalSourceState> override {
+    return std::make_unique<GlobalState>(*this);
+  }
+};
+
+// Releasing the dependents can throw as well, on whichever worker ends the last Finalize task. That
+// must fail the query like any other error: neither terminate the process nor leave it waiting.
+TEST(ExecutorTest, AFailureToReleaseDependentsFailsTheQuery) {
+  for (const idx_t tasks : {idx_t{1}, idx_t{4}}) {
+    for (int rep = 0; rep < 50; rep++) {
+      Harness h;
+      h.client.config_.max_threads_ = 4;
+      auto scan = std::make_unique<MockWideScan>(std::vector<int>{1, 2}, 1, /*threads=*/4);
+      auto collector =
+          std::make_unique<MockCollector>(std::make_unique<MockUnschedulableSource>(std::move(scan), tasks));
+      Executor executor(h.client);
+      executor.Initialize(*collector);
+      EXPECT_THROW(executor.ExecuteQuery(), ExecutionException);
+    }
+  }
+}
+
 }  // namespace bumblebee

@@ -78,9 +78,12 @@ class Executor {
   // ---- the counter-based scheduling protocol, driven by PipelineTask -----------------------------
   /** @brief Arm `p.tasks_remaining_` and append `p`'s tasks to `out` (before they can be observed). */
   void CreateTasks(Pipeline &p, std::vector<TaskRef> &out);
+  /** @brief Count `tasks` as active and publish them; if it throws, it did neither, so the query drains. */
+  void Schedule(std::vector<TaskRef> tasks);
   /** @brief The last task of `p` ran: finalize its sink, in as many tasks as the sink asks for. */
   void RunFinalize(Pipeline &p);
-  /** @brief Run Finalize task `task_idx` of `task_count`; the last one to end releases `p`'s dependents. */
+  /** @brief Run Finalize task `task_idx` of `task_count`; the last one to end releases `p`'s dependents.
+   * Never throws: any failure is latched with PushError, so the caller always reaches TaskFinished. */
   void RunFinalizeTask(Pipeline &p, idx_t task_idx, idx_t task_count);
   /** @brief The last task of `p` ran but the query has errored: count it done, release nothing. */
   void AbortPipeline(Pipeline &p);
