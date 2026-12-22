@@ -1,0 +1,78 @@
+# The out-of-core sort and join spill rows wider than a page: long strings, stored twice when they are
+# also the sort key (issue #29). A string is built as 100 times its innermost replacement.
+# config: prefer_external=true
+
+statement ok
+CREATE TABLE p (a INT, s VARCHAR, u VARCHAR) WITH (format='parquet', location='${TMPDIR}');
+
+# 5000, 9000 and 20000 characters.
+statement ok
+INSERT INTO p SELECT 1, regexp_replace(regexp_replace('bbbbbbbbbb', 'b', 'bbbbbbbbbb', 'g'), 'b', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'g'), 'one';
+
+statement ok
+INSERT INTO p SELECT 2, regexp_replace(regexp_replace('aaaaaaaaaa', 'a', 'aaaaaaaaaa', 'g'), 'a', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'g'), NULL;
+
+statement ok
+INSERT INTO p SELECT 3, regexp_replace(regexp_replace('cccccccccc', 'c', 'cccccccccc', 'g'), 'c', 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'g'), regexp_replace(regexp_replace('dddddddddd', 'd', 'dddddddddd', 'g'), 'd', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd', 'g');
+
+statement ok
+INSERT INTO p VALUES (4, 'short', 'four'), (5, NULL, 'five'), (6, '', 'six'), (NULL, 'z', 'seven');
+
+query
+SELECT a, length(s), length(u) FROM (SELECT a, s, u FROM p ORDER BY s, a) AS q;
+----
+6 0 3
+2 9000 NULL
+1 5000 3
+3 20000 6000
+4 5 4
+NULL 1 5
+5 NULL 4
+
+query
+SELECT a, length(s), length(u) FROM (SELECT a, s, u FROM p ORDER BY a DESC) AS q;
+----
+NULL 1 5
+6 0 3
+5 NULL 4
+4 5 4
+3 20000 6000
+2 9000 NULL
+1 5000 3
+
+# The bytes survive, not just the lengths.
+query rowsort
+SELECT x.a, y.a, length(x.s), length(y.u) FROM p AS x JOIN p AS y ON x.s = y.s;
+----
+1 1 5000 3
+2 2 9000 NULL
+3 3 20000 6000
+4 4 5 4
+6 6 0 3
+NULL NULL 1 5
+
+query rowsort
+SELECT x.a, length(x.s), y.a FROM p AS x LEFT JOIN p AS y ON x.u = y.u AND x.a = y.a;
+----
+1 5000 1
+2 9000 NULL
+3 20000 3
+4 5 4
+5 NULL 5
+6 0 6
+NULL 1 NULL
+
+# A table's row must fit in a page. One of more than 65535 bytes used to be stored cut off.
+statement ok
+CREATE TABLE h (s VARCHAR);
+
+statement error too large
+INSERT INTO h SELECT regexp_replace(regexp_replace('eeeeeeeeee', 'e', 'eeeeeeeeee', 'g'), 'e', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'g');
+
+statement error too large
+INSERT INTO h SELECT regexp_replace(regexp_replace('eeeeeeeeee', 'e', 'eeeeeeeeee', 'g'), 'e', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'g');
+
+query
+SELECT COUNT(*) FROM h;
+----
+0

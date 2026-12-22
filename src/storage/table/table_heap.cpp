@@ -326,6 +326,10 @@ auto TableHeap::ScatterChunk(DataChunk &chunk) -> ScatteredRows {
   // One contiguous buffer for the whole chunk; scatter all rows in a single SIMD pass.
   size_t total = 0;
   for (idx_t i = 0; i < count; i++) {
+    if (out.sizes[i] > TablePage::MAX_ROW_SIZE) {
+      // Checked here for every writer: pages keep a row's size in 16 bits, which a larger one would wrap.
+      throw ExecutionException("row is too large to fit in a page");
+    }
     out.offsets[i] = total;
     total += out.sizes[i];
   }

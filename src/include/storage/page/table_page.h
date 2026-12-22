@@ -38,7 +38,12 @@ static constexpr uint64_t TABLE_PAGE_HEADER_SIZE = 8;
  * never allocates and never knows the row's internal format — it just stores byte blobs.
  */
 class TablePage {
+  static constexpr size_t TUPLE_INFO_SIZE = 24;
+
  public:
+  /** The largest row a page holds: an empty one, less its header and the row's slot. */
+  static constexpr size_t MAX_ROW_SIZE = PAGE_SIZE - TABLE_PAGE_HEADER_SIZE - TUPLE_INFO_SIZE;
+
   /** @brief Initialize an empty page header. */
   void Init();
 
@@ -100,7 +105,6 @@ class TablePage {
   uint16_t num_deleted_tuples_;
   SlotInfo tuple_info_[0];  // flexible slot array, begins at offset TABLE_PAGE_HEADER_SIZE
 
-  static constexpr size_t TUPLE_INFO_SIZE = 24;
   static_assert(sizeof(SlotInfo) == TUPLE_INFO_SIZE);
 };
 
