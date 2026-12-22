@@ -176,6 +176,45 @@ TEST_F(ParquetWriterTest, MultiBatchNullsRoundTrip) {
   EXPECT_EQ(row, n);
 }
 
+// Chunks whose row or non-NULL count is not a multiple of 8 must not be padded to a byte in the middle of
+// the page: neither the definition levels nor the bit-packed BOOLEAN payload (issue #21).
+TEST_F(ParquetWriterTest, BitPackingSpansChunks) {
+  auto out_path = GetOutputPath("out_bit_packing.parquet");
+  std::vector<LogicalType> types = {LogicalType(LogicalTypeId::BIGINT), LogicalType(LogicalTypeId::BOOLEAN)};
+  const auto is_null = [](idx_t i) { return i % 7 == 3; };
+  const auto flag = [](idx_t i) { return i % 3 == 0; };
+
+  ChunkCollection collection;
+  idx_t n = 0;
+  for (idx_t size : {4, 4, 1, 13, 8, 3, 29}) {
+    auto c = data_chunk_ptr_t(new DataChunk());
+    c->Initialize(types);
+    c->SetCardinality(size);
+    for (idx_t r = 0; r < size; r++, n++) {
+      c->SetValue(0, r, Value(static_cast<int64_t>(n)));
+      c->SetValue(1, r, is_null(n) ? Value::Null() : Value(flag(n)));
+    }
+    collection.Append(std::move(c));  // keeps the short chunk as is
+  }
+
+  ParquetWriter writer(out_path, types, {"k", "b"}, format::CompressionCodec::UNCOMPRESSED);
+  writer.Flush(collection);
+  writer.Finalize();
+
+  std::vector<LogicalType> rtypes;
+  auto out = ReadFile(out_path, rtypes);
+  ASSERT_EQ(out.size(), 1U);
+  auto &c = *out[0];
+  ASSERT_EQ(c.GetSize(), n);
+  for (idx_t i = 0; i < n; i++) {
+    EXPECT_EQ(c.GetValue(0, i).GetAs<int64_t>(), static_cast<int64_t>(i));
+    ASSERT_EQ(c.GetValue(1, i).IsNull(), is_null(i)) << "row " << i;
+    if (!is_null(i)) {
+      EXPECT_EQ(c.GetValue(1, i).GetAs<bool>(), flag(i)) << "row " << i;
+    }
+  }
+}
+
 // Every writable type round-trips through every codec.
 TEST_F(ParquetWriterTest, AllTypesAllCodecsRoundTrip) {
   const idx_t n = 50;

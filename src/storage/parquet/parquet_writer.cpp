@@ -226,9 +226,51 @@ ParquetWriter::ParquetWriter(std::string file_name, std::vector<LogicalType> typ
   }
 }
 
+/** @brief Packs bits LSB-first into bytes. One packer covers all chunks of a page: padding each chunk to
+ * a whole byte would shift the bits of the chunks after it. */
+class BitPacker {
+ public:
+  explicit BitPacker(Serializer &serializer) : serializer_(serializer) {}
+
+  /** @brief Append `count` set bits, whole bytes at a time where possible. */
+  void AppendOnes(idx_t count) {
+    for (; count > 0 && bit_pos_ != 0; count--) {
+      Append(true);
+    }
+    for (; count >= 8; count -= 8) {
+      serializer_.Write<uint8_t>(0xFF);
+    }
+    for (; count > 0; count--) {
+      Append(true);
+    }
+  }
+
+  void Append(bool bit) {
+    byte_ |= static_cast<uint8_t>(static_cast<uint8_t>(bit) << bit_pos_);
+    if (++bit_pos_ == 8) {
+      serializer_.Write<uint8_t>(byte_);
+      byte_ = 0;
+      bit_pos_ = 0;
+    }
+  }
+
+  /** @brief Write the last, partly filled byte (zero-padded). Call once, after the last bit. */
+  void Flush() {
+    if (bit_pos_ > 0) {
+      serializer_.Write<uint8_t>(byte_);
+      byte_ = 0;
+      bit_pos_ = 0;
+    }
+  }
+
+ private:
+  Serializer &serializer_;
+  uint8_t byte_{0};
+  uint8_t bit_pos_{0};
+};
+
 /** @brief Write column `col`'s definition levels as one RLE bit-packed-literals run: bit=1 valid,
- * bit=0 NULL (LSB-first). STANDARD_VECTOR_SIZE is a multiple of 8, so per-chunk byte-aligned
- * packing stays contiguous for the reader (only the last chunk pads). */
+ * bit=0 NULL (LSB-first). */
 static void WriteDefinitionLevels(ChunkCollection &buffer, idx_t col, Serializer &temp_writer) {
   // First figure out how many bytes we need (1 byte per 8 rows, rounded up); the count is a
   // varint header with the low bit set to indicate bit-packed literals.
@@ -239,28 +281,24 @@ static void WriteDefinitionLevels(ChunkCollection &buffer, idx_t col, Serializer
   temp_writer.Write<uint32_t>(define_size);
   VarintEncode(define_header, temp_writer);
 
+  BitPacker packer(temp_writer);
   for (auto &chunk : buffer.Chunks()) {
-    BUMBLEBEE_ASSERT(chunk->GetSize() <= STANDARD_VECTOR_SIZE, "parquet invariant violated");
     auto &define_col = chunk->data_[col];
-    auto chunk_define_byte_count = (chunk->GetSize() + 7) / 8;
-    uint8_t define_buf[(STANDARD_VECTOR_SIZE + 7) / 8];
     if (define_col.Validity().AllValid()) {
-      std::memset(define_buf, 0xFF, chunk_define_byte_count);
+      packer.AppendOnes(chunk->GetSize());
     } else {
-      std::memset(define_buf, 0, chunk_define_byte_count);
       for (idx_t r = 0; r < chunk->GetSize(); r++) {
-        if (define_col.RowIsValid(r)) {
-          define_buf[r / 8] |= static_cast<uint8_t>(1u << (r % 8));
-        }
+        packer.Append(define_col.RowIsValid(r));
       }
     }
-    temp_writer.WriteData(reinterpret_cast<const_data_ptr_t>(define_buf), chunk_define_byte_count);
   }
+  packer.Flush();
 }
 
 /** @brief Write column `col`'s non-NULL values as PLAIN-encoded payload, chunk by chunk. */
 static void WritePlainColumnPayload(const LogicalType &type, ChunkCollection &buffer, idx_t col,
                                     Serializer &temp_writer) {
+  BitPacker bool_packer(temp_writer);  // BOOLEAN values are bit-packed across the whole page
   for (auto &chunk : buffer.Chunks()) {
     auto &input = *chunk;
     auto &input_column = input.data_[col];
@@ -268,23 +306,10 @@ static void WritePlainColumnPayload(const LogicalType &type, ChunkCollection &bu
     switch (type.GetTypeId()) {
       case LogicalTypeId::BOOLEAN: {
         auto *ptr = FlatVector::GetData<uint8_t>(input_column);
-        uint8_t byte = 0;
-        uint8_t byte_pos = 0;
         for (idx_t r = 0; r < input.GetSize(); r++) {
-          if (!input_column.RowIsValid(r)) {
-            continue;  // NULL: no payload entry
+          if (input_column.RowIsValid(r)) {  // NULL: no payload entry
+            bool_packer.Append((ptr[r] & 1) != 0);
           }
-          byte |= (ptr[r] & 1) << byte_pos;
-          byte_pos++;
-
-          if (byte_pos == 8) {
-            temp_writer.Write<uint8_t>(byte);
-            byte = 0;
-            byte_pos = 0;
-          }
-        }
-        if (byte_pos > 0) {
-          temp_writer.Write<uint8_t>(byte);
         }
         break;
       }
@@ -349,6 +374,7 @@ static void WritePlainColumnPayload(const LogicalType &type, ChunkCollection &bu
         throw NotImplementedException("Parquet write type not supported: " + type.ToString());
     }
   }
+  bool_packer.Flush();
 }
 
 /** @brief Compress the assembled page with `codec`. `holder` owns the compressed bytes when the

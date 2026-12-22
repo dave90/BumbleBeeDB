@@ -2,8 +2,6 @@
 # than it filters and sorts by: a TopN over the deciding columns finds the row ids, and only those
 # rows' other columns are then read (ParquetRowFetch in EXPLAIN). Results must be exactly those of
 # the one-phase plan. Every INSERT writes its own part file, so the kept rows span several files.
-# (At most 4 rows per INSERT: the small-vector build's writer cannot yet write a string column
-# spanning several vectors.)
 # config: threads=4
 
 statement ok
