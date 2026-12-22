@@ -549,4 +549,59 @@ TEST(ParallelExecutionTest, ParallelUpdateKeyPermutationSucceeds) {
   EXPECT_THROW(db.ExecuteSql("INSERT INTO p VALUES (0, -1);", noop), Exception);
 }
 
+// DISTINCT aggregates deduplicate in the sink tasks AND in a multi-task Finalize. The tiny sink
+// directory makes every task forget values, so duplicates reach the second step both from one task
+// and from several. Checked against sets built serially from the same generators, and against a
+// one-thread run.
+TEST(ParallelExecutionTest, ParallelDistinctAggregatesMatchSerial) {
+  const int kRows = 200000;
+  auto group = [](int i) { return i % 100 < 90 ? 0 : i % 7; };  // one huge group, a few small ones
+  auto value = [](int i) { return static_cast<int>(static_cast<unsigned>(i) * 2654435761u % 40000u); };
+
+  std::map<int, std::set<int>> sets;
+  std::map<int, int> counts;
+  std::set<int> all;
+  for (int i = 0; i < kRows; i++) {
+    sets[group(i)].insert(value(i));
+    all.insert(value(i));
+    counts[group(i)]++;
+  }
+  std::vector<std::vector<int>> expected;
+  for (const auto &[g, values] : sets) {
+    long sum = 0;
+    for (const int v : values) {
+      sum += v;
+    }
+    expected.push_back({g, static_cast<int>(values.size()), counts[g], static_cast<int>(sum), 1});
+  }
+
+  auto serial = ParallelConfig(1024);
+  serial.worker_threads_ = 1;
+  for (const auto &config : {serial, ParallelConfig(1024), ParallelConfig()}) {
+    BumbleBeeInstance db(config);
+    NoopWriter noop;
+    ASSERT_TRUE(db.ExecuteSql("CREATE TABLE t(g INT, v INT);", noop));
+    SeedHeap(db, "t", kRows, group, value);
+    ASSERT_TRUE(db.ExecuteSql("CREATE TABLE s(g INT, s VARCHAR);", noop));
+    SeedStringHeap(db, "s", kRows, group,
+                   [&](int i) { return "a string that is not inlined " + std::to_string(value(i)); });
+    for (int rep = 0; rep < 3; rep++) {
+      EXPECT_EQ(RunIntRows(db,
+                           "SELECT g, COUNT(DISTINCT v), COUNT(*), SUM(DISTINCT v), COUNT(DISTINCT g) FROM t "
+                           "GROUP BY g ORDER BY g;",
+                           5),
+                expected);
+      EXPECT_EQ(RunIntRows(db, "SELECT COUNT(DISTINCT v), COUNT(*), COUNT(DISTINCT g) FROM t;", 3),
+                (std::vector<std::vector<int>>{{static_cast<int>(all.size()), kRows, static_cast<int>(sets.size())}}));
+      EXPECT_EQ(RunIntRows(db, "SELECT COUNT(DISTINCT s) FROM s;", 1),
+                (std::vector<std::vector<int>>{{static_cast<int>(all.size())}}));
+      const auto by_group = RunIntRows(db, "SELECT g, COUNT(DISTINCT s) FROM s GROUP BY g ORDER BY g;", 2);
+      ASSERT_EQ(by_group.size(), expected.size());
+      for (size_t i = 0; i < expected.size(); i++) {
+        EXPECT_EQ(by_group[i][1], expected[i][1]);
+      }
+    }
+  }
+}
+
 }  // namespace bumblebee

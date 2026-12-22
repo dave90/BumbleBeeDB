@@ -85,6 +85,13 @@ class AggregateAccumulator {
       count_ += static_cast<int64_t>(count);
       return;
     }
+    if (type_ == AggregationType::CountAggregate) {
+      // Only validity matters: no argument type or encoding needs its values read or flattened.
+      VectorData vdata;
+      v.Orrify(count, vdata);
+      count_ += static_cast<int64_t>(vdata.validity_->AllValid() ? count : CountValid(vdata, count));
+      return;
+    }
     if (v.GetVectorType() == VectorType::CONSTANT_VECTOR) {
       const auto val = v.GetValue(0);
       if (val.IsNull()) {
@@ -176,6 +183,15 @@ class AggregateAccumulator {
   }
 
  private:
+  /** @return How many of the first `count` rows are not NULL. */
+  static auto CountValid(const VectorData &vdata, idx_t count) -> idx_t {
+    idx_t valid = 0;
+    for (idx_t i = 0; i < count; i++) {
+      valid += vdata.validity_->RowIsValid(vdata.sel_->GetIndex(i)) ? 1 : 0;
+    }
+    return valid;
+  }
+
   /** @return True when this is MIN/MAX and the argument is a string (the lexicographic path). */
   auto IsStringMinMax(const Value &v) const -> bool {
     return IsExtremeAgg(type_) && v.GetPhysicalType() == PhysicalType::STRING;

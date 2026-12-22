@@ -165,6 +165,8 @@ node and retries (`prefer_external` forces the out-of-core variants up front).
   integer first-key prefilter). `execution/sort/sorted_gather.h` — `SortEntry` + `GatherSorted`
   (vectorized "materialize rows in sorted order", used by Sort and the external sort's runs).
 - `execution/prl_hash_table.h` — the join/aggregate hash table.
+- `execution/aggregate/distinct_set.h` — parallel deduplication of (group keys, argument) rows for DISTINCT
+  aggregates: filled in Sink, drained by a Finalize split over several tasks (`FinalizeTaskCount`).
 - `execution/spill/spill_collection.h` — buffer-pool-backed scratch rows; `Free()` eagerly.
 
 ## Coding conventions (enforced; see DEVELOP.MD)
@@ -185,7 +187,8 @@ node and retries (`prefer_external` forces the out-of-core variants up front).
 ## SQL surface: supported & known limitations
 
 Supported: CREATE/DROP TABLE (incl. external parquet tables via `WITH (format='parquet',
-location=...)`), INSERT/UPDATE/DELETE, SELECT with joins (inner/left), GROUP BY + aggregates,
+location=...)`), INSERT/UPDATE/DELETE, SELECT with joins (inner/left), GROUP BY + aggregates
+(also over DISTINCT arguments: `COUNT(DISTINCT x)`),
 DISTINCT, ORDER BY (multi-key ASC/DESC), LIMIT / OFFSET, subqueries, BEGIN/COMMIT/ROLLBACK (autocommit
 otherwise), EXPLAIN (incl. physical), VARCHAR/INT/BIGINT/DECIMAL/DATE/TIMESTAMP/... types, NULLs,
 `CAST(x AS T)` / `x::T` (strict: failed conversions error), string literals coercing into
@@ -200,6 +203,9 @@ Current limitations to keep in mind (several are pinned by tests in `test/e2e/sl
 - `ORDER BY` takes any column of the FROM clause, expression or aggregate; a key the SELECT list does
   not hold is sorted as a hidden projection column and dropped afterwards. With `SELECT DISTINCT` every
   key must come from the SELECT list. `ORDER BY 1` sorts by the constant, not by the first column.
+- `COUNT/SUM/AVG(DISTINCT x)` take one argument; SUM/AVG(DISTINCT) refuse a DECIMAL of more than 15 digits
+  (they add up DOUBLEs). The distinct values are held in memory and reserved against the query budget:
+  there is no out-of-core aggregate, so exceeding it is an error (`--max-memory` raises it, default 256 MB).
 - `GROUP BY` takes an expression, or the SELECT alias of one (a FROM column of that name wins, and is an
   error when ambiguous). `GROUP BY 1` groups by the constant, not by the first column. A key that mixes a
   scalar subquery with columns cannot be selected, and a predicate key (`a > 1`) counts NULL rows as false

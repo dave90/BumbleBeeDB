@@ -1,0 +1,210 @@
+# Aggregates over the distinct values of their argument. NULL is never counted; 0 / NULL over nothing.
+
+statement ok
+CREATE TABLE t (g INT, x INT, s VARCHAR, d DOUBLE, day DATE);
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'a', 1.5, '2024-01-01'), (1, 10, 'a', 1.5, '2024-01-01'), (1, 20, 'b', 2.5, '2024-01-02'), (1, NULL, NULL, NULL, NULL), (2, 10, 'a', 0.0, '2024-01-01'), (2, 30, 'a string that is not inlined 1', -0.0, '2024-01-03'), (2, 30, 'a string that is not inlined 2', 7.0, '2024-01-03'), (3, NULL, NULL, NULL, NULL), (3, NULL, NULL, NULL, NULL), (NULL, 10, '', 1.5, NULL), (NULL, 11, '', 1.5, NULL);
+
+# --- Whole table ---
+
+query
+SELECT COUNT(DISTINCT x) FROM t;
+----
+4
+
+# 0.0 and -0.0 are one value.
+query
+SELECT COUNT(DISTINCT x), COUNT(DISTINCT s), COUNT(DISTINCT d), COUNT(DISTINCT day), COUNT(DISTINCT g) FROM t;
+----
+4 5 4 3 3
+
+# Mixed with ordinary aggregates, some of them over the same argument.
+query
+SELECT COUNT(*), COUNT(x), COUNT(DISTINCT x), SUM(x), SUM(DISTINCT x), AVG(DISTINCT x), MIN(s), MAX(DISTINCT x), MIN(DISTINCT s) FROM t;
+----
+11 8 4 131 71 17.75 '' 30 ''
+
+# Expression arguments, and an expression over the aggregate.
+query
+SELECT COUNT(DISTINCT x / 20), COUNT(DISTINCT x + g), COUNT(DISTINCT length(s)), COUNT(DISTINCT x) * 2 + 1 FROM t;
+----
+2 4 3 9
+
+query
+SELECT COUNT(DISTINCT 1), COUNT(DISTINCT 'k'), COUNT(DISTINCT NULL), SUM(DISTINCT 5) FROM t;
+----
+1 1 0 5
+
+# --- Empty and all-NULL input ---
+
+query
+SELECT COUNT(DISTINCT x), SUM(DISTINCT x), AVG(DISTINCT x), COUNT(DISTINCT s), COUNT(*) FROM t WHERE g > 100;
+----
+0 NULL NULL 0 0
+
+query
+SELECT COUNT(DISTINCT x), SUM(DISTINCT x), COUNT(DISTINCT s) FROM t WHERE g = 3;
+----
+0 NULL 0
+
+query
+SELECT g, COUNT(DISTINCT x) FROM t WHERE g > 100 GROUP BY g;
+----
+
+# --- GROUP BY ---
+
+# Only DISTINCT aggregates: the all-NULL group and the NULL group are still there.
+query rowsort
+SELECT g, COUNT(DISTINCT x) FROM t GROUP BY g;
+----
+1 2
+2 2
+3 0
+NULL 2
+
+query rowsort
+SELECT g, COUNT(DISTINCT s), COUNT(DISTINCT day), COUNT(DISTINCT d) FROM t GROUP BY g;
+----
+1 2 2 2
+2 3 2 2
+3 0 0 0
+NULL 1 0 1
+
+query rowsort
+SELECT g, COUNT(*), COUNT(DISTINCT x), SUM(x), SUM(DISTINCT x), AVG(DISTINCT x), MIN(s), MAX(s), COUNT(DISTINCT s) FROM t GROUP BY g;
+----
+1 4 2 40 30 15 'a' 'b' 2
+2 3 2 70 40 20 'a' 'a string that is not inlined 2' 3
+3 2 0 NULL NULL NULL NULL NULL 0
+NULL 2 2 21 21 10.5 '' '' 1
+
+# A string key, several keys, an expression key, and an argument that is also the key.
+query rowsort
+SELECT s, COUNT(DISTINCT g), COUNT(DISTINCT s) FROM t GROUP BY s;
+----
+'' 0 1
+'a string that is not inlined 1' 1 1
+'a string that is not inlined 2' 1 1
+'a' 2 1
+'b' 1 1
+NULL 2 0
+
+query rowsort
+SELECT g, s, COUNT(DISTINCT x) FROM t WHERE x < 30 GROUP BY g, s;
+----
+1 'a' 1
+1 'b' 1
+2 'a' 1
+NULL '' 2
+
+query rowsort
+SELECT x / 20 AS k, COUNT(DISTINCT x) FROM t GROUP BY k;
+----
+0 2
+1 2
+NULL 0
+
+# --- HAVING, ORDER BY, LIMIT ---
+
+query
+SELECT g, COUNT(DISTINCT x) AS u FROM t WHERE g IS NOT NULL GROUP BY g HAVING COUNT(DISTINCT x) > 1 ORDER BY u DESC, g LIMIT 10;
+----
+1 2
+2 2
+
+query
+SELECT g FROM t GROUP BY g ORDER BY COUNT(DISTINCT s) DESC, g LIMIT 2;
+----
+2
+1
+
+query
+SELECT COUNT(*) FROM t HAVING COUNT(DISTINCT x) = 4;
+----
+11
+
+# --- Over joins, subqueries and each other ---
+
+query
+SELECT COUNT(DISTINCT a.x), COUNT(*) FROM t a JOIN t b ON a.g = b.g;
+----
+3 29
+
+query
+SELECT COUNT(DISTINCT c) FROM (SELECT g, COUNT(DISTINCT x) AS c FROM t GROUP BY g) q;
+----
+2
+
+query
+SELECT DISTINCT COUNT(DISTINCT x) FROM t GROUP BY g ORDER BY COUNT(DISTINCT x);
+----
+0
+2
+
+query rowsort
+SELECT s FROM t WHERE x = (SELECT COUNT(DISTINCT x) + 6 FROM t);
+----
+''
+'a'
+'a'
+'a'
+
+# --- The SUM(x + k) rewrite must leave DISTINCT sums alone ---
+
+query
+SELECT SUM(x), SUM(x + 1), SUM(x + 2), SUM(DISTINCT x), SUM(DISTINCT x + 1), COUNT(DISTINCT x), COUNT(x) FROM t;
+----
+131 139 147 71 75 4 8
+
+# --- NaN is one value, for DISTINCT and for GROUP BY ---
+
+query
+SELECT COUNT(DISTINCT d / 0.0) FROM t WHERE d = 0.0;
+----
+1
+
+query
+SELECT COUNT(*), COUNT(DISTINCT d / 0.0) FROM t WHERE d = 0.0 GROUP BY d / 0.0;
+----
+2 1
+
+# --- DECIMAL ---
+
+statement ok
+CREATE TABLE m (g INT, i BIGINT);
+
+statement ok
+INSERT INTO m VALUES (1, 900000000000000001), (1, 900000000000000002), (1, 900000000000000002), (2, 5), (2, 5), (2, 7), (2, NULL);
+
+# A DOUBLE cannot tell the two large values apart; as DECIMALs they are two.
+query
+SELECT COUNT(DISTINCT CAST(i AS DECIMAL(18, 0))), COUNT(DISTINCT CAST(i AS DOUBLE)) FROM m;
+----
+4 3
+
+query rowsort
+SELECT g, COUNT(DISTINCT CAST(i AS DECIMAL(18, 0))) FROM m GROUP BY g;
+----
+1 2
+2 2
+
+query rowsort
+SELECT g, SUM(DISTINCT CAST(i AS DECIMAL(9, 2))), AVG(DISTINCT CAST(i AS DECIMAL(9, 2))) FROM m WHERE i < 10 GROUP BY g;
+----
+2 12 6
+
+query
+SELECT SUM(DISTINCT CAST(i AS DECIMAL(9, 2))), SUM(CAST(i AS DECIMAL(9, 2))) FROM m WHERE i < 10;
+----
+12 17
+
+# --- DML sees the same thing ---
+
+statement ok
+DELETE FROM t WHERE x = 30;
+
+query
+SELECT COUNT(DISTINCT x), COUNT(DISTINCT s) FROM t;
+----
+3 3

@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "execution/aggregate/distinct_set.h"
 #include "execution/expressions/abstract_expression.h"
 #include "execution/plans/aggregation_plan.h"
 #include "execution/physical_operator.h"
@@ -32,17 +33,25 @@ namespace bumblebee {
  * it scatters each local table's rows into hash-partitioned row buffers (one small mutex per
  * partition), and the SOURCE then builds and emits one partition per task — so the merge, the
  * usual serial bottleneck of high-cardinality GROUP BYs, runs in parallel across partitions.
+ *
+ * DISTINCT aggregates take a detour: the sink collects their (group keys, argument) rows in
+ * `DistinctSet`s, and Finalize, split over several tasks, folds each distinct row into group tables of
+ * its own. Those are published to the same merge partitions as the sink's, so the source combines the
+ * DISTINCT and the ordinary aggregates of a group without knowing which is which. When every aggregate
+ * is DISTINCT the sink builds no group table at all: the sets already name every group.
  */
 class PhysicalHashAggregate : public PhysicalOperator {
  public:
   PhysicalHashAggregate(SchemaRef output_schema, std::vector<AbstractExpressionRef> group_bys,
                         std::vector<AbstractExpressionRef> aggregates, std::vector<AggregationType> agg_types,
-                        std::unique_ptr<PhysicalOperator> child)
-      : PhysicalOperator(PhysicalOperatorType::HASH_AGGREGATE, std::move(output_schema),
-                         child->estimated_cardinality_),
+                        std::unique_ptr<PhysicalOperator> child, std::vector<bool> distinct = {})
+      : PhysicalOperator(PhysicalOperatorType::HASH_AGGREGATE, std::move(output_schema), child->estimated_cardinality_),
         group_bys_(std::move(group_bys)),
         aggregates_(std::move(aggregates)),
-        agg_types_(std::move(agg_types)) {
+        agg_types_(std::move(agg_types)),
+        distinct_(std::move(distinct)) {
+    distinct_.resize(agg_types_.size(), false);
+    distinct_sets_ = PlanDistinctSets(aggregates_, distinct_);
     group_modifiers_.assign(group_bys_.size(), OrderModifiers(OrderType::ASCENDING));
     children_.push_back(std::move(child));
   }
@@ -55,6 +64,7 @@ class PhysicalHashAggregate : public PhysicalOperator {
   void Combine(ExecutionContext &context, GlobalSinkState &gstate, LocalSinkState &lstate) const override;
   auto Finalize(ClientContext &context, GlobalSinkState &gstate, idx_t stage, idx_t task_idx, idx_t task_count) const
       -> SinkFinalizeType override;
+  auto FinalizeTaskCount(ClientContext &context, const GlobalSinkState &gstate) const -> idx_t override;
 
   auto IsSource() const -> bool override { return true; }
   auto GetGlobalSourceState(ClientContext &context, GlobalSinkState *own_sink_state) const
@@ -67,12 +77,17 @@ class PhysicalHashAggregate : public PhysicalOperator {
   void BuildPipelines(Pipeline &current, PipelineBuilder &builder) const override;
 
   auto ParamsToString() const -> std::string override {
-    return "{ groups=" + std::to_string(group_bys_.size()) + ", aggs=" + std::to_string(agg_types_.size()) + " }";
+    return "{ groups=" + std::to_string(group_bys_.size()) + ", aggs=" + std::to_string(agg_types_.size()) +
+           (distinct_sets_.empty() ? "" : ", distinct_sets=" + std::to_string(distinct_sets_.size())) + " }";
   }
 
   std::vector<AbstractExpressionRef> group_bys_;
   std::vector<AbstractExpressionRef> aggregates_;
   std::vector<AggregationType> agg_types_;
+  /** Which aggregates are DISTINCT, parallel to `agg_types_`. */
+  std::vector<bool> distinct_;
+  /** The sets those aggregates are computed from, in Finalize. */
+  std::vector<DistinctSetSpec> distinct_sets_;
   std::vector<OrderModifiers> group_modifiers_;
 };
 

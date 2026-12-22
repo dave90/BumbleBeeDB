@@ -157,7 +157,13 @@ auto ProjectionPlanNode::PlanNodeToString() const -> std::string {
 }
 
 auto AggregationPlanNode::PlanNodeToString() const -> std::string {
-  return fmt::format("Agg {{ types={}, aggregates={}, group_by={} }}", agg_types_, aggregates_, group_bys_);
+  std::vector<std::string> types;
+  types.reserve(agg_types_.size());
+  for (size_t i = 0; i < agg_types_.size(); i++) {
+    types.push_back(fmt::format("{}{}", agg_types_[i], distinct_[i] ? "(distinct)" : ""));
+  }
+  return fmt::format("Agg {{ types=[{}], aggregates={}, group_by={} }}", fmt::join(types, ", "), aggregates_,
+                     group_bys_);
 }
 
 auto NestedLoopJoinPlanNode::PlanNodeToString() const -> std::string {

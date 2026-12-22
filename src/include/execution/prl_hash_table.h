@@ -199,6 +199,11 @@ class PRLHashTable {
   /** @return The current directory capacity (slots). */
   auto Capacity() const -> idx_t { return capacity_; }
 
+  /** @return The bytes held: row blocks, the row address and hash lists, and the directory. */
+  auto AllocatedBytes() const -> idx_t {
+    return block_bytes_ + count_ * (sizeof(data_ptr_t) + sizeof(hash_t)) + capacity_ * sizeof(HTEntry);
+  }
+
   /** @return The row layout (key columns first, then payload columns). */
   auto GetLayout() const -> const RowLayout & { return layout_; }
 
@@ -279,6 +284,8 @@ class PRLHashTable {
   std::vector<std::unique_ptr<data_t[]>> blocks_;
   idx_t block_used_{0};
   idx_t block_capacity_{0};
+  /** Total size of `blocks_`. */
+  idx_t block_bytes_{0};
 
   /** Every row address in insertion order — the Scan cursor's backing. */
   std::vector<data_ptr_t> row_addrs_;

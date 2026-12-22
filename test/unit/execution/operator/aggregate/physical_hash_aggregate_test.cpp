@@ -199,4 +199,34 @@ TEST(PhysicalHashAggregateTest, ManyDistinctGroupsAggregateCorrectly) {
   }
 }
 
+/** @brief GROUP BY g with COUNT(DISTINCT v), SUM(DISTINCT v), COUNT(v), COUNT(DISTINCT s). */
+static auto RunMixedDistinct(const std::vector<TestRow> &rows, idx_t chunk_size) -> std::vector<TestRow> {
+  OperatorHarness h;
+  auto in = InputSchema();
+  const LogicalType bigint(LogicalTypeId::BIGINT);
+  auto out_schema = MakeSchemaOf({{"g", kInt}, {"cd", kInt}, {"sd", bigint}, {"c", kInt}, {"cs", kInt}});
+  auto agg = std::make_unique<PhysicalHashAggregate>(
+      out_schema, std::vector<AbstractExpressionRef>{ColRef(in, 0)},
+      std::vector<AbstractExpressionRef>{ColRef(in, 1), ColRef(in, 1), ColRef(in, 1), ColRef(in, 2)},
+      std::vector<AggregationType>{AggregationType::CountAggregate, AggregationType::SumAggregate,
+                                   AggregationType::CountAggregate, AggregationType::CountAggregate},
+      std::make_unique<RowScan>(in, rows, chunk_size), std::vector<bool>{true, true, false, true});
+  RowCollector collector(std::move(agg));
+  auto out = h.Run(collector);
+  SortRows(out);
+  return out;
+}
+
+TEST(PhysicalHashAggregateTest, DistinctAggregatesFoldEachValueOncePerGroup) {
+  const std::vector<TestRow> rows{
+      Row(1, 5, "a"),       Row(1, 5, "b"),       Row(1, 7, "a"),      NullValueRow(1, "b"), Row(2, 5, "a"),
+      NullValueRow(3, "x"), NullValueRow(3, "x"), NullGroupRow(4, ""), NullGroupRow(4, "q"), Row(2, 5, "a")};
+  for (const idx_t chunk : {idx_t{1}, idx_t{3}, idx_t{16}}) {
+    EXPECT_EQ(Rendered(RunMixedDistinct(rows, chunk)),
+              (std::vector<std::string>{"- => 1 4 2 2", "1 => 2 12 3 2", "2 => 1 5 2 1", "3 => 0 - 0 1"}))
+        << "chunk size " << chunk;
+  }
+  EXPECT_TRUE(RunMixedDistinct({}, 16).empty());
+}
+
 }  // namespace bumblebee

@@ -36,8 +36,19 @@ statement error
 SELECT COALESCE(b, 0) FROM t;
 
 # Unsupported aggregates / scalar functions. (AVG is now supported: see aggregates/avg.slt.)
+# (COUNT/SUM/AVG(DISTINCT x) are supported: see aggregates/distinct_aggregates.slt.)
 statement error
-SELECT COUNT(DISTINCT a) FROM t;
+SELECT COUNT(DISTINCT a, b) FROM t;
+
+statement error
+SELECT COUNT(DISTINCT *) FROM t;
+
+# A DOUBLE, in which these sums are computed, cannot tell every 18-digit decimal apart.
+statement error more than 15 digits
+SELECT SUM(DISTINCT CAST(a AS DECIMAL(18, 2))) FROM t;
+
+statement error more than 15 digits
+SELECT AVG(DISTINCT CAST(a AS DECIMAL(18, 2))) FROM t;
 
 statement error
 SELECT abs(a) FROM t;

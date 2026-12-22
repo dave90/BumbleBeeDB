@@ -92,17 +92,18 @@ static auto MatchShiftedSum(const AbstractExpressionRef &arg) -> std::optional<S
   return std::nullopt;
 }
 
-/** @brief Find `(type, column)` among the aggregates kept so far, or append it. @return Its index. */
+/** @brief Find the non-DISTINCT `(type, column)` among the aggregates kept so far, or append it. @return Its index. */
 static auto FindOrAddAggregate(std::vector<AbstractExpressionRef> &aggregates, std::vector<AggregationType> &agg_types,
-                               AggregationType type, const ShiftedSum &sum) -> uint32_t {
+                               std::vector<bool> &distinct, AggregationType type, const ShiftedSum &sum) -> uint32_t {
   for (uint32_t i = 0; i < aggregates.size(); i++) {
     const auto *column = dynamic_cast<const ColumnValueExpression *>(aggregates[i].get());
-    if (agg_types[i] == type && column != nullptr && column->GetColIdx() == sum.col_idx_) {
+    if (!distinct[i] && agg_types[i] == type && column != nullptr && column->GetColIdx() == sum.col_idx_) {
       return i;
     }
   }
   aggregates.push_back(sum.column_);
   agg_types.push_back(type);
+  distinct.push_back(false);
   return static_cast<uint32_t>(aggregates.size() - 1);
 }
 
@@ -110,6 +111,7 @@ static auto FindOrAddAggregate(std::vector<AbstractExpressionRef> &aggregates, s
 static auto RewriteShiftedSums(const AggregationPlanNode &agg) -> AbstractPlanNodeRef {
   const auto &old_aggregates = agg.GetAggregates();
   const auto &old_types = agg.GetAggregateTypes();
+  const auto &old_distinct = agg.GetDistinct();
 
   /** Where one original aggregate's value comes from in the new aggregation. */
   struct Source {
@@ -119,19 +121,24 @@ static auto RewriteShiftedSums(const AggregationPlanNode &agg) -> AbstractPlanNo
   };
   std::vector<AbstractExpressionRef> aggregates;
   std::vector<AggregationType> agg_types;
+  std::vector<bool> distinct;
   std::vector<Source> sources;
   sources.reserve(old_aggregates.size());
   for (size_t i = 0; i < old_aggregates.size(); i++) {
-    const auto sum = old_types[i] == AggregationType::SumAggregate ? MatchShiftedSum(old_aggregates[i]) : std::nullopt;
+    // SUM(DISTINCT x + k) adds k once per distinct value, so COUNT(x) would be the wrong factor.
+    const auto sum = old_types[i] == AggregationType::SumAggregate && !old_distinct[i]
+                         ? MatchShiftedSum(old_aggregates[i])
+                         : std::nullopt;
     if (!sum.has_value()) {
       aggregates.push_back(old_aggregates[i]);
       agg_types.push_back(old_types[i]);
+      distinct.push_back(old_distinct[i]);
       sources.push_back({static_cast<uint32_t>(aggregates.size() - 1)});
       continue;
     }
-    Source source{FindOrAddAggregate(aggregates, agg_types, AggregationType::SumAggregate, *sum)};
+    Source source{FindOrAddAggregate(aggregates, agg_types, distinct, AggregationType::SumAggregate, *sum)};
     if (sum->offset_ != 0) {
-      source.count_idx_ = FindOrAddAggregate(aggregates, agg_types, AggregationType::CountAggregate, *sum);
+      source.count_idx_ = FindOrAddAggregate(aggregates, agg_types, distinct, AggregationType::CountAggregate, *sum);
       source.offset_ = sum->offset_;
     }
     sources.push_back(source);
@@ -163,8 +170,8 @@ static auto RewriteShiftedSums(const AggregationPlanNode &agg) -> AbstractPlanNo
     }
     exprs.push_back(std::move(value));
   }
-  auto new_agg = std::make_shared<AggregationPlanNode>(schema, agg.GetChildPlan(), agg.GetGroupBys(),
-                                                       std::move(aggregates), std::move(agg_types));
+  auto new_agg = std::make_shared<AggregationPlanNode>(
+      schema, agg.GetChildPlan(), agg.GetGroupBys(), std::move(aggregates), std::move(agg_types), std::move(distinct));
   return std::make_shared<ProjectionPlanNode>(agg.output_schema_, std::move(exprs), std::move(new_agg));
 }
 

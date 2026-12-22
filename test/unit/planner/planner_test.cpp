@@ -31,6 +31,7 @@
 #include "execution/plans/values_plan.h"
 #include "frontend_test_util.h"
 #include "gtest/gtest.h"
+#include "optimizer/optimizer.h"
 
 namespace bumblebee {
 
@@ -162,6 +163,41 @@ TEST(PlannerTest, PlanAggregateOverExpression) {
   EXPECT_EQ(dynamic_cast<const AggregationPlanNode &>(*agg).GetAggregateTypes().size(), 2U);
   ASSERT_EQ(plan->GetType(), PlanType::Projection);
   EXPECT_EQ(dynamic_cast<const ProjectionPlanNode &>(*plan).GetExpressions()[0]->ToString(), "(#0.0+#0.1)");
+}
+
+TEST(PlannerTest, PlanDistinctAggregate) {
+  auto catalog = MakeTestCatalog();
+  auto plan = TryPlan(*catalog, "SELECT count(DISTINCT x), count(x), min(DISTINCT x), sum(DISTINCT z) FROM y");
+  auto agg = FindPlanNode(plan, PlanType::Aggregation);
+  ASSERT_NE(agg, nullptr);
+  // Duplicates cannot change a MIN, so it is planned as a plain one.
+  EXPECT_EQ(dynamic_cast<const AggregationPlanNode &>(*agg).GetDistinct(),
+            (std::vector<bool>{true, false, false, true}));
+  EXPECT_NE(agg->ToString().find("types=[count(distinct), count, min, sum(distinct)]"), std::string::npos)
+      << agg->ToString();
+
+  // The optimizer rebuilds the node several times over: the flags must survive.
+  Optimizer optimizer(*catalog);
+  agg = FindPlanNode(optimizer.Optimize(plan), PlanType::Aggregation);
+  ASSERT_NE(agg, nullptr);
+  EXPECT_EQ(dynamic_cast<const AggregationPlanNode &>(*agg).GetDistinct(),
+            (std::vector<bool>{true, false, false, true}));
+
+  EXPECT_THROW(TryPlan(*catalog, "SELECT count(DISTINCT x, z) FROM y"), Exception);
+}
+
+TEST(PlannerTest, DistinctDecimalIsNotMergedByTheDoubleCast) {
+  auto catalog = MakeTestCatalog();
+  catalog->CreateTable("m", Schema(std::vector{Column{"wide", LogicalType::Decimal(18, 2)},
+                                               Column{"money", LogicalType::Decimal(15, 2)}}));
+  const auto argument_type = [&](const std::string &query) {
+    auto agg = FindPlanNode(TryPlan(*catalog, query), PlanType::Aggregation);
+    return dynamic_cast<const AggregationPlanNode &>(*agg).GetAggregates()[0]->GetReturnType().GetType().GetTypeId();
+  };
+  EXPECT_EQ(argument_type("SELECT count(DISTINCT wide) FROM m"), LogicalTypeId::DECIMAL);
+  EXPECT_EQ(argument_type("SELECT sum(DISTINCT money) FROM m"), LogicalTypeId::DOUBLE);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT sum(DISTINCT wide) FROM m"), NotImplementedException);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT avg(DISTINCT wide) FROM m"), NotImplementedException);
 }
 
 TEST(PlannerTest, PlanLimitOffset) {

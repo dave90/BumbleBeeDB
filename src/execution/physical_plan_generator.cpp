@@ -341,10 +341,10 @@ auto PhysicalPlanGenerator::CreateAggregation(const AbstractPlanNodeRef &plan) -
   auto child = CreatePlan(agg.GetChildPlan());
   if (agg.GetGroupBys().empty()) {
     return std::make_unique<PhysicalUngroupedAggregate>(plan->output_schema_, agg.GetAggregates(),
-                                                        agg.GetAggregateTypes(), std::move(child));
+                                                        agg.GetAggregateTypes(), std::move(child), agg.GetDistinct());
   }
   return std::make_unique<PhysicalHashAggregate>(plan->output_schema_, agg.GetGroupBys(), agg.GetAggregates(),
-                                                 agg.GetAggregateTypes(), std::move(child));
+                                                 agg.GetAggregateTypes(), std::move(child), agg.GetDistinct());
 }
 
 auto PhysicalPlanGenerator::CreateSort(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator> {
