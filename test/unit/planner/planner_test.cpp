@@ -17,6 +17,7 @@
 
 #include "execution/expressions/constant_value_expression.h"
 #include "execution/expressions/subquery_expression.h"
+#include "common/exception.h"
 #include "execution/plans/aggregation_plan.h"
 #include "execution/plans/filter_plan.h"
 #include "execution/plans/hash_join_plan.h"
@@ -118,6 +119,24 @@ TEST(PlannerTest, PlanAggregation) {
   ASSERT_EQ(agg_plan.GetAggregateTypes().size(), 2U);
   EXPECT_EQ(agg_plan.GetAggregateTypes()[0], AggregationType::MaxAggregate);
   EXPECT_EQ(agg->GetChildAt(0)->GetType(), PlanType::SeqScan);
+}
+
+TEST(PlannerTest, GroupedExpressionReadsTheKeyColumn) {
+  auto catalog = MakeTestCatalog();
+  // Spelled out or through the alias, the key is computed once, below the aggregation.
+  for (const auto *query : {"SELECT (z + 1) * 2, count(*) FROM y GROUP BY z + 1",
+                            "SELECT z + 1 AS k, count(*) FROM y GROUP BY k"}) {
+    auto plan = TryPlan(*catalog, query);
+    const auto agg = FindPlanNode(plan, PlanType::Aggregation);
+    ASSERT_NE(agg, nullptr);
+    EXPECT_EQ(dynamic_cast<const AggregationPlanNode &>(*agg).GetGroupByAt(0)->ToString(), "(#0.1+1)");
+  }
+  auto plan = TryPlan(*catalog, "SELECT (z + 1) * 2, count(*) FROM y GROUP BY z + 1");
+  EXPECT_EQ(dynamic_cast<const ProjectionPlanNode &>(*plan).GetExpressions()[0]->ToString(), "(#0.0*2)");
+
+  EXPECT_THROW(TryPlan(*catalog, "SELECT z, count(*) FROM y GROUP BY z + 1"), Exception);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT z + 2, count(*) FROM y GROUP BY z + 1"), Exception);
+  EXPECT_THROW(TryBind(*catalog, "SELECT count(*) AS n FROM y GROUP BY n"), BinderException);
 }
 
 TEST(PlannerTest, PlanCountStar) {
@@ -260,6 +279,38 @@ TEST(PlannerTest, PlanStringFunction) {
   auto plan = TryPlan(*catalog, "SELECT lower(x) FROM c");
   ASSERT_EQ(plan->GetType(), PlanType::Projection);
   EXPECT_EQ(dynamic_cast<const ProjectionPlanNode &>(*plan).GetExpressions()[0]->ToString(), "lower(#0.0)");
+}
+
+/** @brief The type of the only column `query` returns. */
+static auto OnlyColumnType(const Catalog &catalog, const std::string &query) -> LogicalType {
+  auto plan = TryPlan(catalog, query);
+  EXPECT_EQ(plan->OutputSchema().GetColumnCount(), 1U);
+  return plan->OutputSchema().GetColumn(0).GetType();
+}
+
+TEST(PlannerTest, ScalarFunctionResultTypes) {
+  auto catalog = MakeTestCatalog();
+  const LogicalType bigint(LogicalTypeId::BIGINT);
+  EXPECT_EQ(OnlyColumnType(*catalog, "SELECT length(x) FROM c"), bigint);
+  EXPECT_EQ(OnlyColumnType(*catalog, "SELECT to_timestamp(x) FROM y"), LogicalType::Timestamp());
+  EXPECT_EQ(OnlyColumnType(*catalog, "SELECT extract(minute FROM TIMESTAMP '2013-07-14 10:11:12')"), bigint);
+  EXPECT_EQ(OnlyColumnType(*catalog, "SELECT extract(epoch FROM TIMESTAMP '2013-07-14 10:11:12')"),
+            LogicalType(LogicalTypeId::DOUBLE));
+  // A DATE stays a DATE down to the day; a shorter unit needs a time of day.
+  EXPECT_EQ(OnlyColumnType(*catalog, "SELECT date_trunc('month', DATE '2013-07-14')"), LogicalType::Date());
+  EXPECT_EQ(OnlyColumnType(*catalog, "SELECT date_trunc('hour', DATE '2013-07-14')"), LogicalType::Timestamp());
+}
+
+TEST(PlannerTest, ScalarFunctionBadCallsThrow) {
+  auto catalog = MakeTestCatalog();
+  EXPECT_THROW(TryPlan(*catalog, "SELECT length(x, y) FROM c"), PlannerException);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT length(x) FROM y"), NotImplementedException);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT to_timestamp(x) FROM c"), PlannerException);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT date_trunc(x, DATE '2013-07-14') FROM c"), PlannerException);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT date_trunc('fortnight', DATE '2013-07-14')"), PlannerException);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT date_trunc('dow', DATE '2013-07-14')"), NotImplementedException);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT extract(minute FROM x) FROM y"), NotImplementedException);
+  EXPECT_THROW(TryBind(*catalog, "SELECT other.length(x) FROM c"), BinderException);
 }
 
 // ---------------------------------------------------------------------------

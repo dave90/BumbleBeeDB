@@ -139,10 +139,18 @@ class Binder {
 
   auto BindWhere(duckdb_libpgquery::PGNode *root) -> std::unique_ptr<BoundExpression>;
 
-  auto BindGroupBy(duckdb_libpgquery::PGList *list, const std::vector<std::unique_ptr<BoundExpression>> &select_list)
+  auto BindGroupBy(duckdb_libpgquery::PGList *list, duckdb_libpgquery::PGList *select_targets)
       -> std::vector<std::unique_ptr<BoundExpression>>;
-  auto ResolveGroupByAlias(const std::vector<std::unique_ptr<BoundExpression>> &select_list,
-                           duckdb_libpgquery::PGNode *node) -> std::unique_ptr<BoundExpression>;
+
+  /**
+   * @brief Resolve a GROUP BY item that is the bare name of a SELECT alias.
+   *
+   * @param select_targets The parsed SELECT list.
+   * @param node The GROUP BY item.
+   * @return The expression behind the alias, bound afresh; null if `node` does not name an alias.
+   */
+  auto ResolveGroupByAlias(duckdb_libpgquery::PGList *select_targets, duckdb_libpgquery::PGNode *node)
+      -> std::unique_ptr<BoundExpression>;
 
   auto BindHaving(duckdb_libpgquery::PGNode *root) -> std::unique_ptr<BoundExpression>;
 

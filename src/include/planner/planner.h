@@ -88,6 +88,12 @@ class PlannerContext {
    */
   std::vector<AbstractExpressionRef> expr_in_agg_;
 
+  /**
+   * The GROUP BY keys, set while planning over the aggregation node's *output*. An expression that
+   * repeats key i there reads output column i: the columns it was computed from are gone.
+   */
+  const std::vector<std::unique_ptr<BoundExpression>> *group_keys_{nullptr};
+
   /** The CTEs visible at this point. */
   const CTEList *cte_list_{nullptr};
 };
@@ -130,6 +136,14 @@ class Planner {
   auto PlanExpressionListRef(const BoundExpressionListRef &table_ref) -> AbstractPlanNodeRef;
 
   void AddAggCallToContext(BoundExpression &expr);
+
+  /**
+   * @brief Do two bound expressions of the same query compute the same value?
+   *
+   * Conservative: a node it cannot compare (a subquery) counts as different. ToString() would not do
+   * here, it renders 1 and '1' the same.
+   */
+  static auto SameExpression(const BoundExpression &a, const BoundExpression &b) -> bool;
 
   auto PlanExpression(const BoundExpression &expr, const std::vector<AbstractPlanNodeRef> &children)
       -> std::tuple<std::string, AbstractExpressionRef>;

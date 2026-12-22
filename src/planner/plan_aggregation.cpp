@@ -80,8 +80,8 @@ auto Planner::PlanAggCall(const BoundAggCall &agg_call, const std::vector<Abstra
  * call into `ctx_.aggregations_`, and leaves a numbered placeholder in its place.
  * Those calls are planned against the aggregation's *input* and become the
  * aggregation node. Pass two plans the HAVING filter and the select-list projection
- * against the aggregation's *output*, where each placeholder resolves to a plain
- * column reference.
+ * against the aggregation's *output*, where each placeholder, and each expression that
+ * repeats a GROUP BY key, resolves to a plain column reference.
  */
 auto Planner::PlanSelectAgg(const SelectStatement &statement, const std::vector<BoundExpression *> &hidden,
                             AbstractPlanNodeRef child) -> AbstractPlanNodeRef {
@@ -147,6 +147,7 @@ auto Planner::PlanSelectAgg(const SelectStatement &statement, const std::vector<
       std::move(child), std::move(group_by_exprs), std::move(input_exprs), std::move(agg_types));
 
   // Pass two: everything above the aggregation node.
+  ctx_.group_keys_ = &statement.group_by_;
   if (!statement.having_->IsInvalid()) {
     auto [_, expr] = PlanExpression(*statement.having_, {plan});
     plan = std::make_shared<FilterPlanNode>(std::make_shared<Schema>(plan->OutputSchema()), std::move(expr),

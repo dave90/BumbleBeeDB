@@ -38,7 +38,3 @@ WITH s AS (SELECT a FROM t) SELECT COUNT(*) FROM s AS x JOIN s AS y ON x.a = y.a
 # LATERAL derived tables are rejected in the binder.
 statement error
 SELECT x.a FROM t, LATERAL (SELECT a FROM t AS u WHERE u.a = t.a) AS x;
-
-# GROUP BY on an expression (rather than a bare column) is not supported.
-statement error
-SELECT g, COUNT(*) FROM (SELECT b / 20 AS g FROM t GROUP BY b / 20) AS s GROUP BY g;

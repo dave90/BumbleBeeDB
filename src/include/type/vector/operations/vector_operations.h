@@ -14,6 +14,7 @@
 
 #include <string>
 
+#include "type/date_part.h"
 #include "type/vector/vector.h"
 
 namespace bumblebee {
@@ -146,6 +147,36 @@ class VectorOperations {
 
   /** @brief `result = left & right`: the bitwise AND. */
   static void LAnd(Vector &left, Vector &right, Vector &result, idx_t count);
+
+  // -- Scalar functions -----------------------------------------------------
+  //
+  // A NULL input row yields a NULL result row.
+
+  /** @brief `result = length(input)`: STRING to BIGINT, counting UTF-8 characters rather than bytes. */
+  static void StringLength(Vector &input, Vector &result, idx_t count);
+
+  /** @brief `result = to_timestamp(input)`: BIGINT Unix seconds to TIMESTAMP. Throws on overflow. */
+  static void EpochSecondsToTimestamp(Vector &input, Vector &result, idx_t count);
+
+  /**
+   * @brief `result = extract(part FROM input)`.
+   *
+   * @param part The field to extract.
+   * @param input A DATE or TIMESTAMP vector.
+   * @param result A BIGINT vector, or a DOUBLE one when `part` is Epoch.
+   * @param count The number of rows.
+   */
+  static void ExtractDatePart(DatePart part, Vector &input, Vector &result, idx_t count);
+
+  /**
+   * @brief `result = date_trunc(part, input)`. Throws when a row truncates out of the type's range.
+   *
+   * @param part The truncation unit.
+   * @param input A DATE or TIMESTAMP vector.
+   * @param result A DATE vector when `input` is a DATE and `part` is a day or longer, else a TIMESTAMP one.
+   * @param count The number of rows.
+   */
+  static void TruncateToDatePart(DatePart part, Vector &input, Vector &result, idx_t count);
 
   // -- Hashing --------------------------------------------------------------
 
