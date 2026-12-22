@@ -79,3 +79,11 @@ SELECT k, v FROM t ORDER BY k, v LIMIT 18;
 501 13
 NULL 12
 NULL 14
+
+# With an OFFSET the cutoff is the worst of the skipped and returned rows together.
+query
+SELECT k FROM t ORDER BY k LIMIT 3 OFFSET 4;
+----
+101
+102
+199

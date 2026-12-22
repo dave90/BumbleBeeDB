@@ -1,0 +1,159 @@
+# LIMIT ... OFFSET: a TopN that ranks the skipped rows too, or a streaming Limit without ORDER BY.
+# 12 rows span three vectors on the small-vector build, so the offsets land inside, on and past
+# vector boundaries.
+# config: threads=4
+
+statement ok
+CREATE TABLE t(a INT, s VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (7, 'seven, long enough to be out of line'), (3, 'c'), (11, 'k'), (1, 'a'), (9, 'i'), (5, 'e');
+
+statement ok
+INSERT INTO t VALUES (2, 'b'), (12, 'l'), (4, 'd'), (8, 'h'), (10, 'j'), (6, 'f');
+
+query
+SELECT a, s FROM t ORDER BY a LIMIT 3 OFFSET 5;
+----
+6 'f'
+7 'seven, long enough to be out of line'
+8 'h'
+
+query
+SELECT a FROM t ORDER BY a DESC LIMIT 2 OFFSET 4;
+----
+8
+7
+
+# The clauses may come in either order.
+query
+SELECT a FROM t ORDER BY a OFFSET 4 LIMIT 2;
+----
+5
+6
+
+# The range spans several vectors.
+query
+SELECT a FROM t ORDER BY a LIMIT 7 OFFSET 3;
+----
+4
+5
+6
+7
+8
+9
+10
+
+# OFFSET 0 skips nothing; the end of the table cuts the range; an offset at or past it leaves nothing.
+query
+SELECT a FROM t ORDER BY a LIMIT 2 OFFSET 0;
+----
+1
+2
+
+query
+SELECT a FROM t ORDER BY a LIMIT 5 OFFSET 10;
+----
+11
+12
+
+query
+SELECT a FROM t ORDER BY a LIMIT 5 OFFSET 12;
+----
+
+query
+SELECT a FROM t ORDER BY a LIMIT 5 OFFSET 1000;
+----
+
+query
+SELECT a FROM t ORDER BY a LIMIT 0 OFFSET 3;
+----
+
+# OFFSET without LIMIT: a full sort, then everything past the skipped rows.
+query
+SELECT a FROM t ORDER BY a OFFSET 9;
+----
+10
+11
+12
+
+query
+SELECT a FROM t ORDER BY a OFFSET 12;
+----
+
+# Without ORDER BY which rows are skipped is arbitrary, but not how many.
+query
+SELECT COUNT(*) FROM (SELECT a FROM t LIMIT 5 OFFSET 4) AS x;
+----
+5
+
+query
+SELECT COUNT(*) FROM (SELECT a FROM t LIMIT 100 OFFSET 5) AS x;
+----
+7
+
+query
+SELECT COUNT(*) FROM (SELECT a FROM t OFFSET 5) AS x;
+----
+7
+
+# An aggregate above an ordered range sees exactly that range.
+query
+SELECT SUM(a), COUNT(*) FROM (SELECT a FROM t ORDER BY a OFFSET 9) AS x;
+----
+33 3
+
+query
+SELECT SUM(a), COUNT(*) FROM (SELECT a FROM t ORDER BY a LIMIT 2 OFFSET 9) AS x;
+----
+21 2
+
+# Over a GROUP BY, with a tie-breaker (the ClickBench shape).
+query
+SELECT g, COUNT(*) AS c FROM (SELECT a / 4 AS g FROM t) AS x GROUP BY g ORDER BY c DESC, g LIMIT 2 OFFSET 1;
+----
+2 4
+0 3
+
+query
+SELECT DISTINCT a / 4 AS g FROM t ORDER BY g LIMIT 2 OFFSET 2;
+----
+2
+3
+
+# In uncorrelated subqueries: the second largest value, IN, and EXISTS past the end.
+query
+SELECT a FROM t WHERE a = (SELECT a FROM t ORDER BY a DESC LIMIT 1 OFFSET 1);
+----
+11
+
+query
+SELECT a FROM t WHERE a IN (SELECT a FROM t ORDER BY a LIMIT 2 OFFSET 6) ORDER BY a;
+----
+7
+8
+
+query
+SELECT a FROM t WHERE EXISTS (SELECT a FROM t OFFSET 12);
+----
+
+query
+SELECT COUNT(*) FROM t WHERE EXISTS (SELECT a FROM t OFFSET 11);
+----
+12
+
+# NULL keys count as rows to skip: first in DESC, last in ASC.
+statement ok
+INSERT INTO t VALUES (NULL, 'n');
+
+query
+SELECT a FROM t ORDER BY a DESC LIMIT 2 OFFSET 1;
+----
+12
+11
+
+query
+SELECT a FROM t ORDER BY a LIMIT 2 OFFSET 11;
+----
+12
+NULL

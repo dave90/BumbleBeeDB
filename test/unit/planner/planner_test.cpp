@@ -140,6 +140,23 @@ TEST(PlannerTest, PlanAggregateOverExpression) {
   EXPECT_EQ(dynamic_cast<const ProjectionPlanNode &>(*plan).GetExpressions()[0]->ToString(), "(#0.0+#0.1)");
 }
 
+TEST(PlannerTest, PlanLimitOffset) {
+  auto catalog = MakeTestCatalog();
+  auto plan = TryPlan(*catalog, "SELECT * FROM y LIMIT 10 OFFSET 5");
+  ASSERT_EQ(plan->GetType(), PlanType::Limit);
+  EXPECT_EQ(dynamic_cast<const LimitPlanNode &>(*plan).GetLimit(), 10U);
+  EXPECT_EQ(dynamic_cast<const LimitPlanNode &>(*plan).GetOffset(), 5U);
+
+  plan = TryPlan(*catalog, "SELECT * FROM y OFFSET 5");
+  ASSERT_EQ(plan->GetType(), PlanType::Limit);
+  EXPECT_FALSE(dynamic_cast<const LimitPlanNode &>(*plan).GetLimit().has_value());
+  EXPECT_EQ(dynamic_cast<const LimitPlanNode &>(*plan).GetOffset(), 5U);
+
+  EXPECT_NE(TryPlan(*catalog, "SELECT * FROM y OFFSET 0")->GetType(), PlanType::Limit) << "nothing to skip";
+  EXPECT_THROW(TryPlan(*catalog, "SELECT * FROM y LIMIT 1 OFFSET -1"), Exception);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT * FROM y LIMIT -1"), Exception);
+}
+
 TEST(PlannerTest, PlanOrderByLimit) {
   auto catalog = MakeTestCatalog();
   auto plan = TryPlan(*catalog, "SELECT * FROM y ORDER BY x LIMIT 10");
