@@ -81,6 +81,9 @@ def write_olap_setup(tpch_tables: list[str], hits: bool) -> None:
     if hits:
         bb.append(f"CREATE TABLE hits () WITH (format='parquet', location='{loc('clickbench', 'hits')}');")
         duck.append(f"CREATE VIEW hits AS SELECT * FROM '{loc('clickbench', 'hits', 'hits.parquet')}';")
+        # DuckDB's own to_timestamp returns a TIMESTAMP WITH TIME ZONE, printed in the local zone;
+        # BumbleBeeDB's is a plain UTC TIMESTAMP. Same function on both sides, comparable output.
+        duck.append("CREATE MACRO to_timestamp(s) AS make_timestamp(s * 1000000);")
     for table in tpch_tables:
         bb.append(f"CREATE TABLE {table} () WITH (format='parquet', location='{loc('tpch', table)}');")
         duck.append(f"CREATE VIEW {table} AS SELECT * FROM '{loc('tpch', table, f'{table}.parquet')}';")
