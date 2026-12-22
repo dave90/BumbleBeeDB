@@ -1,31 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="938" viewBox="0 0 760 938" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
-<rect width="760" height="938" fill="#ffffff" rx="8"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="1040" viewBox="0 0 760 1040" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<rect width="760" height="1040" fill="#ffffff" rx="8"/>
 <text x="20" y="30" font-size="17" font-weight="600" fill="#191919">ClickBench: BumbleBeeDB vs DuckDB</text>
-<text x="20" y="50" font-size="12" fill="#666666">hits.parquet, ~100M rows · best wall time per query · geomean 1.35</text>
+<text x="20" y="50" font-size="12" fill="#666666">hits.parquet, ~100M rows · best wall time per query · geomean 1.35 (without q38, q40, q41, timed later)</text>
 <rect x="20" y="64" width="12" height="12" fill="#257de0" rx="2"/><text x="38" y="74" font-size="12" fill="#191919">DuckDB</text>
 <rect x="110" y="64" width="12" height="12" fill="#f47230" rx="2"/><text x="128" y="74" font-size="12" fill="#191919">BumbleBeeDB</text>
 <text x="740" y="74" font-size="11" fill="#666666" text-anchor="end">ratio</text>
-<line x1="110.0" x2="110.0" y1="88" y2="874" stroke="#e7e7e7"/>
-<text x="110.0" y="890" font-size="11" fill="#666666" text-anchor="middle">0.01 s</text>
-<line x1="166.2" x2="166.2" y1="88" y2="874" stroke="#e7e7e7"/>
-<text x="166.2" y="890" font-size="11" fill="#666666" text-anchor="middle">0.02 s</text>
-<line x1="240.5" x2="240.5" y1="88" y2="874" stroke="#e7e7e7"/>
-<text x="240.5" y="890" font-size="11" fill="#666666" text-anchor="middle">0.05 s</text>
-<line x1="296.7" x2="296.7" y1="88" y2="874" stroke="#e7e7e7"/>
-<text x="296.7" y="890" font-size="11" fill="#666666" text-anchor="middle">0.1 s</text>
-<line x1="352.9" x2="352.9" y1="88" y2="874" stroke="#e7e7e7"/>
-<text x="352.9" y="890" font-size="11" fill="#666666" text-anchor="middle">0.2 s</text>
-<line x1="427.1" x2="427.1" y1="88" y2="874" stroke="#e7e7e7"/>
-<text x="427.1" y="890" font-size="11" fill="#666666" text-anchor="middle">0.5 s</text>
-<line x1="483.3" x2="483.3" y1="88" y2="874" stroke="#e7e7e7"/>
-<text x="483.3" y="890" font-size="11" fill="#666666" text-anchor="middle">1 s</text>
-<line x1="539.5" x2="539.5" y1="88" y2="874" stroke="#e7e7e7"/>
-<text x="539.5" y="890" font-size="11" fill="#666666" text-anchor="middle">2 s</text>
-<line x1="613.8" x2="613.8" y1="88" y2="874" stroke="#e7e7e7"/>
-<text x="613.8" y="890" font-size="11" fill="#666666" text-anchor="middle">5 s</text>
-<line x1="670.0" x2="670.0" y1="88" y2="874" stroke="#e7e7e7"/>
-<text x="670.0" y="890" font-size="11" fill="#666666" text-anchor="middle">10 s</text>
-<text x="390.0" y="908" font-size="11" fill="#666666" text-anchor="middle">time (s, log scale)</text>
+<line x1="110.0" x2="110.0" y1="88" y2="976" stroke="#e7e7e7"/>
+<text x="110.0" y="992" font-size="11" fill="#666666" text-anchor="middle">0.01 s</text>
+<line x1="166.2" x2="166.2" y1="88" y2="976" stroke="#e7e7e7"/>
+<text x="166.2" y="992" font-size="11" fill="#666666" text-anchor="middle">0.02 s</text>
+<line x1="240.5" x2="240.5" y1="88" y2="976" stroke="#e7e7e7"/>
+<text x="240.5" y="992" font-size="11" fill="#666666" text-anchor="middle">0.05 s</text>
+<line x1="296.7" x2="296.7" y1="88" y2="976" stroke="#e7e7e7"/>
+<text x="296.7" y="992" font-size="11" fill="#666666" text-anchor="middle">0.1 s</text>
+<line x1="352.9" x2="352.9" y1="88" y2="976" stroke="#e7e7e7"/>
+<text x="352.9" y="992" font-size="11" fill="#666666" text-anchor="middle">0.2 s</text>
+<line x1="427.1" x2="427.1" y1="88" y2="976" stroke="#e7e7e7"/>
+<text x="427.1" y="992" font-size="11" fill="#666666" text-anchor="middle">0.5 s</text>
+<line x1="483.3" x2="483.3" y1="88" y2="976" stroke="#e7e7e7"/>
+<text x="483.3" y="992" font-size="11" fill="#666666" text-anchor="middle">1 s</text>
+<line x1="539.5" x2="539.5" y1="88" y2="976" stroke="#e7e7e7"/>
+<text x="539.5" y="992" font-size="11" fill="#666666" text-anchor="middle">2 s</text>
+<line x1="613.8" x2="613.8" y1="88" y2="976" stroke="#e7e7e7"/>
+<text x="613.8" y="992" font-size="11" fill="#666666" text-anchor="middle">5 s</text>
+<line x1="670.0" x2="670.0" y1="88" y2="976" stroke="#e7e7e7"/>
+<text x="670.0" y="992" font-size="11" fill="#666666" text-anchor="middle">10 s</text>
+<text x="390.0" y="1010" font-size="11" fill="#666666" text-anchor="middle">time (s, log scale)</text>
 <text x="100" y="112.0" font-size="12" fill="#191919" text-anchor="end">q00</text>
 <path d="M110.0,97.0 H218.4 A4,4 0 0 1 222.4,101.0 V104.0 A4,4 0 0 1 218.4,108.0 H110.0 Z" fill="#257de0"><title>q00 DuckDB: 0.040 s</title></path>
 <path d="M110.0,110.0 H287.7 A4,4 0 0 1 291.7,114.0 V117.0 A4,4 0 0 1 287.7,121.0 H110.0 Z" fill="#f47230"><title>q00 BumbleBeeDB: 0.094 s</title></path>
@@ -118,6 +118,18 @@
 <path d="M110.0,845.0 H301.9 A4,4 0 0 1 305.9,849.0 V852.0 A4,4 0 0 1 301.9,856.0 H110.0 Z" fill="#257de0"><title>q37 DuckDB: 0.112 s</title></path>
 <path d="M110.0,858.0 H302.6 A4,4 0 0 1 306.6,862.0 V865.0 A4,4 0 0 1 302.6,869.0 H110.0 Z" fill="#f47230"><title>q37 BumbleBeeDB: 0.113 s</title></path>
 <text x="740" y="860.0" font-size="12" fill="#191919" text-anchor="end">1.01x</text>
-<line x1="110" x2="110" y1="88" y2="874" stroke="#9c9c9c"/>
-<text x="20" y="924" font-size="11" fill="#666666">Shorter bars are better; ratio = BumbleBeeDB ÷ DuckDB. q36 is left out: it fails on DuckDB.</text>
+<text x="100" y="894.0" font-size="12" fill="#191919" text-anchor="end">q38</text>
+<path d="M110.0,879.0 H256.5 A4,4 0 0 1 260.5,883.0 V886.0 A4,4 0 0 1 256.5,890.0 H110.0 Z" fill="#257de0"><title>q38 DuckDB: 0.064 s</title></path>
+<path d="M110.0,892.0 H252.6 A4,4 0 0 1 256.6,896.0 V899.0 A4,4 0 0 1 252.6,903.0 H110.0 Z" fill="#f47230"><title>q38 BumbleBeeDB: 0.061 s</title></path>
+<text x="740" y="894.0" font-size="12" fill="#191919" text-anchor="end">0.95x</text>
+<text x="100" y="928.0" font-size="12" fill="#191919" text-anchor="end">q40</text>
+<path d="M110.0,913.0 H239.6 A4,4 0 0 1 243.6,917.0 V920.0 A4,4 0 0 1 239.6,924.0 H110.0 Z" fill="#257de0"><title>q40 DuckDB: 0.052 s</title></path>
+<path d="M110.0,926.0 H220.4 A4,4 0 0 1 224.4,930.0 V933.0 A4,4 0 0 1 220.4,937.0 H110.0 Z" fill="#f47230"><title>q40 BumbleBeeDB: 0.041 s</title></path>
+<text x="740" y="928.0" font-size="12" fill="#191919" text-anchor="end">0.79x</text>
+<text x="100" y="962.0" font-size="12" fill="#191919" text-anchor="end">q41</text>
+<path d="M110.0,947.0 H241.2 A4,4 0 0 1 245.2,951.0 V954.0 A4,4 0 0 1 241.2,958.0 H110.0 Z" fill="#257de0"><title>q41 DuckDB: 0.053 s</title></path>
+<path d="M110.0,960.0 H224.2 A4,4 0 0 1 228.2,964.0 V967.0 A4,4 0 0 1 224.2,971.0 H110.0 Z" fill="#f47230"><title>q41 BumbleBeeDB: 0.043 s</title></path>
+<text x="740" y="962.0" font-size="12" fill="#191919" text-anchor="end">0.81x</text>
+<line x1="110" x2="110" y1="88" y2="976" stroke="#9c9c9c"/>
+<text x="20" y="1026" font-size="11" fill="#666666">Shorter bars are better; ratio = BumbleBeeDB ÷ DuckDB. q36 is left out: it fails on DuckDB.</text>
 </svg>
