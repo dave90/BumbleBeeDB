@@ -1,0 +1,87 @@
+# Three-valued logic: a comparison, LIKE or IN over a NULL is NULL, not false, and AND / OR combine it as
+# SQL says (issue #20). Expected values checked with DuckDB.
+
+statement ok
+CREATE TABLE t (id INT, v INT, s VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (1, NULL, NULL), (2, 7, 'ab'), (3, 3, 'x');
+
+query
+SELECT v > 5, v = 7, v <> 7, v < 5, v <= 7, v >= 7, v + 1 FROM t ORDER BY id;
+----
+NULL NULL NULL NULL NULL NULL NULL
+true true false false true true 8
+false false true true true false 4
+
+query
+SELECT v = NULL, NULL = NULL, NULL < 1, s = 'x', s LIKE 'a%', s NOT LIKE 'a%', s LIKE NULL FROM t ORDER BY id;
+----
+NULL NULL NULL NULL NULL NULL NULL
+NULL NULL NULL false true false NULL
+NULL NULL NULL true false true NULL
+
+# IN: a match decides; without one, a NULL on either side makes it NULL.
+query
+SELECT v IN (7, 8), v NOT IN (7, 8), v IN (7, NULL), v NOT IN (7, NULL), v IN (id, 7), s IN ('x', NULL) FROM t ORDER BY id;
+----
+NULL NULL NULL NULL NULL NULL
+true false true false true NULL
+false true NULL NULL true true
+
+# AND is false when a side is, OR true when a side is; otherwise a NULL side makes them NULL.
+query
+SELECT v > 5 AND id = 1, v > 5 AND id = 2, v > 5 OR id = 1, v > 5 OR id = 2 FROM t ORDER BY id;
+----
+NULL false true NULL
+false true true true
+false false false false
+
+query
+SELECT (v > 5) IS NULL, (v > 5) IS NOT NULL, (v > 5) = (v > 6), CASE WHEN v > 5 THEN 'y' ELSE 'n' END FROM t ORDER BY id;
+----
+true false NULL 'n'
+false true true 'y'
+false true true 'n'
+
+# Aggregates skip it, and it is a group of its own.
+query
+SELECT COUNT(v > 5), COUNT(*) FROM t;
+----
+2 3
+
+query rowsort
+SELECT v > 5, COUNT(*) FROM t GROUP BY v > 5;
+----
+NULL 1
+false 1
+true 1
+
+# A filter keeps only what is true.
+query
+SELECT id FROM t WHERE v > 5 OR s LIKE 'b%';
+----
+2
+
+query rowsort
+SELECT id FROM t WHERE (v > 5) IS NULL OR v = 3;
+----
+1
+3
+
+query
+SELECT COUNT(*) FROM t WHERE NULL = NULL;
+----
+0
+
+# A stored one is a NULL boolean.
+statement ok
+CREATE TABLE b (x BOOLEAN);
+
+statement ok
+INSERT INTO b SELECT v > 5 FROM t;
+
+query
+SELECT COUNT(*), COUNT(x) FROM b;
+----
+3 2

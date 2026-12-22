@@ -218,8 +218,7 @@ Current limitations to keep in mind (several are pinned by tests in `test/e2e/sl
 - `FILTER`, `WITHIN GROUP`, `EXPORT_STATE` and `VARIADIC` on an aggregate are refused.
 - `GROUP BY` takes an expression, or the SELECT alias of one (a FROM column of that name wins, and is an
   error when ambiguous). `GROUP BY 1` groups by the constant, not by the first column. A key that mixes a
-  scalar subquery with columns cannot be selected, and a predicate key (`a > 1`) counts NULL rows as false
-  (issue #20).
+  scalar subquery with columns cannot be selected.
 - `NULLS FIRST/LAST` is parsed but **ignored**; the fixed convention is NULLs last in ASC, first
   in DESC.
 - `ORDER BY x LIMIT n [OFFSET m]` always collapses to TopN (`OptimizeSortLimitAsTopN`), whose heap

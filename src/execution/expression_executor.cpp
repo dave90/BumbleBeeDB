@@ -119,13 +119,27 @@ static void RunArithmetic(ArithmeticType t, Vector &left, Vector &right, Vector 
   throw NotImplementedException("ExpressionExecutor: unsupported arithmetic type");
 }
 
+/** @brief Make the rows of the flat `result` NULL where `operand` is NULL. */
+static void PropagateNulls(Vector &operand, idx_t count, Vector &result) {
+  VectorData data;
+  operand.Orrify(count, data);
+  if (data.validity_->AllValid()) {
+    return;
+  }
+  for (idx_t i = 0; i < count; i++) {
+    if (!data.validity_->RowIsValid(data.sel_->GetIndex(i))) {
+      result.SetInvalid(i);
+    }
+  }
+}
+
 /**
  * @brief Combine two boolean vectors with AND/OR into a fresh boolean vector.
  *
- * The AND/OR choice is hoisted out of the row loop so each variant is a tight, branchless pass the
- * compiler can auto-vectorize. When neither side carries a validity mask (the common case — NULLs are
- * folded to false by the comparisons that feed this) the loop is a pure bitwise combine over two
- * contiguous byte arrays; otherwise it falls back to a validity-aware per-row combine.
+ * SQL's three-valued logic: a side that decides alone (false for AND, true for OR) does so whatever
+ * the other is; otherwise a NULL on either side makes the result NULL. When neither side carries a
+ * validity mask (the common case) the loop is a pure bitwise combine over two contiguous byte arrays,
+ * with the AND/OR choice hoisted out so that the compiler can auto-vectorize it.
  */
 static auto RunLogic(LogicType t, Vector &left, Vector &right, idx_t count) -> Vector {
   left.Normalify(count);
@@ -150,14 +164,18 @@ static auto RunLogic(LogicType t, Vector &left, Vector &right, idx_t count) -> V
     return result;
   }
 
-  // Slow path: fold each side's validity into its truth value (a NULL reads as false).
-  if (t == LogicType::And) {
-    for (idx_t i = 0; i < count; i++) {
-      out[i] = static_cast<uint8_t>((left.RowIsValid(i) && ld[i] != 0) && (right.RowIsValid(i) && rd[i] != 0));
-    }
-  } else {
-    for (idx_t i = 0; i < count; i++) {
-      out[i] = static_cast<uint8_t>((left.RowIsValid(i) && ld[i] != 0) || (right.RowIsValid(i) && rd[i] != 0));
+  const bool decisive = t == LogicType::Or;  // the value that settles the result on its own
+  for (idx_t i = 0; i < count; i++) {
+    const bool left_valid = left.RowIsValid(i);
+    const bool right_valid = right.RowIsValid(i);
+    if ((left_valid && (ld[i] != 0) == decisive) || (right_valid && (rd[i] != 0) == decisive)) {
+      out[i] = static_cast<uint8_t>(decisive);
+    } else {
+      out[i] = static_cast<uint8_t>(!decisive);
+      if (!left_valid || !right_valid) {
+        out[i] = 0;
+        result.SetInvalid(i);
+      }
     }
   }
   return result;
@@ -322,7 +340,7 @@ struct PercentOnlyLike {
 
 /** @brief Evaluate `input [NOT] LIKE pattern` -> BOOLEAN. Reads both string operands through
  * Orrify so any encoding (flat, dictionary, constant, sequence) is handled by one loop; a NULL
- * operand yields false (never matches in a WHERE, mirroring how a NULL comparison selects nothing). */
+ * operand yields NULL. */
 static auto RunLike(bool negated, Vector &input, Vector &pattern, idx_t count) -> Vector {
   VectorData in;
   VectorData pat;
@@ -342,6 +360,7 @@ static auto RunLike(bool negated, Vector &input, Vector &pattern, idx_t count) -
       const auto irow = in.sel_->GetIndex(i);
       if (!in.validity_->RowIsValid(irow)) {
         out[i] = 0;
+        result.SetInvalid(i);
         continue;
       }
       const auto &s = in_strs[irow];
@@ -355,6 +374,7 @@ static auto RunLike(bool negated, Vector &input, Vector &pattern, idx_t count) -
     const auto prow = pat.sel_->GetIndex(i);
     if (!in.validity_->RowIsValid(irow) || !pat.validity_->RowIsValid(prow)) {
       out[i] = 0;
+      result.SetInvalid(i);
       continue;
     }
     const auto &s = in_strs[irow];
@@ -404,13 +424,14 @@ static auto ProbeSortedIn(bool negated, VectorData &tv, const uint8_t *bytes, id
   auto *out = FlatVector::GetData<uint8_t>(result);
   for (idx_t i = 0; i < count; i++) {
     const idx_t idx = tv.sel_->GetIndex(i);
-    if (!tv.validity_->RowIsValid(idx)) {
-      out[i] = 0;  // NULL on the tested side: NULL for both polarities, which folds to 0
+    const bool matched = tv.validity_->RowIsValid(idx) && std::binary_search(values, end, data[idx]);
+    if (!matched && (list_has_null || !tv.validity_->RowIsValid(idx))) {
+      // A non-match that involved a NULL is NULL for both polarities, not false.
+      out[i] = 0;
+      result.SetInvalid(i);
       continue;
     }
-    const bool matched = std::binary_search(values, end, data[idx]);
-    // A non-match against a list holding a NULL is NULL, not false — so NOT IN emits 0 there too.
-    out[i] = static_cast<uint8_t>(negated ? (!matched && !list_has_null) : matched);
+    out[i] = static_cast<uint8_t>(matched != negated);
   }
   return result;
 }
@@ -418,10 +439,8 @@ static auto ProbeSortedIn(bool negated, VectorData &tv, const uint8_t *bytes, id
 /**
  * @brief Evaluate `tested [NOT] IN (list...)` -> BOOLEAN, all operands already at a common type.
  *
- * SQL three-valued semantics folded to this engine's 0/1 convention: a match wins outright (IN=1,
- * NOT IN=0); a non-match that involved a NULL (the tested value or any list element) is NULL in
- * SQL, which folds to 0 for BOTH polarities — that is why NOT IN needs the `null_seen` tracking
- * and cannot be an outer NOT over the IN result.
+ * SQL three-valued semantics: a match wins outright (IN is true, NOT IN false); a non-match that
+ * involved a NULL (the tested value or any list element) is NULL for BOTH polarities.
  */
 static auto RunIn(bool negated, Vector &tested, std::vector<Vector> &list, idx_t count) -> Vector {
   VectorData tv;
@@ -450,13 +469,12 @@ static auto RunIn(bool negated, Vector &tested, std::vector<Vector> &list, idx_t
 
   Vector result{LogicalType(LogicalTypeId::BOOLEAN)};
   auto *out = FlatVector::GetData<uint8_t>(result);
-  if (negated) {
-    for (idx_t i = 0; i < count; i++) {
-      out[i] = static_cast<uint8_t>(matched[i] == 0 && null_seen[i] == 0);
-    }
-  } else {
-    for (idx_t i = 0; i < count; i++) {
-      out[i] = matched[i];
+  for (idx_t i = 0; i < count; i++) {
+    if (matched[i] == 0 && null_seen[i] != 0) {
+      out[i] = 0;
+      result.SetInvalid(i);
+    } else {
+      out[i] = static_cast<uint8_t>((matched[i] != 0) != negated);
     }
   }
   return result;
@@ -521,19 +539,25 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     return result;
   }
 
-  // Comparison: evaluate both sides at a common type, produce a boolean (0/1) vector.
+  // Comparison: evaluate both sides at a common type, produce a boolean vector, NULL where a side is.
   if (const auto *cmp = dynamic_cast<const ComparisonExpression *>(&expr)) {
     Vector left0 = Evaluate(*cmp->children_[0], input, count);
     Vector right0 = Evaluate(*cmp->children_[1], input, count);
     const LogicalType common = LogicalType::CommonType(left0.GetLogicalType(), right0.GetLogicalType());
     Vector left = CastIfNeeded(std::move(left0), common, count);
     Vector right = CastIfNeeded(std::move(right0), common, count);
+    if (common.GetTypeId() == LogicalTypeId::UNKNOWN) {
+      return Vector(Value::Null(LogicalType(LogicalTypeId::BOOLEAN)));  // two untyped NULLs
+    }
     SelectionVector true_sel(count == 0 ? 1 : count);
     idx_t true_count = RunCompare(cmp->comp_type_, left, right, nullptr, count, &true_sel);
-    return BoolVectorFromSelection(true_sel, true_count, count);
+    Vector result = BoolVectorFromSelection(true_sel, true_count, count);
+    PropagateNulls(left, count, result);
+    PropagateNulls(right, count, result);
+    return result;
   }
 
-  // Logic: both sides are boolean vectors; combine element-wise (NULLs already folded to 0/false).
+  // Logic: both sides are boolean vectors; combine element-wise.
   if (const auto *logic = dynamic_cast<const LogicExpression *>(&expr)) {
     Vector left = Evaluate(*logic->children_[0], input, count);
     Vector right = Evaluate(*logic->children_[1], input, count);
@@ -552,6 +576,9 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     LogicalType common = in->children_[0]->GetReturnType().GetType();
     for (size_t i = 1; i < in->children_.size(); i++) {
       common = LogicalType::CommonType(common, in->children_[i]->GetReturnType().GetType());
+    }
+    if (common.GetTypeId() == LogicalTypeId::UNKNOWN) {
+      return Vector(Value::Null(LogicalType(LogicalTypeId::BOOLEAN)));  // nothing but untyped NULLs
     }
     Vector tested = CastIfNeeded(Evaluate(*in->children_[0], input, count), common, count);
     // An all-constant integer list is prepared (and sorted) once, then answered by binary search:
@@ -877,6 +904,9 @@ auto ExpressionExecutor::SelectConjuncts(const std::vector<const ComparisonExpre
     Vector left0 = Evaluate(*cmp->children_[0], input, count);
     Vector right0 = Evaluate(*cmp->children_[1], input, count);
     const LogicalType common = LogicalType::CommonType(left0.GetLogicalType(), right0.GetLogicalType());
+    if (common.GetTypeId() == LogicalTypeId::UNKNOWN) {
+      return 0;  // two untyped NULLs: never true
+    }
     Vector left = CastIfNeeded(std::move(left0), common, count);
     Vector right = CastIfNeeded(std::move(right0), common, count);
     n = RunCompare(cmp->comp_type_, left, right, cur, n, next);
