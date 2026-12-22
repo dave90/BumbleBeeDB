@@ -47,9 +47,11 @@ inline auto ExternalSchemaMatches(const Schema &expected, const std::vector<std:
     // vector is allocated with the TABLE's declared width — if the two backings differ, the raw
     // payload is type-punned into the wrong-width buffer (garbage values; a heap overflow once a
     // full chunk of wider values lands in a narrower vector). Requiring the same physical backing
-    // makes that fail loudly here instead.
+    // makes that fail loudly here instead. The scale must match too: the payload is the unscaled
+    // integer, so another scale would read every value wrong by a power of ten.
     if (col.GetType().GetTypeId() == LogicalTypeId::DECIMAL &&
-        col.GetType().GetPhysicalType() != file_types[i].GetPhysicalType()) {
+        (col.GetType().GetPhysicalType() != file_types[i].GetPhysicalType() ||
+         col.GetType().GetDecimalData().scale_ != file_types[i].GetDecimalData().scale_)) {
       return false;
     }
   }

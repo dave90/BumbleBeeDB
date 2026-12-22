@@ -175,6 +175,17 @@ auto ParquetReader::DeriveLogicalType(const format::SchemaElement &s_ele) -> Log
   }
 }
 
+auto ParquetReader::ResolveLogicalType(const format::SchemaElement &s_ele, idx_t file_idx) -> LogicalType {
+  if (file_idx < expected_types_.size() && s_ele.type == Type::INT32 && s_ele.__isset.converted_type) {
+    const auto expected = expected_types_[file_idx].GetTypeId();
+    if ((s_ele.converted_type == ConvertedType::INT_8 && expected == LogicalTypeId::TINYINT) ||
+        (s_ele.converted_type == ConvertedType::INT_16 && expected == LogicalTypeId::SMALLINT)) {
+      return LogicalType(expected);
+    }
+  }
+  return DeriveLogicalType(s_ele);
+}
+
 auto ParquetReader::CreateReaderRecursive(const format::FileMetaData *file_meta_data, idx_t depth, idx_t max_define,
                                           idx_t max_repeat, idx_t &next_schema_idx, idx_t &next_file_idx)
     -> std::unique_ptr<ColumnReader> {
@@ -228,7 +239,8 @@ auto ParquetReader::CreateReaderRecursive(const format::FileMetaData *file_meta_
                                                 std::move(child_types));
   }
   // Leaf node.
-  return ColumnReader::CreateReader(*this, DeriveLogicalType(s_ele), s_ele, next_file_idx++, max_define, max_repeat);
+  auto type = ResolveLogicalType(s_ele, next_file_idx);
+  return ColumnReader::CreateReader(*this, type, s_ele, next_file_idx++, max_define, max_repeat);
 }
 
 auto ParquetReader::CreateReader(const format::FileMetaData *file_meta_data) -> std::unique_ptr<ColumnReader> {
@@ -268,8 +280,8 @@ void ParquetReader::InitializeSchema() {
   BUMBLEBEE_ASSERT(!return_types_.empty(), "parquet invariant violated");
 }
 
-ParquetReader::ParquetReader(Allocator &allocator, std::string file_name)
-    : allocator_(allocator), file_name_(std::move(file_name)) {
+ParquetReader::ParquetReader(Allocator &allocator, std::string file_name, std::vector<LogicalType> expected_types)
+    : allocator_(allocator), file_name_(std::move(file_name)), expected_types_(std::move(expected_types)) {
   file_handle_ = ParquetFileHandle::OpenForRead(file_name_);
   metadata_ = LoadMetadata(allocator_, *file_handle_);
   InitializeSchema();

@@ -31,7 +31,7 @@ static auto OpenFiles(const ParquetTable &table, const ParquetManifest &manifest
   snapshot->readers_.reserve(manifest.entries_.size());
   for (const auto &entry : manifest.entries_) {
     auto file_path = (std::filesystem::path(table.GetPath()) / entry.file_name_).string();
-    auto reader = std::make_unique<ParquetReader>(GlobalParquetAllocator(), file_path);
+    auto reader = std::make_unique<ParquetReader>(GlobalParquetAllocator(), file_path, table.GetSchema()->GetTypes());
     // Guard against externally replaced files: the footer must still match the catalog schema.
     if (!ExternalSchemaMatches(*table.GetSchema(), reader->names_, reader->return_types_)) {
       throw ExecutionException(fmt::format("external table '{}': parquet file '{}' no longer matches the table schema",

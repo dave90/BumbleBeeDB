@@ -89,8 +89,11 @@ class ParquetReader {
    *
    * @param allocator Allocator for page/dictionary buffers.
    * @param file_name Path of the parquet file.
+   * @param expected_types Declared column types of the table reading the file, by position (optional).
+   * A column the file annotates as INT_8 / INT_16 is derived as INTEGER; when the table declares it
+   * TINYINT / SMALLINT, it is decoded as that instead.
    */
-  ParquetReader(Allocator &allocator, std::string file_name);
+  ParquetReader(Allocator &allocator, std::string file_name, std::vector<LogicalType> expected_types = {});
   ~ParquetReader();
 
   Allocator &allocator_;
@@ -130,7 +133,11 @@ class ParquetReader {
   void PrepareRowGroupBuffer(ParquetReaderScanState &state, idx_t out_col_idx);
   auto DeriveLogicalType(const format::SchemaElement &s_ele) -> LogicalType;
 
+  /** @brief The type to decode leaf column `file_idx` as: the derived one, narrowed to the declared one. */
+  auto ResolveLogicalType(const format::SchemaElement &s_ele, idx_t file_idx) -> LogicalType;
+
   std::unique_ptr<ParquetFileHandle> file_handle_;
+  std::vector<LogicalType> expected_types_;
 };
 
 using parquet_reader_ptr_t = std::unique_ptr<ParquetReader>;

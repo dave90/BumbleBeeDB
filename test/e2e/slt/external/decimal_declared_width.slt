@@ -14,6 +14,10 @@ CREATE TABLE d (value DECIMAL(18,2)) WITH (format='parquet', location='${TMPDIR}
 statement error
 CREATE TABLE d (value DECIMAL(4,2)) WITH (format='parquet', location='${TMPDIR}');
 
+# Another scale would read every value wrong by a power of ten.
+statement error
+CREATE TABLE d (value DECIMAL(9,3)) WITH (format='parquet', location='${TMPDIR}');
+
 # The matching backing works (the file derives as DECIMAL(9,2)).
 statement ok
 CREATE TABLE d (value DECIMAL(9,2)) WITH (format='parquet', location='${TMPDIR}');

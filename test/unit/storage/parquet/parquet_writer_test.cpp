@@ -269,6 +269,56 @@ TEST_F(ParquetWriterTest, AllTypesAllCodecsRoundTrip) {
   }
 }
 
+// DATE and DECIMAL read back as the type they were written as, not as TIMESTAMP and DOUBLE (issue #19).
+// The narrow integers do so for a reader that expects them, and are INTEGER to any other.
+TEST_F(ParquetWriterTest, WrittenTypeIsDerivedBack) {
+  auto out_path = GetOutputPath("out_written_types.parquet");
+  std::vector<LogicalType> types = {LogicalType(LogicalTypeId::DATE),     LogicalType::Decimal(4, 2),
+                                    LogicalType::Decimal(9, 2),           LogicalType::Decimal(18, 4),
+                                    LogicalType(LogicalTypeId::TINYINT),  LogicalType(LogicalTypeId::SMALLINT),
+                                    LogicalType(LogicalTypeId::TIMESTAMP)};
+  DataChunk chunk;
+  chunk.Initialize(types);
+  chunk.SetCardinality(2);
+  FlatVector::GetData<date_t>(chunk.data_[0])[0] = -1;
+  FlatVector::GetData<int16_t>(chunk.data_[1])[0] = -1234;
+  FlatVector::GetData<int32_t>(chunk.data_[2])[0] = -123456789;
+  FlatVector::GetData<int64_t>(chunk.data_[3])[0] = 123456789012345678;
+  FlatVector::GetData<int8_t>(chunk.data_[4])[0] = -7;
+  FlatVector::GetData<int16_t>(chunk.data_[5])[0] = -300;
+  FlatVector::GetData<timestamp_t>(chunk.data_[6])[0] = 1000000;
+  for (idx_t c = 0; c < types.size(); c++) {
+    chunk.SetValue(c, 1, Value::Null());
+  }
+  ChunkCollection collection;
+  collection.Append(chunk);
+  ParquetWriter writer(out_path, types, {"a", "b", "c", "d", "e", "f", "g"}, format::CompressionCodec::SNAPPY);
+  writer.Flush(collection);
+  writer.Finalize();
+
+  std::vector<LogicalType> inferred;
+  auto out = ReadFile(out_path, inferred);
+  auto expected_inferred = types;
+  expected_inferred[4] = LogicalType(LogicalTypeId::INTEGER);
+  expected_inferred[5] = LogicalType(LogicalTypeId::INTEGER);
+  EXPECT_EQ(inferred, expected_inferred);
+  EXPECT_EQ(ParquetReader(allocator_, out_path, types).return_types_, types);
+
+  ASSERT_EQ(out.size(), 1U);
+  auto &c = *out[0];
+  ASSERT_EQ(c.GetSize(), 2U);
+  EXPECT_EQ(FlatVector::GetData<date_t>(c.data_[0])[0], -1);
+  EXPECT_EQ(FlatVector::GetData<int16_t>(c.data_[1])[0], -1234);
+  EXPECT_EQ(FlatVector::GetData<int32_t>(c.data_[2])[0], -123456789);
+  EXPECT_EQ(FlatVector::GetData<int64_t>(c.data_[3])[0], 123456789012345678);
+  EXPECT_EQ(FlatVector::GetData<int32_t>(c.data_[4])[0], -7);
+  EXPECT_EQ(FlatVector::GetData<int32_t>(c.data_[5])[0], -300);
+  EXPECT_EQ(FlatVector::GetData<timestamp_t>(c.data_[6])[0], 1000000);
+  for (idx_t col = 0; col < types.size(); col++) {
+    EXPECT_TRUE(c.GetValue(col, 1).IsNull()) << "col " << col;
+  }
+}
+
 // Each Flush() emits one row group; the reader concatenates them in order.
 TEST_F(ParquetWriterTest, MultipleRowGroups) {
   auto out_path = GetOutputPath("out_row_groups.parquet");

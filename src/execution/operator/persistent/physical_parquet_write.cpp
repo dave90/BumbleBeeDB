@@ -217,7 +217,7 @@ static void RewriteTouchedFiles(ClientContext &context, table_oid_t table_oid,
 
     // Stream the old file through the transform into a fresh part file.
     auto file_path = (fs::path(dir) / entry.file_name_).string();
-    ParquetReader reader(GlobalParquetAllocator(), file_path);
+    ParquetReader reader(GlobalParquetAllocator(), file_path, schema.GetTypes());
     std::vector<idx_t> column_ids;
     for (idx_t c = 0; c < schema.GetColumnCount(); c++) {
       column_ids.push_back(c);
