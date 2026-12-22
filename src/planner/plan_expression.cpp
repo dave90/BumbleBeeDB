@@ -213,9 +213,8 @@ auto Planner::PlanExpression(const BoundExpression &expr, const std::vector<Abst
     for (uint32_t i = 0; i < keys.size(); i++) {
       if (SameExpression(expr, *keys[i])) {
         // The aggregation emits its keys first, in GROUP BY order.
-        return std::make_tuple(
-            expr.type_ == ExpressionType::COLUMN_REF ? expr.ToString() : std::string(UNNAMED_COLUMN),
-            std::make_shared<ColumnValueExpression>(0, i, children[0]->OutputSchema().GetColumn(i)));
+        return std::make_tuple(expr.type_ == ExpressionType::COLUMN_REF ? expr.ToString() : std::string(UNNAMED_COLUMN),
+                               std::make_shared<ColumnValueExpression>(0, i, children[0]->OutputSchema().GetColumn(i)));
       }
     }
   }

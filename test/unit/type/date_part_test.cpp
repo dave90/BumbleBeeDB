@@ -48,8 +48,8 @@ TEST(DatePartTest, IsoWeekBelongsToTheYearOfItsThursday) {
 }
 
 TEST(DatePartTest, DayOfWeekBeforeAndAfterTheEpoch) {
-  EXPECT_EQ(ExtractFromDate(DatePart::DayOfWeek, Day(1970, 1, 1)), 4);      // Thursday
-  EXPECT_EQ(ExtractFromDate(DatePart::DayOfWeek, Day(1969, 12, 28)), 0);    // Sunday
+  EXPECT_EQ(ExtractFromDate(DatePart::DayOfWeek, Day(1970, 1, 1)), 4);    // Thursday
+  EXPECT_EQ(ExtractFromDate(DatePart::DayOfWeek, Day(1969, 12, 28)), 0);  // Sunday
   EXPECT_EQ(ExtractFromDate(DatePart::IsoDayOfWeek, Day(1969, 12, 28)), 7);
   EXPECT_EQ(ExtractFromDate(DatePart::IsoDayOfWeek, Day(1969, 12, 29)), 1);  // Monday
 }

@@ -124,8 +124,8 @@ TEST(PlannerTest, PlanAggregation) {
 TEST(PlannerTest, GroupedExpressionReadsTheKeyColumn) {
   auto catalog = MakeTestCatalog();
   // Spelled out or through the alias, the key is computed once, below the aggregation.
-  for (const auto *query : {"SELECT (z + 1) * 2, count(*) FROM y GROUP BY z + 1",
-                            "SELECT z + 1 AS k, count(*) FROM y GROUP BY k"}) {
+  for (const auto *query :
+       {"SELECT (z + 1) * 2, count(*) FROM y GROUP BY z + 1", "SELECT z + 1 AS k, count(*) FROM y GROUP BY k"}) {
     auto plan = TryPlan(*catalog, query);
     const auto agg = FindPlanNode(plan, PlanType::Aggregation);
     ASSERT_NE(agg, nullptr);
