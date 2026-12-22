@@ -117,6 +117,11 @@
       "timeout": 300
     },
     {
+      "test": "clickbench_q28",
+      "file": "clickbench/q28.sql",
+      "timeout": 300
+    },
+    {
       "test": "clickbench_q29",
       "file": "clickbench/q29.sql",
       "timeout": 300
