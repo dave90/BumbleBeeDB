@@ -89,6 +89,25 @@ SELECT COUNT(*) AS c, a AS b FROM t WHERE a = 1 GROUP BY b, a ORDER BY c;
 1 1
 1 1
 
+# An ambiguous column is an error, not a fallback to the alias.
+statement error
+SELECT x.a + 1 AS a, COUNT(*) FROM t x, t y WHERE x.a = y.a GROUP BY a;
+
+statement error
+SELECT x.a AS a, COUNT(*) FROM t x, t y WHERE x.a = y.a GROUP BY a;
+
+# An alias also wins over a column of the enclosing query.
+query
+SELECT k FROM (SELECT 40 AS k) AS o WHERE k > (SELECT MAX(c) FROM (SELECT b / 10 AS k, COUNT(*) AS c FROM t GROUP BY k) AS q);
+----
+40
+
+# An untyped NULL is a single group.
+query
+SELECT NULL AS n, COUNT(*) FROM t GROUP BY n;
+----
+NULL 10
+
 # A column that is not a key has no value per group, even when a key is computed from it.
 statement error
 SELECT b, COUNT(*) FROM t GROUP BY b / 10;

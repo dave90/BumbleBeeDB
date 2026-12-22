@@ -26,7 +26,8 @@ namespace bumblebee {
  * `date_trunc('<unit>', arg)`: the start of the `unit` that `arg` falls in.
  *
  * A TIMESTAMP stays a TIMESTAMP. A DATE stays a DATE for a unit of a day or longer, and becomes a
- * TIMESTAMP (midnight) for a shorter one.
+ * TIMESTAMP (midnight) for a shorter one. (DuckDB also turns a TIMESTAMP into a DATE for a unit of a
+ * day or longer; here the result keeps the argument's type.)
  */
 class DateTruncExpression : public AbstractExpression {
  public:

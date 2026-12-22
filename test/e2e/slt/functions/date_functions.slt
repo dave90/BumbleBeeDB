@@ -1,4 +1,5 @@
-# extract / date_part, date_trunc and to_timestamp. Expected values are DuckDB's (in UTC).
+# extract / date_part, date_trunc and to_timestamp. Expected values are DuckDB's (in UTC), except that
+# date_trunc keeps a TIMESTAMP a TIMESTAMP where DuckDB returns a DATE (day and longer units).
 
 statement ok
 CREATE TABLE e(k INT, secs BIGINT, ts TIMESTAMP, d DATE);
@@ -125,6 +126,12 @@ query
 SELECT to_timestamp(NULL), extract(minute FROM NULL), date_trunc('day', NULL);
 ----
 NULL NULL NULL
+
+# The first representable second.
+query
+SELECT extract(hour FROM to_timestamp(-9223372036854)), extract(second FROM to_timestamp(-9223372036854));
+----
+19 6
 
 # Out of the TIMESTAMP range.
 statement error

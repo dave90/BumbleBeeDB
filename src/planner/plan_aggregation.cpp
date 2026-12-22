@@ -92,6 +92,10 @@ auto Planner::PlanSelectAgg(const SelectStatement &statement, const std::vector<
   std::vector<std::string> output_col_names;
   for (const auto &expr : statement.group_by_) {
     auto [col_name, abstract_expr] = PlanExpression(*expr, {child});
+    if (abstract_expr->GetReturnType().GetType().GetTypeId() == LogicalTypeId::UNKNOWN) {
+      // The hash table needs a physical type; an untyped NULL is one group whatever the type.
+      abstract_expr = std::make_shared<ConstantValueExpression>(Value::Null(LogicalType(LogicalTypeId::INTEGER)));
+    }
     group_by_exprs.emplace_back(std::move(abstract_expr));
     output_col_names.emplace_back(std::move(col_name));
   }

@@ -34,6 +34,7 @@ TEST(DatePartTest, ParsesSpellings) {
   EXPECT_EQ(TryParseDatePart("m"), DatePart::Minute);
   EXPECT_EQ(TryParseDatePart("mon"), DatePart::Month);
   EXPECT_EQ(TryParseDatePart("doy"), DatePart::DayOfYear);
+  EXPECT_EQ(TryParseDatePart("weekday"), DatePart::DayOfWeek);
   EXPECT_FALSE(TryParseDatePart("fortnight").has_value());
   EXPECT_FALSE(TryParseDatePart("").has_value());
 }
@@ -83,6 +84,14 @@ TEST(DatePartTest, OutOfRangeThrows) {
   EXPECT_THROW(CheckedMidnight(std::numeric_limits<date_t>::max()), ExecutionException);
   EXPECT_THROW(TruncateDate(DatePart::Year, std::numeric_limits<date_t>::min()), ExecutionException);
   EXPECT_THROW(TruncateDate(DatePart::Week, std::numeric_limits<date_t>::min()), ExecutionException);
+}
+
+TEST(DatePartTest, TimeOfDayAtTheEndsOfTheRange) {
+  constexpr auto min = std::numeric_limits<timestamp_t>::min();
+  constexpr auto max = std::numeric_limits<timestamp_t>::max();
+  EXPECT_EQ(Timestamp::GetTime(min), 71945224192);  // 19:59:05.224192
+  EXPECT_EQ(Timestamp::GetTime(max), 14454775807);  // 04:00:54.775807
+  EXPECT_EQ(Timestamp::GetTime(-1), Timestamp::MICROS_PER_DAY - 1);
 }
 
 TEST(DatePartTest, WeekdayOfTheExtremeDates) {

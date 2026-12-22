@@ -808,55 +808,54 @@ auto Binder::BindWhere(duckdb_libpgquery::PGNode *root) -> std::unique_ptr<Bound
   return BindExpression(root);
 }
 
+/** @brief The lowercased name of `node` when it is a bare, unqualified column name; else nullopt. */
+static auto BareColumnName(duckdb_libpgquery::PGNode *node) -> std::optional<std::string> {
+  if (node->type != duckdb_libpgquery::T_PGColumnRef) {
+    return std::nullopt;
+  }
+  auto *fields = reinterpret_cast<duckdb_libpgquery::PGColumnRef *>(node)->fields;
+  auto *head_node = static_cast<duckdb_libpgquery::PGNode *>(fields->head->data.ptr_value);
+  if (fields->length != 1 || head_node->type != duckdb_libpgquery::T_PGString) {
+    return std::nullopt;
+  }
+  return StringUtil::Lower(reinterpret_cast<duckdb_libpgquery::PGValue *>(head_node)->val.str);
+}
+
 auto Binder::BindGroupBy(duckdb_libpgquery::PGList *list, duckdb_libpgquery::PGList *select_targets)
     -> std::vector<std::unique_ptr<BoundExpression>> {
   std::vector<std::unique_ptr<BoundExpression>> exprs;
   for (auto node = list->head; node != nullptr; node = node->next) {
     auto *pg_node = static_cast<duckdb_libpgquery::PGNode *>(node->data.ptr_value);
-    try {
-      auto bound = BindExpression(pg_node);
-      // `GROUP BY supplier_no` where supplier_no is `l_suppkey AS supplier_no`: this query's OWN
-      // columns win (hence BindExpression first), but a SELECT alias beats a column that only
-      // resolved through an ENCLOSING query's scope — grouping a subquery on an outer column is
-      // never what the alias-shaped query means (the TPC-H q15 view inside its scalar subquery).
-      if (bound->type_ == ExpressionType::OUTER_COLUMN_REF) {
-        if (auto resolved = ResolveGroupByAlias(select_targets, pg_node); resolved != nullptr) {
-          outer_refs_bound_--;  // the discarded outer ref must not mark the subquery correlated
-          exprs.emplace_back(std::move(resolved));
-          continue;
-        }
+    std::unique_ptr<BoundExpression> bound = nullptr;
+    // A bare name is looked up in this query's own FROM (where an ambiguous one is an error), then
+    // among the SELECT aliases, and only then in the enclosing queries: grouping a subquery on an
+    // outer column is never what the alias-shaped query means (the TPC-H q15 view inside its scalar
+    // subquery).
+    if (const auto name = BareColumnName(pg_node); name.has_value()) {
+      if (scope_ != nullptr && scope_->type_ != TableReferenceType::EMPTY) {
+        bound = ResolveColumnInternal(*scope_, {*name});
       }
-      exprs.emplace_back(std::move(bound));
-    } catch (const BinderException &) {
-      // No column of this or any enclosing query: a bare name may still be a SELECT alias.
-      // GROUP BY runs on the aggregation's INPUT, so the alias resolves to the UNDERLYING expression
-      // (not the projection output the way ORDER BY does).
-      auto resolved = ResolveGroupByAlias(select_targets, pg_node);
-      if (resolved == nullptr) {
-        throw;
+      if (bound == nullptr) {
+        bound = ResolveGroupByAlias(select_targets, *name);
       }
-      exprs.emplace_back(std::move(resolved));
     }
+    if (bound == nullptr) {
+      bound = BindExpression(pg_node);
+    }
+    exprs.emplace_back(std::move(bound));
   }
   return exprs;
 }
 
-auto Binder::ResolveGroupByAlias(duckdb_libpgquery::PGList *select_targets, duckdb_libpgquery::PGNode *node)
+auto Binder::ResolveGroupByAlias(duckdb_libpgquery::PGList *select_targets, const std::string &name)
     -> std::unique_ptr<BoundExpression> {
-  if (node->type != duckdb_libpgquery::T_PGColumnRef) {
-    return nullptr;
-  }
-  auto *column_ref = reinterpret_cast<duckdb_libpgquery::PGColumnRef *>(node);
-  auto *head_node = static_cast<duckdb_libpgquery::PGNode *>(column_ref->fields->head->data.ptr_value);
-  if (column_ref->fields->length != 1 || head_node->type != duckdb_libpgquery::T_PGString) {
-    return nullptr;  // only a bare, unqualified name can be an alias
-  }
-  const auto name = StringUtil::Lower(reinterpret_cast<duckdb_libpgquery::PGValue *>(head_node)->val.str);
   for (auto *cell = select_targets->head; cell != nullptr; cell = cell->next) {
     auto *target = reinterpret_cast<duckdb_libpgquery::PGResTarget *>(cell->data.ptr_value);
     if (target->name == nullptr || StringUtil::Lower(target->name) != name) {
       continue;
     }
+    // GROUP BY runs on the aggregation's INPUT, so the alias stands for the UNDERLYING expression
+    // (not the projection output the way ORDER BY does).
     auto bound = BindExpression(target->val);
     if (bound->HasAggregation()) {
       throw BinderException(fmt::format("GROUP BY {} names an aggregate, which is computed per group", name));

@@ -191,7 +191,8 @@ otherwise), EXPLAIN (incl. physical), VARCHAR/INT/BIGINT/DECIMAL/DATE/TIMESTAMP/
 `CAST(x AS T)` / `x::T` (strict: failed conversions error), string literals coercing into
 DATE/TIMESTAMP columns and predicates. Scalar functions: `lower`, `upper`, `length` (characters),
 `extract(part FROM x)` / `date_part`, `date_trunc` (the unit must be a string literal), `to_timestamp`
-(whole Unix seconds, UTC); parts and results follow DuckDB.
+(whole Unix seconds, UTC). Field values follow DuckDB, but `date_trunc` keeps a TIMESTAMP a TIMESTAMP
+(DuckDB returns a DATE from `day` up), `to_timestamp` has no time zone, and only truncation units are accepted.
 
 Current limitations to keep in mind (several are pinned by tests in `test/e2e/slt/unsupported/`):
 
@@ -199,8 +200,10 @@ Current limitations to keep in mind (several are pinned by tests in `test/e2e/sl
 - `ORDER BY` takes any column of the FROM clause, expression or aggregate; a key the SELECT list does
   not hold is sorted as a hidden projection column and dropped afterwards. With `SELECT DISTINCT` every
   key must come from the SELECT list. `ORDER BY 1` sorts by the constant, not by the first column.
-- `GROUP BY` takes any expression, or the SELECT alias of one (a FROM column of that name wins). `GROUP BY 1`
-  groups by the constant, not by the first column.
+- `GROUP BY` takes an expression, or the SELECT alias of one (a FROM column of that name wins, and is an
+  error when ambiguous). `GROUP BY 1` groups by the constant, not by the first column. A key that mixes a
+  scalar subquery with columns cannot be selected, and a predicate key (`a > 1`) counts NULL rows as false
+  (issue #20).
 - `NULLS FIRST/LAST` is parsed but **ignored**; the fixed convention is NULLs last in ASC, first
   in DESC.
 - `ORDER BY x LIMIT n [OFFSET m]` always collapses to TopN (`OptimizeSortLimitAsTopN`), whose heap
