@@ -63,12 +63,22 @@ static auto BumbleBeeTypeToParquetType(const LogicalType &type) -> Type::type {
       return Type::INT64;
     case LogicalTypeId::FLOAT:
       return Type::FLOAT;
-    case LogicalTypeId::DECIMAL:  // decimals are written as doubles for now
+    case LogicalTypeId::DECIMAL:
+      switch (type.GetPhysicalType()) {
+        case PhysicalType::SMALLINT:
+          // The reader takes an INT32 decimal for a 4-byte one; a 2-byte array keeps its own width.
+          return Type::FIXED_LEN_BYTE_ARRAY;
+        case PhysicalType::INTEGER:
+          return Type::INT32;
+        default:
+          return Type::INT64;
+      }
     case LogicalTypeId::DOUBLE:
       return Type::DOUBLE;
     case LogicalTypeId::STRING:
       return Type::BYTE_ARRAY;
     case LogicalTypeId::DATE:
+      return Type::INT32;
     case LogicalTypeId::TIMESTAMP:
       return Type::INT96;
     default:
@@ -80,6 +90,18 @@ static auto BumbleBeeTypeToConvertedType(const LogicalType &type, ConvertedType:
   switch (type.GetTypeId()) {
     case LogicalTypeId::STRING:
       result = ConvertedType::UTF8;
+      return true;
+    case LogicalTypeId::TINYINT:
+      result = ConvertedType::INT_8;
+      return true;
+    case LogicalTypeId::SMALLINT:
+      result = ConvertedType::INT_16;
+      return true;
+    case LogicalTypeId::DATE:
+      result = ConvertedType::DATE;
+      return true;
+    case LogicalTypeId::DECIMAL:
+      result = ConvertedType::DECIMAL;
       return true;
     default:
       return false;
@@ -223,6 +245,14 @@ ParquetWriter::ParquetWriter(std::string file_name, std::vector<LogicalType> typ
     schema_element.__isset.repetition_type = true;
     schema_element.name = column_names_[i];
     schema_element.__isset.converted_type = BumbleBeeTypeToConvertedType(sql_types_[i], schema_element.converted_type);
+    if (sql_types_[i].GetTypeId() == LogicalTypeId::DECIMAL) {
+      const auto &decimal = sql_types_[i].GetDecimalData();
+      schema_element.__set_precision(decimal.width_);
+      schema_element.__set_scale(decimal.scale_);
+      if (schema_element.type == Type::FIXED_LEN_BYTE_ARRAY) {
+        schema_element.__set_type_length(sizeof(int16_t));
+      }
+    }
   }
 }
 
@@ -328,27 +358,34 @@ static void WritePlainColumnPayload(const LogicalType &type, ChunkCollection &bu
       case LogicalTypeId::FLOAT:
         TemplatedWritePlain<float, float>(input_column, input.GetSize(), temp_writer);
         break;
-      case LogicalTypeId::DECIMAL: {
-        // Written as DOUBLE until FIXED_LEN_BYTE_ARRAY decimals are implemented.
-        Vector double_vec{LogicalType(LogicalTypeId::DOUBLE)};
-        VectorOperations::Cast(input_column, double_vec, input.GetSize());
-        TemplatedWritePlain<double, double>(double_vec, input.GetSize(), temp_writer);
+      case LogicalTypeId::DECIMAL:
+        // The unscaled integer is the payload; the footer carries precision and scale.
+        switch (type.GetPhysicalType()) {
+          case PhysicalType::SMALLINT: {
+            auto *ptr = FlatVector::GetData<int16_t>(input_column);
+            for (idx_t r = 0; r < input.GetSize(); r++) {
+              if (input_column.RowIsValid(r)) {  // NULL: no payload entry
+                const auto raw = static_cast<uint16_t>(ptr[r]);
+                temp_writer.Write<uint8_t>(static_cast<uint8_t>(raw >> 8));  // big-endian two's complement
+                temp_writer.Write<uint8_t>(static_cast<uint8_t>(raw & 0xFF));
+              }
+            }
+            break;
+          }
+          case PhysicalType::INTEGER:
+            TemplatedWritePlain<int32_t, int32_t>(input_column, input.GetSize(), temp_writer);
+            break;
+          default:
+            TemplatedWritePlain<int64_t, int64_t>(input_column, input.GetSize(), temp_writer);
+            break;
+        }
         break;
-      }
       case LogicalTypeId::DOUBLE:
         TemplatedWritePlain<double, double>(input_column, input.GetSize(), temp_writer);
         break;
-      case LogicalTypeId::DATE: {
-        auto *ptr = FlatVector::GetData<date_t>(input_column);
-        for (idx_t r = 0; r < input.GetSize(); r++) {
-          if (!input_column.RowIsValid(r)) {
-            continue;  // NULL: no payload entry
-          }
-          auto ts = Timestamp::FromDatetime(ptr[r]);
-          temp_writer.Write<Int96>(TimestampToImpalaTimestamp(ts));
-        }
+      case LogicalTypeId::DATE:  // days since the epoch, exactly a date_t
+        TemplatedWritePlain<date_t, int32_t>(input_column, input.GetSize(), temp_writer);
         break;
-      }
       case LogicalTypeId::TIMESTAMP: {
         auto *ptr = FlatVector::GetData<timestamp_t>(input_column);
         for (idx_t r = 0; r < input.GetSize(); r++) {

@@ -575,7 +575,7 @@ auto Connection::HandleCreateExternalTable(const CreateStatement &stmt) -> Query
   // collect row counts for the manifest.
   for (auto &entry : entries) {
     auto file_path = (fs::path(location) / entry.file_name_).string();
-    ParquetReader reader(allocator, file_path);
+    ParquetReader reader(allocator, file_path, schema.has_value() ? schema->GetTypes() : std::vector<LogicalType>{});
     if (!schema.has_value()) {
       // Inference: the first file defines the schema.
       std::vector<Column> columns;
