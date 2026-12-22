@@ -54,6 +54,16 @@
       "timeout": 300
     },
     {
+      "test": "clickbench_q15",
+      "file": "clickbench/q15.sql",
+      "timeout": 300
+    },
+    {
+      "test": "clickbench_q16",
+      "file": "clickbench/q16.sql",
+      "timeout": 300
+    },
+    {
       "test": "clickbench_q17",
       "file": "clickbench/q17.sql",
       "timeout": 300,
@@ -78,6 +88,12 @@
       "test": "clickbench_q23",
       "file": "clickbench/q23.sql",
       "timeout": 300
+    },
+    {
+      "test": "clickbench_q24",
+      "file": "clickbench/q24.sql",
+      "timeout": 300,
+      "note": "deviation from the official query: SearchPhrase tie-breaker added (rows tie on EventTime at the limit)"
     },
     {
       "test": "clickbench_q25",
