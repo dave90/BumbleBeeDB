@@ -62,6 +62,25 @@ SELECT SUM(a) EXPORT_STATE FROM t;
 statement error VARIADIC
 SELECT COUNT(VARIADIC a) FROM t;
 
+# On a scalar function they are errors too (issue #28).
+statement error only apply to aggregate functions
+SELECT lower(s) FILTER (WHERE a > 5) FROM t;
+
+statement error only apply to aggregate functions
+SELECT lower(DISTINCT s) FROM t;
+
+statement error only apply to aggregate functions
+SELECT lower(s ORDER BY a) FROM t;
+
+statement error only apply to aggregate functions
+SELECT a FROM t WHERE length(s) FILTER (WHERE a > 5) = 1;
+
+statement error window functions
+SELECT lower(s) OVER () FROM t;
+
+statement error VARIADIC
+SELECT lower(VARIADIC s) FROM t;
+
 # These two cannot change the result of an aggregate the engine has, so they are accepted.
 query
 SELECT SUM(a ORDER BY b), COUNT(DISTINCT a ORDER BY a), MIN(s IGNORE NULLS) FROM t;
