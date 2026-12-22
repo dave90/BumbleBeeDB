@@ -112,8 +112,10 @@ noise: each DML test runs once.
 
 ![ClickBench: BumbleBeeDB vs DuckDB time per query](images/clickbench.svg)
 
-27 of the 43 ClickBench queries are in the suite. q38, q40 and q41 were added and timed a day later
-(2026-12-22): they are in the chart but not in the mean. Two queries have no matching output:
+30 of the 43 ClickBench queries are in the suite. q15, q16, q24, q38, q40 and q41 were added and timed
+a day later (2026-12-22): they are in the chart but not in the mean. q24 adds a `SearchPhrase`
+tie-breaker to the official query, whose `LIMIT` cuts through rows with the same `EventTime`. Two
+queries have no matching output:
 
 * **q03**: `SUM(UserID)` overflows the 64-bit accumulator (DuckDB sums in 128 bits).
 * **q36**: `EventDate` is an integer (days since 1970) in the parquet file, and the query
