@@ -54,6 +54,17 @@ class PhysicalGraceHashJoin : public PhysicalOperator {
                         std::vector<AbstractExpressionRef> right_keys, JoinType join_type, idx_t left_column_count,
                         std::unique_ptr<PhysicalOperator> left, std::unique_ptr<PhysicalOperator> right);
 
+  /**
+   * @brief Narrow what the join spills and emits to the columns some ancestor reads.
+   *
+   * The spill is what an out-of-core join costs, so a column nobody reads must not be in it. The output
+   * keeps its width; the other columns are NULL. By default every column is live.
+   *
+   * @param build_live The live columns, as indexes into the build child's schema.
+   * @param probe_live The same for the probe child.
+   */
+  void SetLiveColumns(std::vector<idx_t> build_live, std::vector<idx_t> probe_live);
+
   /** @return True for a LEFT OUTER join (preserves the left/child-0 input). */
   auto IsLeftJoin() const -> bool { return join_type_ == JoinType::LEFT; }
   /** @return The child index whose rows are spilled to build partitions (left for INNER, right for LEFT). */
@@ -94,8 +105,12 @@ class PhysicalGraceHashJoin : public PhysicalOperator {
   JoinType join_type_;
   idx_t left_column_count_;
   std::vector<OrderModifiers> key_modifiers_;
-  SchemaRef build_schema_;  // the build child's output schema (what the build partitions store)
-  SchemaRef probe_schema_;  // the probe child's output schema (what the probe partitions store)
+  std::vector<idx_t> live_build_columns_;
+  std::vector<idx_t> live_probe_columns_;
+  /** What a build partition stores: the evaluated keys, then the live columns. */
+  SchemaRef build_schema_;
+  /** What a probe partition stores, the same way. */
+  SchemaRef probe_schema_;
 };
 
 }  // namespace bumblebee

@@ -1,0 +1,95 @@
+# The out-of-core join spills only its keys and the columns the query reads (issue #23). Whatever is read,
+# the result is the one of the in-memory join.
+# config: prefer_external=true
+
+statement ok
+CREATE TABLE a (id INT, x INT, s VARCHAR, d DECIMAL(9,2));
+
+statement ok
+CREATE TABLE b (aid BIGINT, y INT, t VARCHAR, u DOUBLE);
+
+statement ok
+INSERT INTO a SELECT 1, 10, 'one', CAST(1.5 AS DECIMAL(9,2));
+
+statement ok
+INSERT INTO a SELECT 2, 20, 'a string that is not inlined', CAST(2.5 AS DECIMAL(9,2));
+
+statement ok
+INSERT INTO a VALUES (3, NULL, NULL, NULL), (NULL, 40, 'null key', NULL), (5, 50, 'no match', NULL), (6, 60, 'six', NULL), (7, 70, 'seven', NULL);
+
+statement ok
+INSERT INTO b VALUES (1, 100, 'b1', 1.0), (1, 101, NULL, 1.5), (2, 200, 'another string that is not inlined', 2.0), (3, 300, 'b3', NULL), (NULL, 400, 'null', 4.0), (6, 600, 'b6', 6.0), (9, 900, 'b9', 9.0);
+
+# Columns of both sides, the keys (of different types) among them.
+query rowsort
+SELECT a.id, a.s, a.d, b.aid, b.t, b.u FROM a JOIN b ON a.id = b.aid;
+----
+1 'one' 1.50 1 'b1' 1
+1 'one' 1.50 1 NULL 1.5
+2 'a string that is not inlined' 2.50 2 'another string that is not inlined' 2
+3 NULL NULL 3 'b3' NULL
+6 'six' NULL 6 'b6' 6
+
+# One side only, not its key.
+query rowsort
+SELECT b.t FROM a JOIN b ON a.id = b.aid;
+----
+'another string that is not inlined'
+'b1'
+'b3'
+'b6'
+NULL
+
+query rowsort
+SELECT a.x FROM a JOIN b ON a.id = b.aid;
+----
+10
+10
+20
+60
+NULL
+
+# No column at all.
+query
+SELECT COUNT(*) FROM a JOIN b ON a.id = b.aid;
+----
+5
+
+query
+SELECT COUNT(*) FROM a LEFT JOIN b ON a.id = b.aid;
+----
+8
+
+# LEFT builds on the other side.
+query rowsort
+SELECT a.x, b.y FROM a LEFT JOIN b ON a.id = b.aid;
+----
+10 100
+10 101
+20 200
+40 NULL
+50 NULL
+60 600
+70 NULL
+NULL 300
+
+query rowsort
+SELECT a.s FROM a LEFT JOIN b ON a.id = b.aid WHERE b.y IS NULL;
+----
+'no match'
+'null key'
+'seven'
+
+# An expression as the key, and a condition of its own above the join.
+query rowsort
+SELECT a.x, b.u FROM a JOIN b ON a.id + 3 = b.aid WHERE b.y > a.x;
+----
+60 9
+
+# A join over a join: what the lower one emits as NULL is what the upper one does not read.
+query rowsort
+SELECT a.s, c.y FROM a JOIN b ON a.id = b.aid JOIN b AS c ON b.y = c.y WHERE c.u > 1;
+----
+'a string that is not inlined' 200
+'one' 101
+'six' 600

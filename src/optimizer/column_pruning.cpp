@@ -91,6 +91,8 @@ static auto PruneHashJoin(const HashJoinPlanNode &join, const std::set<idx_t> &r
     const auto &req = build_is_left ? left_req : right_req;
     build_live.assign(req.begin(), req.end());
   }
+  const auto &probe_req = build_is_left ? right_req : left_req;
+  std::vector<idx_t> probe_live(probe_req.begin(), probe_req.end());
   // Key expressions are evaluated against their own side's chunk, but by convention the left
   // keys are written as tuple 0 and the right keys as tuple 1; collect both spaces so either
   // convention only ever over-collects.
@@ -107,6 +109,7 @@ static auto PruneHashJoin(const HashJoinPlanNode &join, const std::set<idx_t> &r
   auto pruned = std::make_shared<HashJoinPlanNode>(join);
   pruned->children_ = {std::move(left), std::move(right)};
   pruned->build_live_columns_ = std::move(build_live);
+  pruned->probe_live_columns_ = std::move(probe_live);
   pruned->build_live_annotated_ = true;
   return pruned;
 }
