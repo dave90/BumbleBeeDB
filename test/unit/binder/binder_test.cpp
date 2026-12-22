@@ -67,6 +67,18 @@ TEST(BinderTest, BindSelectFrom) {
   EXPECT_TRUE(Contains(out, "columns=[y.x]"));
 }
 
+// A modifier that only means something over a group of rows is refused on a scalar function (issue #28).
+TEST(BinderTest, ScalarFunctionRefusesAggregateModifiers) {
+  EXPECT_NO_THROW(Bind("select lower(x) from y"));
+  EXPECT_NO_THROW(Bind("select extract(year from x) from y"));
+  for (const auto *call : {"lower(x) filter (where z > 5)", "lower(distinct x)", "lower(x order by z)",
+                           "lower(x ignore nulls)", "lower(x) within group (order by z)", "lower(x) export_state",
+                           "lower(x) over ()", "lower(variadic x)", "lower(*)"}) {
+    EXPECT_THROW(Bind("select " + std::string(call) + " from y"), Exception) << call;
+    EXPECT_THROW(Bind("select z from y where " + std::string(call) + " = 'a'"), Exception) << call;
+  }
+}
+
 TEST(BinderTest, BindSelectFromWhere) {
   auto out = BindOne("select x from y where z = 1", StatementType::SELECT_STATEMENT);
   EXPECT_TRUE(Contains(out, "columns=[y.x]"));

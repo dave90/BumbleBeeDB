@@ -633,6 +633,22 @@ auto Binder::BindFuncCall(duckdb_libpgquery::PGFuncCall *root) -> std::unique_pt
     return std::make_unique<BoundAggCall>(function_name, root->agg_distinct, std::move(children));
   }
 
+  // The rest are scalar functions: a modifier that only means something over a group of rows is an error,
+  // not something to ignore.
+  if (root->over != nullptr) {
+    throw NotImplementedException("window functions are not supported");
+  }
+  if (root->agg_filter != nullptr || root->agg_distinct || root->agg_order != nullptr || root->agg_within_group ||
+      root->agg_ignore_nulls || root->export_state) {
+    throw BinderException(
+        fmt::format("FILTER, DISTINCT, ORDER BY, WITHIN GROUP, IGNORE NULLS and EXPORT_STATE only apply to aggregate "
+                    "functions, and {} is not one",
+                    function_name));
+  }
+  if (root->func_variadic || root->agg_star) {
+    throw BinderException(fmt::format("the function {} takes neither VARIADIC arguments nor *", function_name));
+  }
+
   return std::make_unique<BoundFuncCall>(function_name, std::move(children));
 }
 
