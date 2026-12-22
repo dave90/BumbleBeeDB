@@ -16,7 +16,7 @@ def test_sql_stage_exception_mapping() -> None:
         with pytest.raises(bb.PlannerError):
             database.sql("SELECT mystery_function(1)")
         with pytest.raises(bb.NotImplementedError):
-            database.sql("SELECT 1 OFFSET 1")
+            database.sql("SELECT SUM(1) OVER ()")
 
         database.sql("CREATE TABLE scalar_values(value INTEGER PRIMARY KEY)")
         database.sql("INSERT INTO scalar_values VALUES (1), (2)")
