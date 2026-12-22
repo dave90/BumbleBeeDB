@@ -54,6 +54,8 @@ enum class ExpressionType : uint8_t {
   SUBQUERY = 13,
   /** A reference to a column of an ENCLOSING query, inside a correlated subquery. */
   OUTER_COLUMN_REF = 14,
+  /** A CASE, always in its searched form. */
+  CASE = 15,
 };
 
 /**
@@ -128,6 +130,9 @@ struct fmt::formatter<bumblebee::ExpressionType> : fmt::formatter<fmt::string_vi
         break;
       case bumblebee::ExpressionType::IN_EXPR:
         name = "In";
+        break;
+      case bumblebee::ExpressionType::CASE:
+        name = "Case";
         break;
       case bumblebee::ExpressionType::SUBQUERY:
         name = "Subquery";

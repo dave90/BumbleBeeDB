@@ -22,6 +22,7 @@
 
 #include "catalog/column.h"
 #include "execution/expressions/arithmetic_expression.h"
+#include "execution/expressions/case_expression.h"
 #include "execution/expressions/cast_expression.h"
 #include "execution/expressions/column_value_expression.h"
 #include "execution/expressions/comparison_expression.h"
@@ -452,6 +453,157 @@ TEST(ExpressionExecutorTest, ConcurrentRegexpReplaceOverASharedExpression) {
     thread.join();
   }
   EXPECT_EQ(matching, std::vector<int>(THREADS, 3 * ROWS));
+}
+
+static auto Compare(AbstractExpressionRef left, AbstractExpressionRef right, ComparisonType type)
+    -> AbstractExpressionRef {
+  return std::make_shared<ComparisonExpression>(std::move(left), std::move(right), type);
+}
+
+/** @brief The first `count` rows of `v` as ints, nullopt for NULL. */
+static auto IntRows(const Vector &v, idx_t count) -> std::vector<std::optional<int>> {
+  std::vector<std::optional<int>> rows;
+  for (idx_t i = 0; i < count; i++) {
+    const Value value = v.GetValue(i);
+    rows.push_back(value.IsNull() ? std::nullopt : std::make_optional(value.GetAs<int>()));
+  }
+  return rows;
+}
+
+TEST(ExpressionExecutorTest, CaseTakesTheFirstMatchingBranch) {
+  auto chunk = MakeChunk({0, 5, 50, 0, 7, 5}, {1, 2, 3, 4, 5, 6});
+  chunk.SetValue(0, 5, Value::Null(kInt));  // a NULL condition matches nothing
+  const CaseExpression expr({Compare(Col(0), Const(0), ComparisonType::Equal), Const(-1),
+                             Compare(Col(0), Const(10), ComparisonType::LessThan), Col(1),
+                             std::make_shared<ConstantValueExpression>(Value::Null(kInt))},
+                            kInt);
+  ExpressionExecutor exec(expr);
+  // Twice: the second round reuses the prepared state.
+  for (int round = 0; round < 2; round++) {
+    Vector out(kInt);
+    exec.ExecuteExpression(chunk, out);
+    EXPECT_EQ(IntRows(out, 6), (std::vector<std::optional<int>>{-1, 2, std::nullopt, -1, 5, std::nullopt}));
+  }
+}
+
+// When one branch covers every row its vector is the result: nothing is copied.
+TEST(ExpressionExecutorTest, CaseWithOneLiveBranchIsZeroCopy) {
+  auto chunk = MakeChunk({1, 2, 3}, {10, 20, 30});
+  for (const int bound : {100, -100}) {  // every row matches / none does
+    const auto condition = Compare(Col(0), Const(bound), ComparisonType::LessThan);
+    const CaseExpression expr({condition, Col(0), Col(1)}, kInt);
+    ExpressionExecutor exec(expr);
+    Vector out(kInt);
+    exec.ExecuteExpression(chunk, out);
+    EXPECT_EQ(out.GetData(), chunk.data_[bound > 0 ? 0 : 1].GetData());
+  }
+}
+
+// A child only sees the rows that reach it: the strict casts would throw on any other.
+TEST(ExpressionExecutorTest, CaseIsLazy) {
+  auto chunk = MakeStringChunk({"12", "", "x", "7", ""});
+  const LogicalType string_type(LogicalTypeId::STRING);
+  const auto s = std::make_shared<ColumnValueExpression>(0, 0, Column::Make("s", string_type));
+  const auto text = [](const char *t) { return std::make_shared<ConstantValueExpression>(Value(t)); };
+  const auto as_int = std::make_shared<CastExpression>(s, kInt, /*strict=*/true);
+  const CaseExpression expr(
+      {Compare(s, text(""), ComparisonType::Equal), Const(0), Compare(s, text("x"), ComparisonType::Equal), Const(-1),
+       Compare(as_int, Const(10), ComparisonType::GreaterThan), as_int, Const(1)},
+      kInt);
+  ExpressionExecutor exec(expr);
+  Vector out(kInt);
+  exec.ExecuteExpression(chunk, out);
+  EXPECT_EQ(IntRows(out, 5), (std::vector<std::optional<int>>{12, 0, -1, 1, 0}));
+}
+
+// The result shares the bytes of long strings, so it must keep the input's heap alive.
+TEST(ExpressionExecutorTest, CaseStringsOutliveTheInput) {
+  const LogicalType string_type(LogicalTypeId::STRING);
+  const auto s = std::make_shared<ColumnValueExpression>(0, 0, Column::Make("s", string_type));
+  const auto text = [](const std::string &t) { return std::make_shared<ConstantValueExpression>(Value(t)); };
+  const std::string keep = "a string much too long to be inlined";
+  const std::string other = "another string much too long to be inlined";
+  Vector out(string_type);
+  {
+    auto chunk = MakeStringChunk({keep, "drop", keep});
+    const CaseExpression expr({Compare(s, text("drop"), ComparisonType::Equal), text(other), s}, string_type);
+    ExpressionExecutor exec(expr);
+    exec.ExecuteExpression(chunk, out);
+    chunk.Reset();
+    chunk.SetValue(0, 0, Value("overwritten by a string of similar length"));
+  }
+  EXPECT_EQ(out.GetValue(0).GetString(), keep);
+  EXPECT_EQ(out.GetValue(1).GetString(), other);
+  EXPECT_EQ(out.GetValue(2).GetString(), keep);
+}
+
+// A CASE inside a condition, a result and an AND filter must not disturb the selections in use around it.
+// Every row is checked against the same expression computed in plain C++, over all input encodings.
+TEST(ExpressionExecutorTest, NestedCaseAgreesWithARowByRowModel) {
+  constexpr idx_t ROWS = STANDARD_VECTOR_SIZE;
+  std::vector<int> a(ROWS);
+  std::vector<int> b(ROWS);
+  for (idx_t i = 0; i < ROWS; i++) {
+    a[i] = static_cast<int>((i * 7919) % 101);
+    b[i] = static_cast<int>((i * 104729) % 97);
+  }
+  auto flat = MakeChunk(a, b);
+  SelectionVector reversed(ROWS);
+  for (idx_t i = 0; i < ROWS; i++) {
+    reversed.SetIndex(i, ROWS - 1 - i);
+  }
+  DataChunk sliced;
+  sliced.InitializeEmpty(std::vector<LogicalType>{kInt, kInt});
+  sliced.Slice(flat, reversed, ROWS);
+
+  // inner = CASE WHEN b < 30 THEN a WHEN a + b > 100 THEN b ELSE 0 END
+  const auto sum = std::make_shared<ArithmeticExpression>(Col(0), Col(1), ArithmeticType::Plus);
+  const auto inner = std::make_shared<CaseExpression>(
+      std::vector<AbstractExpressionRef>{Compare(Col(1), Const(30), ComparisonType::LessThan), Col(0),
+                                         Compare(sum, Const(100), ComparisonType::GreaterThan), Col(1), Const(0)},
+      kInt);
+  // outer = CASE WHEN a > 80 AND b > 50 THEN -1 WHEN inner > 40 AND a > 10 THEN inner + b ELSE inner END
+  const auto outer = std::make_shared<CaseExpression>(
+      std::vector<AbstractExpressionRef>{
+          std::make_shared<LogicExpression>(Compare(Col(0), Const(80), ComparisonType::GreaterThan),
+                                            Compare(Col(1), Const(50), ComparisonType::GreaterThan), LogicType::And),
+          Const(-1),
+          std::make_shared<LogicExpression>(Compare(inner, Const(40), ComparisonType::GreaterThan),
+                                            Compare(Col(0), Const(10), ComparisonType::GreaterThan), LogicType::And),
+          std::make_shared<ArithmeticExpression>(inner, Col(1), ArithmeticType::Plus), inner},
+      kInt);
+  const auto model = [](int x, int y) {
+    const int in = y < 30 ? x : (x + y > 100 ? y : 0);
+    return x > 80 && y > 50 ? -1 : (in > 40 && x > 10 ? in + y : in);
+  };
+  const auto filter = std::make_shared<LogicExpression>(
+      Compare(Col(0), Const(5), ComparisonType::GreaterThan),
+      std::make_shared<LogicExpression>(Compare(outer, Const(20), ComparisonType::GreaterThan),
+                                        Compare(Col(1), Const(60), ComparisonType::LessThan), LogicType::And),
+      LogicType::And);
+
+  ExpressionExecutor exec(*outer);
+  ExpressionExecutor filter_exec(*filter);
+  for (const bool reverse : {false, true}) {
+    auto &chunk = reverse ? sliced : flat;
+    Vector out(kInt);
+    exec.ExecuteExpression(chunk, out);
+    std::vector<idx_t> expected_rows;
+    for (idx_t i = 0; i < ROWS; i++) {
+      const idx_t row = reverse ? ROWS - 1 - i : i;
+      ASSERT_EQ(out.GetValue(i).GetAs<int>(), model(a[row], b[row])) << "row " << i;
+      if (a[row] > 5 && model(a[row], b[row]) > 20 && b[row] < 60) {
+        expected_rows.push_back(i);
+      }
+    }
+    SelectionVector sel(ROWS);
+    const idx_t n = filter_exec.Select(chunk, sel);
+    std::vector<idx_t> rows;
+    for (idx_t i = 0; i < n; i++) {
+      rows.push_back(sel.GetIndex(i));
+    }
+    EXPECT_EQ(rows, expected_rows);
+  }
 }
 
 }  // namespace bumblebee

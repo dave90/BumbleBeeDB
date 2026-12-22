@@ -12,8 +12,10 @@
 
 #include "execution/expression_executor.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,6 +23,7 @@
 
 #include "common/exception.h"
 #include "execution/expressions/arithmetic_expression.h"
+#include "execution/expressions/case_expression.h"
 #include "execution/expressions/cast_expression.h"
 #include "execution/expressions/column_value_expression.h"
 #include "execution/expressions/comparison_expression.h"
@@ -584,6 +587,10 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     return RunIn(in->negated_, tested, items, count);
   }
 
+  if (const auto *case_expr = dynamic_cast<const CaseExpression *>(&expr)) {
+    return EvaluateCase(*case_expr, input, count);
+  }
+
   // String functions: length is a kernel; upper/lower have none yet, so they fall back to a correct
   // per-row pass through Value.
   if (const auto *str = dynamic_cast<const StringExpression *>(&expr)) {
@@ -626,6 +633,144 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
   }
 
   throw NotImplementedException("ExpressionExecutor: unsupported expression type");
+}
+
+/** @brief Add the input columns `expr` reads to `out`, once each. */
+static void CollectColumns(const AbstractExpression &expr, std::vector<idx_t> &out) {
+  if (const auto *col = dynamic_cast<const ColumnValueExpression *>(&expr)) {
+    if (std::find(out.begin(), out.end(), col->GetColIdx()) == out.end()) {
+      out.push_back(col->GetColIdx());
+    }
+  }
+  for (const auto &child : expr.children_) {
+    CollectColumns(*child, out);
+  }
+}
+
+/** @brief Is `expr` a column or a constant, i.e. free to evaluate over any row and unable to fail? */
+static auto IsColumnOrConstant(const AbstractExpression &expr) -> bool {
+  return dynamic_cast<const ColumnValueExpression *>(&expr) != nullptr ||
+         dynamic_cast<const ConstantValueExpression *>(&expr) != nullptr;
+}
+
+/** @brief Make `view` the given rows of `input`, with only `columns` filled in. */
+static void FillView(DataChunk &view, DataChunk &input, const std::vector<idx_t> &columns, const SelectionVector &rows,
+                     idx_t count) {
+  SelCache cache;  // columns under one dictionary (a join's output) share the composed selection
+  for (const auto c : columns) {
+    view.data_[c].Reference(input.data_[c]);
+    view.data_[c].Slice(rows, count, cache);
+  }
+  view.SetCardinality(count);
+}
+
+/** @brief Drop the view's references: the operators below reuse their buffers only when nobody holds them. */
+static void ReleaseView(DataChunk &view, const std::vector<idx_t> &columns) {
+  for (const auto c : columns) {
+    view.data_[c].Reference(Vector(view.data_[c].GetLogicalType(), nullptr));
+  }
+}
+
+auto ExpressionExecutor::GetCaseState(const CaseExpression &expr, DataChunk &input, idx_t count) -> CaseState & {
+  auto [it, inserted] = case_states_.try_emplace(&expr);
+  auto &state = it->second;
+  if (inserted) {
+    for (const auto &child : expr.children_) {
+      CollectColumns(*child, state.columns_.emplace_back());
+    }
+    for (size_t i = 0; i < expr.WhenCount(); i++) {
+      auto &conjuncts = state.conjuncts_.emplace_back();
+      const bool in_place = CollectComparisonConjuncts(expr.When(i), conjuncts) &&
+                            std::all_of(conjuncts.begin(), conjuncts.end(), [](const auto *cmp) {
+                              return IsColumnOrConstant(*cmp->children_[0]) && IsColumnOrConstant(*cmp->children_[1]);
+                            });
+      if (!in_place) {
+        conjuncts.clear();
+      }
+    }
+    state.view_.InitializeEmpty(input.GetTypes());
+  }
+  if (state.capacity_ < count) {
+    state.remaining_.Initialize(count);
+    state.matched_.Initialize(count);
+    state.view_matched_.Initialize(count);
+    state.scratch_.Initialize(count);
+    state.capacity_ = count;
+  }
+  return state;
+}
+
+auto ExpressionExecutor::EvaluateCase(const CaseExpression &expr, DataChunk &input, idx_t count) -> Vector {
+  auto &state = GetCaseState(expr, input, count);
+  const LogicalType type = expr.GetReturnType().GetType();
+  std::optional<Vector> result;  // allocated by the first result that covers only some of the rows
+
+  // Evaluate a THEN/ELSE over `rows` alone and put its values at those rows of the result.
+  const auto emit = [&](const AbstractExpression &branch, const std::vector<idx_t> &columns,
+                        const SelectionVector &rows, idx_t row_count) {
+    if (!result.has_value()) {
+      result.emplace(type);
+    }
+    FillView(state.view_, input, columns, rows, row_count);
+    {
+      Vector values = Evaluate(branch, state.view_, row_count);
+      VectorOperations::Scatter(values, *result, rows, row_count);
+    }
+    ReleaseView(state.view_, columns);
+  };
+
+  // While no WHEN has matched, every row remains and `remaining_` is not filled in.
+  idx_t remaining = count;
+  for (size_t i = 0; i < expr.WhenCount() && remaining > 0; i++) {
+    const bool all_remain = remaining == count;
+    idx_t matched;
+    if (!state.conjuncts_[i].empty()) {
+      // Columns against constants: the comparison kernels take the rows to test, no view needed.
+      matched = SelectConjuncts(state.conjuncts_[i], input, count, all_remain ? nullptr : &state.remaining_, remaining,
+                                state.matched_, state.scratch_);
+    } else if (all_remain) {
+      matched = SelectRows(expr.When(i), input, count, state.matched_, state.scratch_);
+    } else {
+      // Other kernels run over every row they are given, and may fail on one an earlier WHEN took.
+      const auto &columns = state.columns_[2 * i];
+      FillView(state.view_, input, columns, state.remaining_, remaining);
+      matched = SelectRows(expr.When(i), state.view_, remaining, state.view_matched_, state.scratch_);
+      ReleaseView(state.view_, columns);
+      for (idx_t k = 0; k < matched; k++) {
+        state.matched_.SetIndex(k, state.remaining_.GetIndex(state.view_matched_.GetIndex(k)));
+      }
+    }
+    if (matched == 0) {
+      continue;
+    }
+    if (matched == count) {
+      return Evaluate(expr.Then(i), input, count);
+    }
+    emit(expr.Then(i), state.columns_[2 * i + 1], state.matched_, matched);
+
+    // remaining -= matched. Both are ascending and matched is a subset, so one merge pass does it, in
+    // place: the write position never overtakes the read position.
+    idx_t left = 0;
+    idx_t next_matched = 0;
+    for (idx_t k = 0; k < remaining; k++) {
+      const idx_t row = all_remain ? k : state.remaining_.GetIndex(k);
+      if (next_matched < matched && state.matched_.GetIndex(next_matched) == row) {
+        next_matched++;
+      } else {
+        state.remaining_.SetIndex(left++, row);
+      }
+    }
+    BUMBLEBEE_ASSERT(next_matched == matched, "a WHEN must report its rows in ascending order");
+    remaining = left;
+  }
+
+  if (!result.has_value()) {
+    return Evaluate(expr.Else(), input, count);
+  }
+  if (remaining > 0) {
+    emit(expr.Else(), state.columns_.back(), state.remaining_, remaining);
+  }
+  return std::move(*result);
 }
 
 auto ExpressionExecutor::GetConstantInList(const AbstractExpression &expr, const LogicalType &common)
@@ -711,38 +856,49 @@ void ExpressionExecutor::Execute(DataChunk &input, DataChunk &result) {
 
 auto ExpressionExecutor::Select(DataChunk &input, SelectionVector &sel) -> idx_t {
   const idx_t count = input.GetSize();
+  if (narrow_scratch_size_ < count) {
+    narrow_scratch_.Initialize(count);
+    narrow_scratch_size_ = count;
+  }
+  return SelectRows(*roots_[0], input, count, sel, narrow_scratch_);
+}
+
+auto ExpressionExecutor::SelectConjuncts(const std::vector<const ComparisonExpression *> &conjuncts, DataChunk &input,
+                                         idx_t count, const SelectionVector *rows, idx_t row_count,
+                                         SelectionVector &sel, SelectionVector &scratch) -> idx_t {
+  // Ping-pong so the final comparison lands in the caller's `sel`.
+  SelectionVector *next = (conjuncts.size() % 2 == 1) ? &sel : &scratch;
+  const SelectionVector *cur = rows;
+  idx_t n = row_count;
+  for (const auto *cmp : conjuncts) {
+    if (n == 0) {
+      return 0;
+    }
+    Vector left0 = Evaluate(*cmp->children_[0], input, count);
+    Vector right0 = Evaluate(*cmp->children_[1], input, count);
+    const LogicalType common = LogicalType::CommonType(left0.GetLogicalType(), right0.GetLogicalType());
+    Vector left = CastIfNeeded(std::move(left0), common, count);
+    Vector right = CastIfNeeded(std::move(right0), common, count);
+    n = RunCompare(cmp->comp_type_, left, right, cur, n, next);
+    cur = next;
+    next = (next == &sel) ? &scratch : &sel;
+  }
+  BUMBLEBEE_ASSERT(cur == &sel, "the narrowing chain must end in the caller's selection");
+  return n;
+}
+
+auto ExpressionExecutor::SelectRows(const AbstractExpression &expr, DataChunk &input, idx_t count, SelectionVector &sel,
+                                    SelectionVector &scratch) -> idx_t {
   // Conjunctions of comparisons (including the bare single comparison — the overwhelmingly
   // common filter shape) run as a narrowing chain: each comparison kernel writes original row
   // indexes and the next one tests only those. The general path below would instead materialize
   // a boolean vector per node, AND them element-wise over EVERY row, and rescan the result per
   // row — a date-range `a >= x AND a < y` over a full scan pays that on all 100M rows.
   std::vector<const ComparisonExpression *> conjuncts;
-  if (count > 0 && CollectComparisonConjuncts(*roots_[0], conjuncts)) {
-    if (narrow_scratch_size_ < count) {
-      narrow_scratch_.Initialize(count);
-      narrow_scratch_size_ = count;
-    }
-    // Ping-pong so the final comparison lands in the caller's `sel`.
-    SelectionVector *next = (conjuncts.size() % 2 == 1) ? &sel : &narrow_scratch_;
-    const SelectionVector *cur = nullptr;
-    idx_t n = count;
-    for (const auto *cmp : conjuncts) {
-      if (n == 0) {
-        return 0;
-      }
-      Vector left0 = Evaluate(*cmp->children_[0], input, count);
-      Vector right0 = Evaluate(*cmp->children_[1], input, count);
-      const LogicalType common = LogicalType::CommonType(left0.GetLogicalType(), right0.GetLogicalType());
-      Vector left = CastIfNeeded(std::move(left0), common, count);
-      Vector right = CastIfNeeded(std::move(right0), common, count);
-      n = RunCompare(cmp->comp_type_, left, right, cur, n, next);
-      cur = next;
-      next = (next == &sel) ? &narrow_scratch_ : &sel;
-    }
-    BUMBLEBEE_ASSERT(cur == &sel, "the narrowing chain must end in the caller's selection");
-    return n;
+  if (count > 0 && CollectComparisonConjuncts(expr, conjuncts)) {
+    return SelectConjuncts(conjuncts, input, count, nullptr, count, sel, scratch);
   }
-  Vector b = Evaluate(*roots_[0], input, count);
+  Vector b = Evaluate(expr, input, count);
   b.Normalify(count);
   const auto *data = FlatVector::GetData<uint8_t>(b);
   const auto &validity = b.Validity();

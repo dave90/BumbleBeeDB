@@ -16,10 +16,12 @@
 #include <utility>
 #include <vector>
 
+#include "binder/expressions/bound_case.h"
 #include "binder/expressions/bound_func_call.h"
 #include "common/exception.h"
 #include "execution/expressions/abstract_expression.h"
 #include "execution/expressions/arithmetic_expression.h"
+#include "execution/expressions/case_expression.h"
 #include "execution/expressions/cast_expression.h"
 #include "execution/expressions/comparison_expression.h"
 #include "execution/expressions/constant_value_expression.h"
@@ -235,6 +237,41 @@ auto Planner::GetFuncCallFromFactory(const std::string &func_name, std::vector<A
     return MakeRegexpReplace(std::move(args));
   }
   throw PlannerException(fmt::format("the function {} cannot be planned", func_name));
+}
+
+/** @brief Bring `arg` to `target`: an untyped NULL is typed, anything else of another type is cast. */
+static auto CastToType(AbstractExpressionRef arg, const LogicalType &target) -> AbstractExpressionRef {
+  arg = TypeNullArg(std::move(arg), target);
+  if (arg->GetReturnType().GetType() == target) {
+    return arg;
+  }
+  // Strict, because the implicit cast is a no-op between types of the same width: it would not rescale
+  // a DECIMAL, and it would turn a malformed string into a NULL.
+  return std::make_shared<CastExpression>(std::move(arg), target, /*strict=*/true);
+}
+
+auto Planner::PlanCase(const BoundCase &expr, const std::vector<AbstractPlanNodeRef> &children)
+    -> AbstractExpressionRef {
+  // In order, conditions and results alike: this is what pairs each aggregate placeholder with its call.
+  std::vector<AbstractExpressionRef> planned;
+  planned.reserve(expr.children_.size());
+  for (const auto &child : expr.children_) {
+    planned.push_back(std::get<1>(PlanExpression(*child, children)));
+  }
+  LogicalType type(LogicalTypeId::UNKNOWN);
+  const auto is_condition = [&planned](size_t i) { return i % 2 == 0 && i + 1 < planned.size(); };
+  for (size_t i = 0; i < planned.size(); i++) {
+    if (!is_condition(i)) {
+      type = LogicalType::CommonType(type, planned[i]->GetReturnType().GetType());
+    }
+  }
+  if (type.GetTypeId() == LogicalTypeId::UNKNOWN) {
+    type = LogicalType(LogicalTypeId::INTEGER);  // every result is NULL: any type will do
+  }
+  for (size_t i = 0; i < planned.size(); i++) {
+    planned[i] = CastToType(std::move(planned[i]), is_condition(i) ? LogicalType(LogicalTypeId::BOOLEAN) : type);
+  }
+  return std::make_shared<CaseExpression>(std::move(planned), type);
 }
 
 auto Planner::PlanFuncCall(const BoundFuncCall &expr, const std::vector<AbstractPlanNodeRef> &children)

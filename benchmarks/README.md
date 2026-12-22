@@ -112,7 +112,7 @@ noise: each DML test runs once.
 
 ![ClickBench: BumbleBeeDB vs DuckDB time per query](images/clickbench.svg)
 
-42 of the 43 ClickBench queries are in the suite. q15, q16, q18, q24, q27, q38, q40, q41 and q42 were
+All 43 ClickBench queries are in the suite. q15, q16, q18, q24, q27, q38, q40, q41 and q42 were
 added and timed a day later (2026-12-22): they are in the chart but not in the mean. q18 and q42 wrap
 `EventTime` in `to_timestamp()`, since the parquet file stores it as an integer (Unix seconds). The q18,
 q27 and q42 times come from a separate run that alternated the two engines (best of 4, 6 and 8), so no
@@ -123,6 +123,9 @@ engines: 1.11x to 1.91x DuckDB. The distinct sets live in memory, so q04 needs m
 default 256 MB budget; the config passes 8 GB.
 q28 (`regexp_replace`) was added the same day, and is in the chart but not in the mean either: 13.9 s
 against 13.2 s (1.05x), best of 6 runs that alternated the two engines. Both use RE2.
+q39 (`CASE`) was added the same day, and is in the chart but not in the mean either: 0.171 s against 0.153 s
+(1.12x), best of 6 runs that alternated the two engines. It adds every group key as a tie-breaker (many
+groups tie at its offset) and writes the dates as day numbers, like q37.
 q24 adds a `SearchPhrase` tie-breaker to the official query, whose `LIMIT` cuts through rows with the
 same `EventTime`. Two queries have no matching output:
 
@@ -177,6 +180,10 @@ both engines from the same files:
 ![TPC-H: BumbleBeeDB vs DuckDB time per query](images/tpch.svg)
 
 All outputs match the DuckDB reference.
+
+q12 and q14 (`SUM(CASE ...)`) were added on 2026-12-22 and are in the chart but not in the mean: 1.88x and
+1.23x, best of 6 runs that alternated the two engines. q12 without its `CASE` is 1.82x: the gap is in
+the scan and the join.
 
 ### DML vs SQLite
 

@@ -174,6 +174,9 @@ class Binder {
   auto BindSubLink(duckdb_libpgquery::PGSubLink *root) -> std::unique_ptr<BoundExpression>;
   auto ResolveOuterColumn(const std::vector<std::string> &col_name) -> std::unique_ptr<BoundExpression>;
   auto BindTypeCast(duckdb_libpgquery::PGTypeCast *root) -> std::unique_ptr<BoundExpression>;
+
+  /** @brief Bind a CASE of either form as a searched one (see BoundCase). */
+  auto BindCase(duckdb_libpgquery::PGCaseExpr *root) -> std::unique_ptr<BoundExpression>;
   auto ResolveTypeName(duckdb_libpgquery::PGTypeName *type_name) -> LogicalType;
 
   auto BindBoolExpr(duckdb_libpgquery::PGBoolExpr *root) -> std::unique_ptr<BoundExpression>;

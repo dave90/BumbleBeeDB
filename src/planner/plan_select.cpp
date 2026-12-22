@@ -28,6 +28,7 @@
 #include "binder/expressions/bound_column_ref.h"
 #include "binder/expressions/bound_constant.h"
 #include "binder/expressions/bound_func_call.h"
+#include "binder/expressions/bound_case.h"
 #include "binder/expressions/bound_in_expr.h"
 #include "binder/expressions/bound_outer_column_ref.h"
 #include "binder/expressions/bound_subquery_expr.h"
@@ -129,6 +130,11 @@ static auto VisitChildren(const BoundExpression &expr, FN &&fn) -> bool {
       }
       return true;
     }
+    case ExpressionType::CASE:
+      for (const auto &child : dynamic_cast<const BoundCase &>(expr).children_) {
+        fn(*child);
+      }
+      return true;
     default:
       // Leaves (constant, in-scope column ref, star, outer column ref) and SUBQUERY, whose
       // internals belong to the subquery — every caller below decides about it for itself.
@@ -406,6 +412,8 @@ auto Planner::SameExpression(const BoundExpression &a, const BoundExpression &b)
       if (dynamic_cast<const BoundInExpr &>(a).negated_ != dynamic_cast<const BoundInExpr &>(b).negated_) {
         return false;
       }
+      break;
+    case ExpressionType::CASE:
       break;
     default:
       return false;
