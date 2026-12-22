@@ -193,10 +193,7 @@ auto Planner::PlanScalarSubqueryExpression(const BoundSubqueryExpr &subquery_exp
   }
   // A fresh planner: the subquery's aggregates/CTEs live in their own scope. The eval hook
   // propagates so a subquery nested inside this one pre-executes the same way.
-  Planner sub_planner(catalog_);
-  sub_planner.subquery_eval_ = subquery_eval_;
-  sub_planner.PlanQuery(*subquery_expr.subquery_);
-  auto subplan = sub_planner.plan_;
+  auto subplan = PlanNestedSelect(*subquery_expr.subquery_);
   const auto &schema = subplan->OutputSchema();
   if (schema.GetColumnCount() != 1) {
     throw PlannerException("scalar subquery must return exactly one column");

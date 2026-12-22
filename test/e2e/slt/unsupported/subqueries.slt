@@ -31,10 +31,6 @@ SELECT a, (SELECT COUNT(*) FROM t AS u WHERE u.a < t.a) FROM t;
 statement error
 WITH a AS (SELECT a FROM t), b AS (SELECT a FROM a) SELECT * FROM b;
 
-# The same CTE cannot be referenced twice in one FROM (self-join of a CTE).
-statement error
-WITH s AS (SELECT a FROM t) SELECT COUNT(*) FROM s AS x JOIN s AS y ON x.a = y.a;
-
 # LATERAL derived tables are rejected in the binder.
 statement error
 SELECT x.a FROM t, LATERAL (SELECT a FROM t AS u WHERE u.a = t.a) AS x;

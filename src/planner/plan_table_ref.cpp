@@ -73,8 +73,11 @@ auto Planner::PlanBaseTableRef(const BoundBaseTableRef &table_ref) -> AbstractPl
 }
 
 auto Planner::PlanSubquery(const BoundSubqueryRef &table_ref, const std::string &alias) -> AbstractPlanNodeRef {
-  auto select_node = PlanSelect(*table_ref.subquery_);
+  return PlanSubqueryNames(table_ref, alias, PlanSelect(*table_ref.subquery_));
+}
 
+auto Planner::PlanSubqueryNames(const BoundSubqueryRef &table_ref, const std::string &alias,
+                                AbstractPlanNodeRef select_node) -> AbstractPlanNodeRef {
   // A projection that only renames: it prefixes every column with the subquery's
   // alias so `sub.x` resolves. It computes nothing, so OptimizeMergeProjection
   // removes it again — it exists purely to carry the names.
@@ -95,14 +98,24 @@ auto Planner::PlanSubquery(const BoundSubqueryRef &table_ref, const std::string 
 }
 
 auto Planner::PlanCTERef(const BoundCTERef &table_ref) -> AbstractPlanNodeRef {
-  for (const auto &cte : *ctx_.cte_list_) {
-    if (cte->alias_ == table_ref.cte_name_) {
-      // A CTE is just a subquery planned again at each reference. There is no
-      // materialization and no recursion.
-      return PlanSubquery(*cte, table_ref.alias_);
-    }
+  // Every reference runs the CTE again: there is no materialization and no recursion. It is planned
+  // only once, though, because planning takes the bound SELECT apart (it lifts the aggregate calls
+  // out, and decorrelation consumes subqueries). Plan nodes are immutable, so references share it.
+  const auto *cte = &table_ref.cte_;
+  if (!cte_plans_.contains(cte)) {
+    auto plan = PlanSelect(*cte->subquery_);
+    cte_plans_.emplace(cte, std::move(plan));
   }
-  UNREACHABLE("the binder should have rejected an unknown CTE");
+  return PlanSubqueryNames(*cte, table_ref.alias_, cte_plans_.at(cte));
+}
+
+auto Planner::PlanNestedSelect(const SelectStatement &statement) -> AbstractPlanNodeRef {
+  Planner sub_planner(catalog_);
+  sub_planner.subquery_eval_ = subquery_eval_;
+  sub_planner.cte_plans_ = std::move(cte_plans_);
+  auto plan = sub_planner.PlanSelect(statement);
+  cte_plans_ = std::move(sub_planner.cte_plans_);
+  return plan;
 }
 
 auto Planner::PlanCrossProductRef(const BoundCrossProductRef &table_ref) -> AbstractPlanNodeRef {

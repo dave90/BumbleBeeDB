@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "binder/bound_table_ref.h"
+#include "binder/table_ref/bound_subquery_ref.h"
 #include "fmt/format.h"
 
 namespace bumblebee {
@@ -28,16 +29,17 @@ class BoundCTERef : public BoundTableRef {
   /**
    * @brief Construct a reference to a CTE.
    *
-   * @param cte_name The name of the CTE being referenced.
+   * @param cte The CTE being referenced. Owned by the SELECT that declares it, which outlives this.
    * @param alias The name the reference is known by in the current scope.
    */
-  explicit BoundCTERef(std::string cte_name, std::string alias)
-      : BoundTableRef(TableReferenceType::CTE), cte_name_(std::move(cte_name)), alias_(std::move(alias)) {}
+  explicit BoundCTERef(const BoundSubqueryRef &cte, std::string alias)
+      : BoundTableRef(TableReferenceType::CTE), cte_(cte), alias_(std::move(alias)) {}
 
   auto ToString() const -> std::string override;
 
-  /** The name of the CTE being referenced. */
-  std::string cte_name_;
+  /** The CTE being referenced. Never looked up again by name: another scope may not hold it, or may
+   * hold another CTE of that name. */
+  const BoundSubqueryRef &cte_;
 
   /** The name the reference is known by in the current scope. */
   std::string alias_;

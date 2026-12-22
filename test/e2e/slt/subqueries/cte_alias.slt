@@ -1,0 +1,115 @@
+# A CTE under a table alias, referenced several times, and from inside subqueries (issue #25). Each
+# reference in a subquery used to crash the process.
+
+statement ok
+CREATE TABLE t (g INT, v INT);
+
+statement ok
+INSERT INTO t VALUES (1, 7), (2, 8), (2, 9), (3, 1);
+
+statement ok
+CREATE TABLE o (g INT);
+
+statement ok
+INSERT INTO o VALUES (1), (2), (5);
+
+query rowsort
+WITH c AS (SELECT g AS k FROM t) SELECT x.k FROM c AS x;
+----
+1
+2
+2
+3
+
+query rowsort
+WITH c AS (SELECT g AS k, v FROM t) SELECT * FROM c AS x WHERE x.k > 1 AND v < 9;
+----
+2 8
+3 1
+
+# The alias replaces the CTE's name.
+statement error
+WITH c AS (SELECT g AS k FROM t) SELECT c.k FROM c AS x;
+
+# Used twice, with an aggregate inside.
+query rowsort
+WITH c AS (SELECT g AS k, COUNT(*) AS n FROM t GROUP BY g)
+SELECT x.k, y.n FROM c AS x JOIN c AS y ON x.k = y.k;
+----
+1 1
+2 2
+3 1
+
+query rowsort
+WITH c AS (SELECT g AS k, COUNT(*) AS n FROM t GROUP BY g)
+SELECT c.k, x.n FROM c, c AS x WHERE c.n < x.n;
+----
+1 2
+3 2
+
+# An unqualified name both references have is ambiguous.
+statement error ambiguous
+WITH c AS (SELECT g AS k FROM t) SELECT k FROM c AS x JOIN c AS y ON x.k = y.k;
+
+# Used twice, with a correlated subquery inside.
+query rowsort
+WITH c AS (SELECT g, v FROM t WHERE v = (SELECT MAX(z.v) FROM t AS z WHERE z.g = t.g))
+SELECT x.g, y.v FROM c AS x JOIN c AS y ON x.g = y.g;
+----
+1 7
+2 9
+3 1
+
+query rowsort
+WITH c AS (SELECT g FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.g = t.g))
+SELECT x.g, y.g FROM c AS x JOIN c AS y ON x.g = y.g;
+----
+1 1
+2 2
+2 2
+2 2
+2 2
+
+# Referenced from subqueries: scalar, IN, EXISTS, correlated scalar, inside an aggregate's argument.
+query
+WITH c AS (SELECT g AS k, SUM(v) AS n FROM t GROUP BY g) SELECT k FROM c WHERE n = (SELECT MAX(n) FROM c);
+----
+2
+
+query rowsort
+WITH c AS (SELECT g AS k FROM t) SELECT k FROM c WHERE k IN (SELECT x.k FROM c AS x WHERE x.k > 1);
+----
+2
+2
+3
+
+query rowsort
+WITH c AS (SELECT g AS k, MAX(v) AS n FROM t GROUP BY g) SELECT o.g FROM o WHERE EXISTS (SELECT 1 FROM c WHERE c.k = o.g);
+----
+1
+2
+
+query
+WITH c AS (SELECT g AS k, MAX(v) AS n FROM t GROUP BY g) SELECT o.g FROM o WHERE 8 < (SELECT SUM(c.n) FROM c WHERE c.k = o.g);
+----
+2
+
+query
+WITH c AS (SELECT MAX(g) AS k FROM t) SELECT SUM(v + (SELECT k FROM c)) FROM t;
+----
+37
+
+# A subquery with CTEs of its own still sees the outer CTE's columns, also when the names clash.
+query rowsort
+WITH c AS (SELECT g AS k FROM t) SELECT k FROM c WHERE EXISTS (WITH d AS (SELECT g FROM o) SELECT 1 FROM d WHERE d.g = c.k);
+----
+1
+2
+2
+
+query rowsort
+WITH c AS (SELECT g AS k FROM t) SELECT k FROM c WHERE EXISTS (WITH c AS (SELECT g AS j FROM o) SELECT 1 FROM c WHERE c.j = k);
+----
+1
+2
+2
