@@ -206,6 +206,9 @@ Current limitations to keep in mind (several are pinned by tests in `test/e2e/sl
 - `COUNT/SUM/AVG(DISTINCT x)` take one argument; SUM/AVG(DISTINCT) refuse a DECIMAL of more than 15 digits
   (they add up DOUBLEs). The distinct values are held in memory and reserved against the query budget:
   there is no out-of-core aggregate, so exceeding it is an error (`--max-memory` raises it, default 256 MB).
+  The budget is shared by the whole query: an in-memory hash join (or sort) that just fits can leave too
+  little for the sets, and the query then fails although a smaller budget, which pushes the join out of
+  core, succeeds. `--prefer-external` works around it.
 - `GROUP BY` takes an expression, or the SELECT alias of one (a FROM column of that name wins, and is an
   error when ambiguous). `GROUP BY 1` groups by the constant, not by the first column. A key that mixes a
   scalar subquery with columns cannot be selected, and a predicate key (`a > 1`) counts NULL rows as false
