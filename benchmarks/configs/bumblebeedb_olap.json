@@ -137,6 +137,24 @@
       "note": "deviation from the official query: dates are day numbers (15887 = 2013-07-01, 15917 = 2013-07-31), EventDate is an integer in the parquet file"
     },
     {
+      "test": "clickbench_q38",
+      "file": "clickbench/q38.sql",
+      "timeout": 300,
+      "note": "deviation from the official query: URL tie-breaker added (many groups tie at the offset), dates are day numbers as in q37"
+    },
+    {
+      "test": "clickbench_q40",
+      "file": "clickbench/q40.sql",
+      "timeout": 300,
+      "note": "deviation from the official query: URLHash, EventDate tie-breaker added (many groups tie at the offset), dates are day numbers as in q37"
+    },
+    {
+      "test": "clickbench_q41",
+      "file": "clickbench/q41.sql",
+      "timeout": 300,
+      "note": "deviation from the official query: WindowClientWidth, WindowClientHeight tie-breaker added (many groups tie at the offset), dates are day numbers as in q37"
+    },
+    {
       "test": "tpch_q01",
       "file": "tpch/q01.sql",
       "timeout": 300
