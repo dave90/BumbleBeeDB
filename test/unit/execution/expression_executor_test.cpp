@@ -329,6 +329,79 @@ TEST(ExpressionExecutorTest, InWithNonConstantElementFallsBack) {
   EXPECT_EQ(sel.GetIndex(1), 1);  // 2 IN (1, 2) — matches the row's own second column
 }
 
+/** SQL truth values: nullopt is NULL. */
+using Truth = std::optional<bool>;
+
+static auto EvaluateTruth(const AbstractExpressionRef &expr, DataChunk &chunk) -> std::vector<Truth> {
+  ExpressionExecutor exec(*expr);
+  Vector out{LogicalType(LogicalTypeId::BOOLEAN)};
+  exec.ExecuteExpression(chunk, out);
+  std::vector<Truth> result;
+  for (idx_t i = 0; i < chunk.GetSize(); i++) {
+    const auto value = out.GetValue(i);
+    result.push_back(value.IsNull() ? Truth{} : Truth{value.GetAs<bool>()});
+  }
+  return result;
+}
+
+// Comparisons with a NULL operand are NULL, and AND/OR follow the SQL truth tables (issue #20).
+TEST(ExpressionExecutorTest, ThreeValuedLogic) {
+  // Every pair of (greater, not greater, NULL) for `a > 5` and `b > 5`.
+  const std::vector<Value> values = {Value(9), Value(1), Value::Null(kInt)};
+  const std::vector<Truth> truths = {true, false, std::nullopt};
+  DataChunk chunk;
+  chunk.Initialize(std::vector<LogicalType>{kInt, kInt});
+  chunk.SetCardinality(9);
+  std::vector<Truth> left;
+  std::vector<Truth> right;
+  for (idx_t i = 0; i < 9; i++) {
+    chunk.SetValue(0, i, values[i / 3]);
+    chunk.SetValue(1, i, values[i % 3]);
+    left.push_back(truths[i / 3]);
+    right.push_back(truths[i % 3]);
+  }
+  const auto a = std::make_shared<ComparisonExpression>(Col(0), Const(5), ComparisonType::GreaterThan);
+  const auto b = std::make_shared<ComparisonExpression>(Col(1), Const(5), ComparisonType::GreaterThan);
+  EXPECT_EQ(EvaluateTruth(a, chunk), left);
+  EXPECT_EQ(EvaluateTruth(b, chunk), right);
+
+  std::vector<Truth> expected_and;
+  std::vector<Truth> expected_or;
+  for (idx_t i = 0; i < 9; i++) {
+    const bool any_null = !left[i].has_value() || !right[i].has_value();
+    const bool any_false = left[i] == Truth{false} || right[i] == Truth{false};
+    const bool any_true = left[i] == Truth{true} || right[i] == Truth{true};
+    expected_and.push_back(any_false ? Truth{false} : (any_null ? Truth{} : Truth{true}));
+    expected_or.push_back(any_true ? Truth{true} : (any_null ? Truth{} : Truth{false}));
+  }
+  EXPECT_EQ(EvaluateTruth(std::make_shared<LogicExpression>(a, b, LogicType::And), chunk), expected_and);
+  EXPECT_EQ(EvaluateTruth(std::make_shared<LogicExpression>(a, b, LogicType::Or), chunk), expected_or);
+
+  const std::vector<Truth> all_null(9);
+  const auto null_int = std::make_shared<ConstantValueExpression>(Value::Null(kInt));
+  const auto untyped_null = std::make_shared<ConstantValueExpression>(Value::Null());
+  EXPECT_EQ(EvaluateTruth(std::make_shared<ComparisonExpression>(Col(0), null_int, ComparisonType::NotEqual), chunk),
+            all_null);
+  const auto null_equals_null =
+      std::make_shared<ComparisonExpression>(untyped_null, untyped_null, ComparisonType::Equal);
+  EXPECT_EQ(EvaluateTruth(null_equals_null, chunk), all_null);
+  ExpressionExecutor exec(*null_equals_null);
+  SelectionVector sel(chunk.GetSize());
+  EXPECT_EQ(exec.Select(chunk, sel), 0);
+
+  // A NULL list element turns a non-match into NULL, for both polarities and both IN kernels.
+  for (const auto &other : {Const(7), Col(1)}) {  // the constant list is prepared, the other is not
+    for (const bool negated : {false, true}) {
+      const auto in = std::make_shared<InExpression>(
+          std::vector<AbstractExpressionRef>{Col(0), Const(9), null_int, other}, negated);
+      const auto result = EvaluateTruth(in, chunk);
+      EXPECT_EQ(result[0], Truth{!negated});
+      EXPECT_EQ(result[5], Truth{});  // 1 IN (9, NULL, ...)
+      EXPECT_EQ(result[8], Truth{});  // NULL IN (...)
+    }
+  }
+}
+
 TEST(ExpressionExecutorTest, ProjectionReordersColumnsZeroCopy) {
   auto chunk = MakeChunk({1, 2, 3}, {10, 20, 30});
   // Project [col1, col0] -> swaps the two columns.
