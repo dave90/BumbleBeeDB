@@ -268,6 +268,25 @@ TEST(PlannerTest, OrderByAliasWinsOverTheColumnItShadows) {
   EXPECT_EQ(sort_key("SELECT x, z AS k FROM y ORDER BY z"), "#0.1") << "the column behind an alias still resolves";
 }
 
+// A name shared by two different output columns is an error; shared by equal ones, or by columns that are
+// ordered by their own names, it is not (issue #24).
+TEST(PlannerTest, OrderByAmbiguousAliasThrows) {
+  auto catalog = MakeTestCatalog();
+  for (const auto *query : {"select x as k, z as k from y order by k", "select z + 1 as x, x from y order by x",
+                            "select min(x) as k, max(x) as k from y order by k"}) {
+    EXPECT_THROW(TryPlan(*catalog, query), Exception) << query;
+  }
+  EXPECT_NO_THROW(TryPlan(*catalog, "select x, x from y order by x"));
+  EXPECT_NO_THROW(TryPlan(*catalog, "select z + 1 as k, z + 1 as k from y order by k"));
+
+  // `z` is the second output column, whatever name it shares.
+  auto plan = TryPlan(*catalog, "select x as k, z as k from y order by z");
+  ASSERT_EQ(plan->GetType(), PlanType::Sort);
+  const auto &order_bys = dynamic_cast<const SortPlanNode &>(*plan).GetOrderBy();
+  ASSERT_EQ(order_bys.size(), 1U);
+  EXPECT_EQ(std::get<2>(order_bys[0])->ToString(), "#0.1");
+}
+
 TEST(PlannerTest, PlanOrderByAggregate) {
   auto catalog = MakeTestCatalog();
   const auto aggregates = [&](const std::string &query) {

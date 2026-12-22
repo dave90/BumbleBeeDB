@@ -79,3 +79,49 @@ SELECT b AS c, a AS b FROM w ORDER BY w.b;
 10 3
 20 2
 30 1
+
+# A name two different output columns share is an error, not a silent pick of the first (issue #24).
+statement error ambiguous
+SELECT b AS k, a AS k FROM w ORDER BY k;
+
+statement error ambiguous
+SELECT a + 1 AS b, b FROM w ORDER BY b;
+
+statement error ambiguous
+SELECT x.a, y.a FROM w AS x JOIN w AS y ON x.a = y.b ORDER BY a;
+
+statement error ambiguous
+SELECT x.a AS p, y.a AS q FROM w AS x JOIN w AS y ON x.a = y.b ORDER BY a;
+
+statement error ambiguous
+SELECT MIN(b) AS k, MAX(b) AS k FROM w GROUP BY a ORDER BY k;
+
+# Unless they are the same expression: either one gives the same order.
+query
+SELECT b, b FROM w ORDER BY b;
+----
+10 10
+20 20
+30 30
+
+query
+SELECT a + 1 AS k, b, a + 1 AS k FROM w ORDER BY k DESC;
+----
+4 10 4
+3 20 3
+2 30 2
+
+# The columns behind the shared alias are still found under their own names.
+query
+SELECT b AS k, a AS k FROM w ORDER BY a;
+----
+30 1
+20 2
+10 3
+
+query
+SELECT a AS k, b AS k FROM w ORDER BY b;
+----
+3 10
+2 20
+1 30
