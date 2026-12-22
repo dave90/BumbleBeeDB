@@ -1,0 +1,51 @@
+# A scalar function around an aggregate makes the query an aggregate one, also without GROUP BY (issue #22).
+
+statement ok
+CREATE TABLE t (g INT, s VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (1, 'd'), (1, 'e'), (2, 'f'), (2, NULL);
+
+query
+SELECT upper(MAX(s)), length(lower(MIN(s))) + COUNT(*) FROM t;
+----
+'F' 5
+
+# No rows still give one.
+query
+SELECT upper(MAX(s)) FROM t WHERE g > 9;
+----
+NULL
+
+query
+SELECT 1 FROM t ORDER BY upper(MAX(s));
+----
+1
+
+query
+SELECT g, upper(MAX(s)) FROM t GROUP BY g ORDER BY lower(MAX(s)) DESC;
+----
+2 'F'
+1 'E'
+
+# A subquery, on its own and correlated.
+query rowsort
+SELECT g, s FROM t WHERE upper(s) = (SELECT upper(MAX(s)) FROM t);
+----
+2 'f'
+
+query rowsort
+SELECT g, s FROM t WHERE upper(s) = (SELECT upper(MAX(x.s)) FROM t AS x WHERE x.g = t.g);
+----
+1 'e'
+2 'f'
+
+# An aggregate stays an error where there is none to compute.
+statement error
+SELECT g FROM t WHERE upper(MAX(s)) = 'F';
+
+statement error
+SELECT s, upper(MAX(s)) FROM t;
+
+statement error
+SELECT 1 FROM t GROUP BY upper(MAX(s));
