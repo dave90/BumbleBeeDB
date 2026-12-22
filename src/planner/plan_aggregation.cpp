@@ -83,7 +83,8 @@ auto Planner::PlanAggCall(const BoundAggCall &agg_call, const std::vector<Abstra
  * against the aggregation's *output*, where each placeholder resolves to a plain
  * column reference.
  */
-auto Planner::PlanSelectAgg(const SelectStatement &statement, AbstractPlanNodeRef child) -> AbstractPlanNodeRef {
+auto Planner::PlanSelectAgg(const SelectStatement &statement, const std::vector<BoundExpression *> &hidden,
+                            AbstractPlanNodeRef child) -> AbstractPlanNodeRef {
   auto guard = NewContext();
   ctx_.allow_aggregation_ = true;
 
@@ -95,12 +96,16 @@ auto Planner::PlanSelectAgg(const SelectStatement &statement, AbstractPlanNodeRe
     output_col_names.emplace_back(std::move(col_name));
   }
 
-  // Pass one: lift every aggregate call out of HAVING and the select list.
+  // Pass one: lift every aggregate call out of HAVING, the select list and the hidden sort keys.
+  // Pass two consumes them in this same order.
   if (!statement.having_->IsInvalid()) {
     AddAggCallToContext(*statement.having_);
   }
   for (auto &item : statement.select_list_) {
     AddAggCallToContext(*item);
+  }
+  for (auto *key : hidden) {
+    AddAggCallToContext(*key);
   }
 
   std::vector<AbstractExpressionRef> input_exprs;
@@ -148,21 +153,7 @@ auto Planner::PlanSelectAgg(const SelectStatement &statement, AbstractPlanNodeRe
                                             std::move(plan));
   }
 
-  std::vector<AbstractExpressionRef> exprs;
-  std::vector<std::string> final_output_col_names;
-  for (const auto &item : statement.select_list_) {
-    auto [name, expr] = PlanExpression(*item, {plan});
-    if (name == UNNAMED_COLUMN) {
-      name = fmt::format("__unnamed#{}", universal_id_++);
-    }
-    exprs.push_back(std::move(expr));
-    final_output_col_names.emplace_back(std::move(name));
-  }
-
-  return std::make_shared<ProjectionPlanNode>(
-      std::make_shared<Schema>(ProjectionPlanNode::RenameSchema(
-          ProjectionPlanNode::InferProjectionSchema(exprs), final_output_col_names)),
-      std::move(exprs), std::move(plan));
+  return PlanSelectList(statement, hidden, std::move(plan));
 }
 
 }  // namespace bumblebee

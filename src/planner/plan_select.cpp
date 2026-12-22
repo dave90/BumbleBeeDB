@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -352,6 +353,147 @@ static auto PlanLimitValue(const BoundExpression &expr, const char *clause_name)
   throw NotImplementedException(fmt::format("the {} clause must be an integer constant", clause_name));
 }
 
+/** @return The expression a SELECT-list item computes, without the alias it may carry. */
+static auto StripAlias(const BoundExpression &item) -> const BoundExpression & {
+  return item.type_ == ExpressionType::ALIAS ? *dynamic_cast<const BoundAlias &>(item).child_ : item;
+}
+
+/**
+ * @brief Do two bound expressions of the same query compute the same value?
+ *
+ * Conservative: a node it cannot compare (a subquery) counts as different, which only costs the
+ * caller a duplicate computation. ToString() would not do here, it renders 1 and '1' the same.
+ */
+static auto SameExpression(const BoundExpression &a, const BoundExpression &b) -> bool {
+  if (a.type_ != b.type_) {
+    return false;
+  }
+  // What the node itself says; the children are compared below.
+  switch (a.type_) {
+    case ExpressionType::CONSTANT: {
+      const auto &left = dynamic_cast<const BoundConstant &>(a).val_;
+      const auto &right = dynamic_cast<const BoundConstant &>(b).val_;
+      if (left.GetType() != right.GetType() || left.IsNull() != right.IsNull()) {
+        return false;
+      }
+      return left.IsNull() || left == right;
+    }
+    case ExpressionType::COLUMN_REF:
+      return dynamic_cast<const BoundColumnRef &>(a).col_name_ == dynamic_cast<const BoundColumnRef &>(b).col_name_;
+    case ExpressionType::BINARY_OP:
+      if (dynamic_cast<const BoundBinaryOp &>(a).op_name_ != dynamic_cast<const BoundBinaryOp &>(b).op_name_) {
+        return false;
+      }
+      break;
+    case ExpressionType::UNARY_OP:
+      if (dynamic_cast<const BoundUnaryOp &>(a).op_name_ != dynamic_cast<const BoundUnaryOp &>(b).op_name_) {
+        return false;
+      }
+      break;
+    case ExpressionType::TYPE_CAST:
+      if (dynamic_cast<const BoundTypeCast &>(a).target_ != dynamic_cast<const BoundTypeCast &>(b).target_) {
+        return false;
+      }
+      break;
+    case ExpressionType::FUNC_CALL:
+      if (dynamic_cast<const BoundFuncCall &>(a).func_name_ != dynamic_cast<const BoundFuncCall &>(b).func_name_) {
+        return false;
+      }
+      break;
+    case ExpressionType::AGG_CALL: {
+      const auto &left = dynamic_cast<const BoundAggCall &>(a);
+      const auto &right = dynamic_cast<const BoundAggCall &>(b);
+      if (left.func_name_ != right.func_name_ || left.is_distinct_ != right.is_distinct_) {
+        return false;
+      }
+      break;
+    }
+    case ExpressionType::IN_EXPR:
+      if (dynamic_cast<const BoundInExpr &>(a).negated_ != dynamic_cast<const BoundInExpr &>(b).negated_) {
+        return false;
+      }
+      break;
+    default:
+      return false;
+  }
+  std::vector<const BoundExpression *> left_children;
+  std::vector<const BoundExpression *> right_children;
+  VisitChildren(a, [&](const BoundExpression &child) { left_children.push_back(&child); });
+  VisitChildren(b, [&](const BoundExpression &child) { right_children.push_back(&child); });
+  return std::equal(left_children.begin(), left_children.end(), right_children.begin(), right_children.end(),
+                    [](const auto *x, const auto *y) { return SameExpression(*x, *y); });
+}
+
+/** @brief Is `ref` the name under which the SELECT list outputs `item`? */
+static auto NamesOutput(const BoundColumnRef &ref, const BoundExpression &item) -> bool {
+  if (item.type_ == ExpressionType::ALIAS) {
+    // The binder qualifies every column of the FROM clause, so a one-part name is an alias.
+    return ref.col_name_.size() == 1 && ref.col_name_[0] == dynamic_cast<const BoundAlias &>(item).alias_;
+  }
+  return SameExpression(ref, item);
+}
+
+/** @brief The SELECT-list item an ORDER BY key names or repeats, if any. */
+static auto FindOutputColumn(const BoundExpression &key,
+                             const std::vector<std::unique_ptr<BoundExpression>> &select_list)
+    -> std::optional<uint32_t> {
+  for (uint32_t i = 0; i < select_list.size(); i++) {
+    if (SameExpression(key, StripAlias(*select_list[i])) ||
+        (key.type_ == ExpressionType::COLUMN_REF &&
+         NamesOutput(dynamic_cast<const BoundColumnRef &>(key), *select_list[i]))) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
+/** @brief Can `key` be evaluated over the SELECT list's output, every column it reads being there? */
+static auto IsComputableFromOutput(const BoundExpression &key,
+                                   const std::vector<std::unique_ptr<BoundExpression>> &select_list) -> bool {
+  if (key.type_ == ExpressionType::COLUMN_REF) {
+    // Exactly one: resolving a name the output holds twice would fail.
+    const auto &ref = dynamic_cast<const BoundColumnRef &>(key);
+    return std::count_if(select_list.begin(), select_list.end(),
+                         [&ref](const auto &item) { return NamesOutput(ref, *item); }) == 1;
+  }
+  if (key.type_ == ExpressionType::AGG_CALL) {
+    return false;
+  }
+  bool ok = true;
+  VisitChildren(key, [&](const BoundExpression &child) { ok = ok && IsComputableFromOutput(child, select_list); });
+  return ok;
+}
+
+/** @brief Does the query aggregate, i.e. does its SELECT list or ORDER BY hold an aggregate call? */
+static auto CallsAggregate(const SelectStatement &statement) -> bool {
+  return std::any_of(statement.select_list_.begin(), statement.select_list_.end(),
+                     [](const auto &item) { return item->HasAggregation(); }) ||
+         std::any_of(statement.sort_.begin(), statement.sort_.end(),
+                     [](const auto &order_by) { return order_by->expr_->HasAggregation(); });
+}
+
+auto Planner::PlanSelectList(const SelectStatement &statement, const std::vector<BoundExpression *> &hidden,
+                             AbstractPlanNodeRef child) -> AbstractPlanNodeRef {
+  std::vector<AbstractExpressionRef> exprs;
+  std::vector<std::string> column_names;
+  for (const auto &item : statement.select_list_) {
+    auto [name, expr] = PlanExpression(*item, {child});
+    if (name == UNNAMED_COLUMN) {
+      name = fmt::format("__unnamed#{}", universal_id_++);
+    }
+    exprs.emplace_back(std::move(expr));
+    column_names.emplace_back(std::move(name));
+  }
+  for (const auto *key : hidden) {
+    auto [_, expr] = PlanExpression(*key, {child});
+    exprs.emplace_back(std::move(expr));
+    column_names.emplace_back(fmt::format("__order_by#{}", universal_id_++));
+  }
+  return std::make_shared<ProjectionPlanNode>(std::make_shared<Schema>(ProjectionPlanNode::RenameSchema(
+                                                  ProjectionPlanNode::InferProjectionSchema(exprs), column_names)),
+                                              std::move(exprs), std::move(child));
+}
+
 auto Planner::PlanSelect(const SelectStatement &statement) -> AbstractPlanNodeRef {
   auto ctx_guard = NewContext();
   if (!statement.ctes_.empty()) {
@@ -376,25 +518,29 @@ auto Planner::PlanSelect(const SelectStatement &statement) -> AbstractPlanNodeRe
     plan = PlanWhere(*statement.where_, std::move(plan), &statement);
   }
 
-  const bool has_agg = std::any_of(statement.select_list_.begin(), statement.select_list_.end(),
-                                   [](const auto &item) { return item->HasAggregation(); });
-
-  if (!statement.having_->IsInvalid() || !statement.group_by_.empty() || has_agg) {
-    plan = PlanSelectAgg(statement, std::move(plan));
-  } else {
-    std::vector<AbstractExpressionRef> exprs;
-    std::vector<std::string> column_names;
-    for (const auto &item : statement.select_list_) {
-      auto [name, expr] = PlanExpression(*item, {plan});
-      if (name == UNNAMED_COLUMN) {
-        name = fmt::format("__unnamed#{}", universal_id_++);
+  // Where each ORDER BY key is found once the SELECT list is projected: in an output column, or in a
+  // hidden column appended after them, sorted on and dropped at the end. Absent for a key computed
+  // over the output. Decided first, because planning the aggregation rewrites the bound calls.
+  const auto output_count = static_cast<uint32_t>(statement.select_list_.size());
+  std::vector<std::optional<uint32_t>> sort_columns;
+  std::vector<BoundExpression *> hidden;
+  for (const auto &order_by : statement.sort_) {
+    auto column = FindOutputColumn(*order_by->expr_, statement.select_list_);
+    if (!column.has_value() && !IsComputableFromOutput(*order_by->expr_, statement.select_list_)) {
+      if (statement.is_distinct_) {
+        // Rows that DISTINCT merges may disagree on the key, so it has no value to sort by.
+        throw PlannerException("for SELECT DISTINCT, ORDER BY expressions must appear in the SELECT list");
       }
-      exprs.emplace_back(std::move(expr));
-      column_names.emplace_back(std::move(name));
+      column = output_count + static_cast<uint32_t>(hidden.size());
+      hidden.push_back(order_by->expr_.get());
     }
-    plan = std::make_shared<ProjectionPlanNode>(std::make_shared<Schema>(ProjectionPlanNode::RenameSchema(
-                                                    ProjectionPlanNode::InferProjectionSchema(exprs), column_names)),
-                                                std::move(exprs), std::move(plan));
+    sort_columns.push_back(column);
+  }
+
+  if (!statement.having_->IsInvalid() || !statement.group_by_.empty() || CallsAggregate(statement)) {
+    plan = PlanSelectAgg(statement, hidden, std::move(plan));
+  } else {
+    plan = PlanSelectList(statement, hidden, std::move(plan));
   }
 
   // DISTINCT is a group-by on every output column with no aggregates.
@@ -413,8 +559,15 @@ auto Planner::PlanSelect(const SelectStatement &statement) -> AbstractPlanNodeRe
   if (!statement.sort_.empty()) {
     std::vector<OrderBy> order_bys;
     order_bys.reserve(statement.sort_.size());
-    for (const auto &order_by : statement.sort_) {
-      auto [_, expr] = PlanExpression(*order_by->expr_, {plan});
+    for (size_t i = 0; i < statement.sort_.size(); i++) {
+      const auto &order_by = statement.sort_[i];
+      AbstractExpressionRef expr;
+      if (sort_columns[i].has_value()) {
+        expr = std::make_shared<ColumnValueExpression>(0, *sort_columns[i],
+                                                       plan->OutputSchema().GetColumn(*sort_columns[i]));
+      } else {
+        expr = std::get<1>(PlanExpression(*order_by->expr_, {plan}));
+      }
       order_bys.emplace_back(order_by->type_, order_by->null_order_, std::move(expr));
     }
     plan = std::make_shared<SortPlanNode>(std::make_shared<Schema>(plan->OutputSchema()), plan, std::move(order_bys));
@@ -426,6 +579,17 @@ auto Planner::PlanSelect(const SelectStatement &statement) -> AbstractPlanNodeRe
     // A Sort directly under this Limit becomes a TopN in the optimizer.
     plan = std::make_shared<LimitPlanNode>(std::make_shared<Schema>(plan->OutputSchema()), plan, limit,
                                            offset.value_or(0));
+  }
+
+  if (!hidden.empty()) {
+    // Above the Limit, which must stay directly over the Sort to become a TopN.
+    std::vector<AbstractExpressionRef> exprs;
+    std::vector<Column> columns;
+    for (uint32_t i = 0; i < output_count; i++) {
+      columns.push_back(plan->OutputSchema().GetColumn(i));
+      exprs.push_back(std::make_shared<ColumnValueExpression>(0, i, columns.back()));
+    }
+    plan = std::make_shared<ProjectionPlanNode>(std::make_shared<Schema>(columns), std::move(exprs), std::move(plan));
   }
 
   return plan;
@@ -534,9 +698,7 @@ auto Planner::PlanCorrelatedExists(const BoundSubqueryExpr &subquery, AbstractPl
   // Shapes the join rewrite would silently distort are refused: an ungrouped aggregate
   // subquery yields one row even over zero input (EXISTS would be constantly true), and a
   // LIMIT / OFFSET applies to the whole subquery, not per correlation key.
-  const bool has_agg = std::any_of(sq.select_list_.begin(), sq.select_list_.end(),
-                                   [](const auto &item) { return item->HasAggregation(); });
-  if (has_agg || !sq.group_by_.empty() || !sq.having_->IsInvalid() || !sq.limit_count_->IsInvalid() ||
+  if (CallsAggregate(sq) || !sq.group_by_.empty() || !sq.having_->IsInvalid() || !sq.limit_count_->IsInvalid() ||
       !sq.limit_offset_->IsInvalid()) {
     throw NotImplementedException(
         "correlated EXISTS does not support aggregation, GROUP BY, HAVING, LIMIT or OFFSET in the subquery");

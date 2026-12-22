@@ -1100,31 +1100,31 @@ auto Binder::BindExplain(duckdb_libpgquery::PGExplainStmt *stmt) -> std::unique_
 auto Binder::ResolveOrderByFromSelectList(const std::vector<std::unique_ptr<BoundExpression>> &select_list,
                                           const std::string &name) -> std::unique_ptr<BoundExpression> {
   const auto lname = StringUtil::Lower(name);
+  // The names the output columns carry come first: in `SELECT b AS c, a AS b ... ORDER BY b`, b is a.
+  // The reference returned must reproduce exactly how the projection names that column.
   for (const auto &item : select_list) {
-    // The names ORDER BY may use to reach this item, and the reference that resolves to its output
-    // column (which must reproduce exactly how the projection above named that column).
-    std::vector<std::string> candidates;
-    std::vector<std::string> output_ref;
     if (item->type_ == ExpressionType::ALIAS) {
       const auto &alias = dynamic_cast<const BoundAlias &>(*item);
-      output_ref = {alias.alias_};  // the projection names the column by its alias
-      candidates.push_back(alias.alias_);
-      // `col AS x` can also be ordered by the underlying column name.
-      if (alias.child_->type_ == ExpressionType::COLUMN_REF) {
-        candidates.push_back(dynamic_cast<const BoundColumnRef &>(*alias.child_).col_name_.back());
+      if (StringUtil::Lower(alias.alias_) == lname) {
+        return std::make_unique<BoundColumnRef>(std::vector{alias.alias_});
       }
     } else if (item->type_ == ExpressionType::COLUMN_REF) {
-      // A bare column keeps its (possibly table-qualified) name through the projection, so the
-      // ORDER BY reference must carry the same full name; ORDER BY matches on the bare column name.
-      output_ref = dynamic_cast<const BoundColumnRef &>(*item).col_name_;
-      candidates.push_back(output_ref.back());
-    } else {
-      continue;  // an unaliased expression/aggregate has no stable name to match
-    }
-    for (const auto &candidate : candidates) {
-      if (StringUtil::Lower(candidate) == lname) {
-        return std::make_unique<BoundColumnRef>(output_ref);
+      // A bare column keeps its (possibly table-qualified) name through the projection.
+      const auto &column = dynamic_cast<const BoundColumnRef &>(*item);
+      if (StringUtil::Lower(column.col_name_.back()) == lname) {
+        return std::make_unique<BoundColumnRef>(column.col_name_);
       }
+    }
+  }
+  // Only then the column behind an alias: `col AS x` can also be ordered by `col`.
+  for (const auto &item : select_list) {
+    if (item->type_ != ExpressionType::ALIAS) {
+      continue;
+    }
+    const auto &alias = dynamic_cast<const BoundAlias &>(*item);
+    if (alias.child_->type_ == ExpressionType::COLUMN_REF &&
+        StringUtil::Lower(dynamic_cast<const BoundColumnRef &>(*alias.child_).col_name_.back()) == lname) {
+      return std::make_unique<BoundColumnRef>(std::vector{alias.alias_});
     }
   }
   return nullptr;

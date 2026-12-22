@@ -1,0 +1,238 @@
+# ORDER BY a key the SELECT list does not hold: a column of the FROM clause, an expression over them,
+# or an aggregate call. It is carried as a hidden column through the Sort / TopN and must never show
+# up in the output.
+
+statement ok
+CREATE TABLE t (g INT, v INT, s VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'd'), (1, 20, 'c'), (2, 5, 'b'), (3, 30, 'a'), (3, 31, 'a string that is not inlined'), (3, NULL, 'f');
+
+# --- A column that is not selected ---
+
+query
+SELECT s FROM t ORDER BY v;
+----
+'b'
+'d'
+'c'
+'a'
+'a string that is not inlined'
+'f'
+
+query
+SELECT s FROM t WHERE s <> 'b' ORDER BY v LIMIT 3;
+----
+'d'
+'c'
+'a'
+
+query
+SELECT s FROM t ORDER BY v DESC LIMIT 2 OFFSET 1;
+----
+'a string that is not inlined'
+'a'
+
+# OFFSET without a LIMIT stays a full sort.
+query
+SELECT s FROM t ORDER BY v OFFSET 4;
+----
+'a string that is not inlined'
+'f'
+
+# Selected and hidden keys mixed, in either order.
+query
+SELECT g, s FROM t ORDER BY g DESC, v DESC;
+----
+3 'f'
+3 'a string that is not inlined'
+3 'a'
+2 'b'
+1 'c'
+1 'd'
+
+query
+SELECT s FROM t ORDER BY g DESC, t.v;
+----
+'a'
+'a string that is not inlined'
+'f'
+'b'
+'d'
+'c'
+
+# An expression over columns that are not selected, and over one selected under another name.
+query
+SELECT s FROM t WHERE v IS NOT NULL ORDER BY g * 100 - v;
+----
+'c'
+'d'
+'b'
+'a string that is not inlined'
+'a'
+
+query
+SELECT v AS w FROM t WHERE v < 30 ORDER BY 0 - v;
+----
+20
+10
+5
+
+# A constant SELECT list still has rows to order.
+query
+SELECT 1 FROM t ORDER BY v LIMIT 2;
+----
+1
+1
+
+# A column selected twice is no longer ambiguous.
+query
+SELECT g, g FROM t ORDER BY g LIMIT 1;
+----
+1 1
+
+# --- Joins, derived tables, subqueries ---
+
+statement ok
+CREATE TABLE u (g INT, rank INT);
+
+statement ok
+INSERT INTO u VALUES (1, 3), (2, 1), (3, 2);
+
+query
+SELECT t.s FROM t JOIN u ON t.g = u.g ORDER BY u.rank, t.v LIMIT 4;
+----
+'b'
+'a'
+'a string that is not inlined'
+'f'
+
+# The hidden column does not leak out of a derived table or an IN subquery.
+query
+SELECT * FROM (SELECT s FROM t ORDER BY v LIMIT 2) AS d ORDER BY s;
+----
+'b'
+'d'
+
+query
+SELECT d.s FROM (SELECT s, v FROM t) AS d ORDER BY d.v LIMIT 1;
+----
+'b'
+
+query
+SELECT g FROM u WHERE g IN (SELECT g FROM t ORDER BY v DESC LIMIT 3) ORDER BY rank;
+----
+3
+
+statement ok
+CREATE TABLE sink (s VARCHAR);
+
+statement ok
+INSERT INTO sink SELECT s FROM t ORDER BY v LIMIT 2;
+
+query rowsort
+SELECT s FROM sink;
+----
+'b'
+'d'
+
+# --- Aggregates ---
+
+# The key repeats a selected aggregate.
+query
+SELECT g, COUNT(*) FROM t GROUP BY g ORDER BY COUNT(*) DESC;
+----
+3 3
+1 2
+2 1
+
+query
+SELECT g, COUNT(*) AS c FROM t GROUP BY g ORDER BY COUNT(*) DESC LIMIT 1;
+----
+3 3
+
+# The key is an aggregate the SELECT list does not hold.
+query
+SELECT g FROM t GROUP BY g ORDER BY COUNT(*);
+----
+2
+1
+3
+
+query
+SELECT g, COUNT(*) FROM t GROUP BY g ORDER BY SUM(v) DESC, g LIMIT 2;
+----
+3 3
+1 2
+
+# COUNT(v) skips the NULL, COUNT(*) does not: they must not be taken for one another.
+query
+SELECT g, COUNT(*) FROM t WHERE g <> 2 GROUP BY g ORDER BY COUNT(v), g DESC;
+----
+3 3
+1 2
+
+# Nor may COUNT(DISTINCT g), which the engine does not support, be answered with COUNT(g).
+statement error DISTINCT
+SELECT g, COUNT(g) FROM t GROUP BY g ORDER BY COUNT(DISTINCT g);
+
+# An aggregate inside an expression, next to HAVING and to aggregates of the SELECT list.
+query
+SELECT MAX(v), g FROM t GROUP BY g HAVING COUNT(*) > 1 ORDER BY 0 - MIN(v) - COUNT(*);
+----
+31 3
+20 1
+
+# A group key that is not selected.
+query
+SELECT COUNT(*) FROM t GROUP BY g ORDER BY g DESC;
+----
+3
+1
+2
+
+# The aggregate alone makes the query an aggregation over all rows.
+query
+SELECT 1 FROM t ORDER BY COUNT(*);
+----
+1
+
+# Neither grouped nor aggregated: there is no one value to sort a group by.
+statement error
+SELECT g FROM t GROUP BY g ORDER BY v;
+
+statement error
+SELECT g FROM t ORDER BY COUNT(*);
+
+# --- DISTINCT ---
+
+query
+SELECT DISTINCT g FROM t ORDER BY g DESC;
+----
+3
+2
+1
+
+query
+SELECT DISTINCT g AS k FROM t ORDER BY t.g;
+----
+1
+2
+3
+
+query
+SELECT DISTINCT g FROM t ORDER BY 0 - g;
+----
+3
+2
+1
+
+# The merged rows may disagree on the key.
+statement error SELECT DISTINCT
+SELECT DISTINCT g FROM t ORDER BY v;
+
+statement error SELECT DISTINCT
+SELECT DISTINCT g FROM t GROUP BY g ORDER BY COUNT(*);
+
+statement error
+SELECT s FROM t ORDER BY nope;

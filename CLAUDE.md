@@ -194,7 +194,9 @@ DATE/TIMESTAMP columns and predicates.
 Current limitations to keep in mind (several are pinned by tests in `test/e2e/slt/unsupported/`):
 
 - `LIMIT` / `OFFSET` take only non-negative integer literals (no expressions, no `LIMIT NULL`).
-- `ORDER BY` can only reference columns in the SELECT list ("column does not exist" otherwise).
+- `ORDER BY` takes any column of the FROM clause, expression or aggregate; a key the SELECT list does
+  not hold is sorted as a hidden projection column and dropped afterwards. With `SELECT DISTINCT` every
+  key must come from the SELECT list. `ORDER BY 1` sorts by the constant, not by the first column.
 - `NULLS FIRST/LAST` is parsed but **ignored**; the fixed convention is NULLs last in ASC, first
   in DESC.
 - `ORDER BY x LIMIT n [OFFSET m]` always collapses to TopN (`OptimizeSortLimitAsTopN`), whose heap
