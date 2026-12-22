@@ -68,6 +68,12 @@
       "note": "deviation from the official query: ORDER BY UserID, SearchPhrase added, without it the 10 rows are arbitrary"
     },
     {
+      "test": "clickbench_q18",
+      "file": "clickbench/q18.sql",
+      "timeout": 300,
+      "note": "deviation from the official query: to_timestamp() added, EventTime is an integer (Unix seconds) in the parquet file"
+    },
+    {
       "test": "clickbench_q19",
       "file": "clickbench/q19.sql",
       "timeout": 300
@@ -101,6 +107,11 @@
     {
       "test": "clickbench_q26",
       "file": "clickbench/q26.sql",
+      "timeout": 300
+    },
+    {
+      "test": "clickbench_q27",
+      "file": "clickbench/q27.sql",
       "timeout": 300
     },
     {
@@ -167,6 +178,12 @@
       "file": "clickbench/q41.sql",
       "timeout": 300,
       "note": "deviation from the official query: WindowClientWidth, WindowClientHeight tie-breaker added (many groups tie at the offset), dates are day numbers as in q37"
+    },
+    {
+      "test": "clickbench_q42",
+      "file": "clickbench/q42.sql",
+      "timeout": 300,
+      "note": "deviation from the official query: to_timestamp() added as in q18, dates are day numbers as in q37"
     },
     {
       "test": "tpch_q01",
