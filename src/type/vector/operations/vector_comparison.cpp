@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <optional>
 #include <string>
 #include <type_traits>
 
@@ -123,22 +124,27 @@ static auto TemplatedSelectOperationDecimal(Vector &left, Vector &right, const S
   // TryCast carries the source validity 1:1 (UnaryExecution::PropagateUnaryValidity), so
   // the cast vectors end up with the right mask without any fix-up here.
   const idx_t capacity = MaxValue<idx_t>(count, 1);
-  Vector l_cast(target, capacity);
-  Vector r_cast(target, capacity);
+  std::optional<Vector> l_cast;
+  std::optional<Vector> r_cast;
   Vector *lhs = &l_sel_vector;
   Vector *rhs = &r_sel_vector;
   std::string error_msg;
-  if (l_sel_vector.GetLogicalType() != target) {
-    if (!VectorOperations::TryCast(l_sel_vector, l_cast, count, &error_msg)) {
-      throw Exception(ExceptionType::CONVERSION, "comparison: cannot cast the operand to DECIMAL: " + error_msg);
-    }
-    lhs = &l_cast;
-  }
-  if (r_sel_vector.GetLogicalType() != target) {
-    if (!VectorOperations::TryCast(r_sel_vector, r_cast, count, &error_msg)) {
-      throw Exception(ExceptionType::CONVERSION, "comparison: cannot cast the operand to DECIMAL: " + error_msg);
-    }
-    rhs = &r_cast;
+  const auto cast_both = [&](const LogicalType &type) {
+    const auto cast_side = [&](Vector &side, std::optional<Vector> &cast, Vector *&operand) {
+      operand = &side;
+      if (side.GetLogicalType() == type) {
+        return true;
+      }
+      operand = &cast.emplace(type, capacity);
+      return VectorOperations::TryCast(side, *operand, count, &error_msg);
+    };
+    return cast_side(l_sel_vector, l_cast, lhs) && cast_side(r_sel_vector, r_cast, rhs);
+  };
+  // A value with more digits than the DECIMAL side holds (`d < 1000` over a DECIMAL(4, 2)) is still
+  // comparable: only then is the comparison done in the widest DECIMAL of that scale.
+  if (!cast_both(target) &&
+      !cast_both(LogicalType::Decimal(LogicalType::MAX_DECIMAL_WIDTH_INT64, target.GetDecimalData().scale_))) {
+    throw Exception(ExceptionType::CONVERSION, "comparison: cannot cast the operand to DECIMAL: " + error_msg);
   }
   idx_t true_count =
       TemplatedSelectOperationSwitchEqualType<OP>(*lhs, *rhs, nullptr, count, true_sel, false_sel, false_count);

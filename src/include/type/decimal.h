@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <string>
 
+#include "common/config.h"
+
 namespace bumblebee {
 
 /**
@@ -36,6 +38,21 @@ class Decimal {
   static auto ToString(int16_t value, uint8_t scale) -> std::string;
   static auto ToString(int32_t value, uint8_t scale) -> std::string;
   static auto ToString(int64_t value, uint8_t scale) -> std::string;
+
+  /**
+   * @brief Parse `[+-]digits[.digits][e[+-]digits]`, surrounding spaces allowed, as a DECIMAL.
+   *
+   * Digits beyond `scale` are rounded to nearest, halves away from zero.
+   *
+   * @param buf The bytes to parse.
+   * @param len The number of bytes.
+   * @param width The total digits of the target, at most MAX_WIDTH_DECIMAL.
+   * @param scale The digits after the point of the target.
+   * @param[out] result The backing integer: the value times 10^scale.
+   * @param[out] error What went wrong, when the parse fails (may be nullptr).
+   * @return True when the whole input is a number that fits in `width` digits.
+   */
+  static auto TryParse(const char *buf, idx_t len, int width, int scale, int64_t &result, const char **error) -> bool;
 };
 
 }  // namespace bumblebee

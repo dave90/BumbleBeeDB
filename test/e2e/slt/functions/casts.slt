@@ -93,3 +93,51 @@ query
 SELECT CAST(CAST('2024-03-15' AS DATE) AS VARCHAR);
 ----
 '2024-03-15'
+
+# A string becomes a DECIMAL by its value, for every width; digits beyond the scale are rounded (issue #27).
+query
+SELECT CAST('3' AS DECIMAL(18,2)), CAST('3.5' AS DECIMAL(4,2)), CAST(' -12.345 ' AS DECIMAL(9,2)), CAST('1.5e3' AS DECIMAL(18,1)), CAST(NULL AS DECIMAL(4,2));
+----
+3.00 3.50 -12.35 1500.0 NULL
+
+statement error
+SELECT CAST('100' AS DECIMAL(4,2));
+
+statement error
+SELECT CAST('3.5x' AS DECIMAL(4,2));
+
+statement error
+SELECT CAST('' AS DECIMAL(4,2));
+
+# A number that does not fit is an error, not a wrapped value.
+statement error
+SELECT CAST(1234 AS DECIMAL(4,2));
+
+statement error
+SELECT CAST(999.9 AS DECIMAL(4,2));
+
+statement error
+SELECT CAST(CAST(1234.5 AS DECIMAL(9,2)) AS DECIMAL(4,2));
+
+statement error
+SELECT CAST(1 AS DECIMAL(4,5));
+
+statement ok
+CREATE TABLE dec_t (d DECIMAL(4,2));
+
+statement ok
+INSERT INTO dec_t SELECT CAST('12.34' AS DECIMAL(4,2));
+
+# Comparing with a number the column's type cannot hold still works.
+query
+SELECT d FROM dec_t WHERE d < 1000 AND d > 0 - 1000;
+----
+12.34
+
+query
+SELECT COUNT(*) FROM dec_t WHERE d > 1000;
+----
+0
+
+statement ok
+DROP TABLE dec_t;

@@ -120,6 +120,10 @@ auto Binder::ResolveTypeName(duckdb_libpgquery::PGTypeName *type_name) -> Logica
     auto width = SingleTypmod(type_name->typmods);
     auto scale = SecondTypmod(type_name->typmods);
     if (width.has_value() && scale.has_value()) {
+      if (*width < 1 || *scale < 0 || *scale > *width) {
+        throw BinderException(
+            fmt::format("DECIMAL({},{}) is not valid: the scale must lie between 0 and the width", *width, *scale));
+      }
       base_type = LogicalType::Decimal(static_cast<int>(*width), static_cast<int>(*scale));
     }
   }

@@ -21,6 +21,7 @@
 #include "type/vector/operations/unary_execution.h"
 #include "type/vector/operator/cast_operators.h"
 #include "type/date.h"
+#include "type/decimal.h"
 #include "type/timestamp.h"
 #include "type/vector/operations/vector_operations.h"
 
@@ -35,14 +36,13 @@ struct VectorTryCastData {
   bool all_converted_{true};
 };
 
-/** The state a DECIMAL cast loop needs: the width and the scale to move to. */
+/** The state a DECIMAL to string loop needs: the source's width and scale. */
 struct DecimalCastInput {
   DecimalCastInput(Vector &result, int width, int scale) : result_(result), width_(width), scale_(scale) {}
 
   Vector &result_;
   int width_;
   int scale_;
-  bool all_converted_{true};
 };
 
 /** @brief Record a failed conversion and yield the physical NULL fill for the row. */
@@ -97,27 +97,82 @@ struct StringCastFromDecimalOperator {
   }
 };
 
+/** The state a cast INTO a DECIMAL threads through: the range to check, and where to report errors. */
+struct ToDecimalInput {
+  ToDecimalInput(Vector &result, int source_scale, std::string *error_message)
+      : result_(result),
+        width_(result.GetLogicalType().GetDecimalData().width_),
+        scale_(result.GetLogicalType().GetDecimalData().scale_),
+        scales_up_(scale_ >= source_scale),
+        factor_(NumericHelper::POWERS_OF_TEN[std::abs(scale_ - source_scale)]),
+        limit_(NumericHelper::POWERS_OF_TEN[width_]),
+        error_message_(error_message) {}
+
+  /** @brief Turn row `idx` into a NULL and record why. */
+  template <class RESULT_TYPE>
+  auto Fail(idx_t idx, const char *error) -> RESULT_TYPE {
+    result_.SetInvalid(idx);
+    return HandleVectorCastError::Operation<RESULT_TYPE>(error, error_message_, all_converted_);
+  }
+
+  Vector &result_;
+  int width_;
+  int scale_;
+  bool scales_up_;  // whether `factor_` multiplies the source value or divides it
+  int64_t factor_;
+  int64_t limit_;  // 10^width: the backing integer lies strictly between -limit_ and limit_
+  std::string *error_message_;
+  bool all_converted_{true};
+};
+
 /**
- * @brief Rescale a value into a DECIMAL's backing integer.
+ * @brief Rescale a number into a DECIMAL's backing integer.
  *
- * `scale_` is the DIFFERENCE between the target scale and the source scale, so a positive
- * value scales up and a negative one scales down. Rounding is to nearest, not truncation:
- * casting 1.999 to DECIMAL(x, 2) gives 2.00.
+ * Rounding is to nearest, not truncation: casting 1.999 to DECIMAL(x, 2) gives 2.00. A value of
+ * more digits than the target's width fails instead of wrapping around its backing integer.
+ * Integers are rescaled in integer arithmetic: a floating-point detour is inexact past 2^53.
  */
 struct DecimalCastOperator {
   template <class INPUT_TYPE, class RESULT_TYPE>
-  static auto Operation(INPUT_TYPE input, void *dataptr) -> RESULT_TYPE {
-    auto *data = reinterpret_cast<DecimalCastInput *>(dataptr);
-    if (data->scale_ < 0) {
-      return static_cast<RESULT_TYPE>(
-          std::llround(static_cast<long double>(input) /
-                       static_cast<long double>(NumericHelper::POWERS_OF_TEN[std::abs(data->scale_)])));
+  static auto Operation(INPUT_TYPE input, idx_t idx, void *dataptr) -> RESULT_TYPE {
+    auto *data = reinterpret_cast<ToDecimalInput *>(dataptr);
+    int64_t value = 0;
+    bool in_range = false;
+    if constexpr (std::is_floating_point_v<INPUT_TYPE>) {
+      const auto scaled = std::round(static_cast<long double>(input) * static_cast<long double>(data->factor_));
+      in_range = std::abs(scaled) < static_cast<long double>(data->limit_);  // false for a NaN
+      value = in_range ? static_cast<int64_t>(scaled) : 0;
+    } else if (data->scales_up_) {
+      // Exact: a scale never exceeds its width, so factor_ divides limit_.
+      const auto bound = data->limit_ / data->factor_;
+      if constexpr (std::is_unsigned_v<INPUT_TYPE>) {
+        in_range = static_cast<uint64_t>(input) < static_cast<uint64_t>(bound);
+      } else {
+        in_range = static_cast<int64_t>(input)<bound &&static_cast<int64_t>(input)> - bound;
+      }
+      value = in_range ? static_cast<int64_t>(input) * data->factor_ : 0;
+    } else {
+      const auto wide = static_cast<int64_t>(input);
+      const auto remainder = wide % data->factor_;
+      const auto half = data->factor_ / 2;
+      value = wide / data->factor_ + static_cast<int64_t>(remainder >= half) - static_cast<int64_t>(remainder <= -half);
+      in_range = value < data->limit_ && value > -data->limit_;
     }
-    if (data->scale_ > 0) {
-      return static_cast<RESULT_TYPE>(std::llround(
-          static_cast<long double>(input) * static_cast<long double>(NumericHelper::POWERS_OF_TEN[data->scale_])));
+    return in_range ? static_cast<RESULT_TYPE>(value) : data->Fail<RESULT_TYPE>(idx, "the value is out of range");
+  }
+};
+
+/** @brief Parse a STRING row as a DECIMAL's backing integer. */
+struct StringToDecimalOperator {
+  template <class INPUT_TYPE, class RESULT_TYPE>
+  static auto Operation(INPUT_TYPE input, idx_t idx, void *dataptr) -> RESULT_TYPE {
+    auto *data = reinterpret_cast<ToDecimalInput *>(dataptr);
+    int64_t value = 0;
+    const char *error = nullptr;
+    if (!Decimal::TryParse(input.GetDataUnsafe(), input.Size(), data->width_, data->scale_, value, &error)) {
+      return data->Fail<RESULT_TYPE>(idx, error);
     }
-    return static_cast<RESULT_TYPE>(input);
+    return static_cast<RESULT_TYPE>(value);
   }
 };
 
@@ -155,14 +210,26 @@ static auto VectorStringCastLoop(Vector &source, Vector &result, idx_t count, st
   return input.all_converted_;
 }
 
-template <class SRC, class DST>
-static auto VectorDecimalCastLoop(Vector &source, Vector &result, idx_t count, std::string *error_message) -> bool {
-  (void)error_message;
-  int source_scale =
+/** @brief Run a cast into a DECIMAL, dispatching on its backing integer. */
+template <class SRC, class OP>
+static auto ToDecimalCastSwitch(Vector &source, Vector &result, idx_t count, std::string *error_message) -> bool {
+  const int source_scale =
       source.GetLogicalTypeId() == LogicalTypeId::DECIMAL ? source.GetLogicalType().GetDecimalData().scale_ : 0;
-  int scale = result.GetLogicalType().GetDecimalData().scale_ - source_scale;
-  DecimalCastInput input(result, result.GetLogicalType().GetDecimalData().width_, scale);
-  UnaryExecution::GenericExecute<SRC, DST, DecimalCastOperator>(source, result, count, &input);
+  ToDecimalInput input(result, source_scale, error_message);
+  switch (result.GetType()) {
+    case PhysicalType::SMALLINT:
+      UnaryExecution::GenericExecuteWithIndex<SRC, int16_t, OP>(source, result, count, &input);
+      break;
+    case PhysicalType::INTEGER:
+      UnaryExecution::GenericExecuteWithIndex<SRC, int32_t, OP>(source, result, count, &input);
+      break;
+    case PhysicalType::BIGINT:
+      UnaryExecution::GenericExecuteWithIndex<SRC, int64_t, OP>(source, result, count, &input);
+      break;
+    default:
+      throw NotImplementedException(
+          fmt::format("cast: unsupported DECIMAL backing type {}", LogicalType::NameOf(result.GetType())));
+  }
   return input.all_converted_;
 }
 
@@ -202,19 +269,8 @@ static auto NumericCastSwitch(Vector &source, Vector &result, idx_t count, std::
     case LogicalTypeId::TIMESTAMP:
       // A TIMESTAMP is physically an int64: microseconds since the epoch.
       return VectorCastLoop<SRC, int64_t, NumericTryCast>(source, result, count, error_message);
-    case LogicalTypeId::DECIMAL: {
-      switch (result.GetType()) {
-        case PhysicalType::SMALLINT:
-          return VectorDecimalCastLoop<SRC, int16_t>(source, result, count, error_message);
-        case PhysicalType::INTEGER:
-          return VectorDecimalCastLoop<SRC, int32_t>(source, result, count, error_message);
-        case PhysicalType::BIGINT:
-          return VectorDecimalCastLoop<SRC, int64_t>(source, result, count, error_message);
-        default:
-          throw NotImplementedException(
-              fmt::format("cast: unsupported DECIMAL backing type {}", LogicalType::NameOf(result.GetType())));
-      }
-    }
+    case LogicalTypeId::DECIMAL:
+      return ToDecimalCastSwitch<SRC, DecimalCastOperator>(source, result, count, error_message);
     default:
       throw NotImplementedException(
           fmt::format("cast: unsupported target type {}", LogicalType::NameOf(result.GetLogicalTypeId())));
@@ -250,13 +306,15 @@ struct TryStringToTimestampCast {
 
 /** @brief Parse a STRING source into whatever `result` is typed as. */
 static auto StringCastSwitch(Vector &source, Vector &result, idx_t count, std::string *error_message) -> bool {
-  // DATE and TIMESTAMP share physical types with plain integers; dispatch on the LOGICAL type
-  // first so "2024-01-01" parses as a calendar date instead of failing as an integer literal.
+  // DATE, TIMESTAMP and DECIMAL share physical types with plain integers; dispatch on the LOGICAL
+  // type first so "2024-01-01" parses as a calendar date instead of failing as an integer literal.
   switch (result.GetLogicalTypeId()) {
     case LogicalTypeId::DATE:
       return VectorCastLoop<string_t, int32_t, TryStringToDateCast>(source, result, count, error_message);
     case LogicalTypeId::TIMESTAMP:
       return VectorCastLoop<string_t, int64_t, TryStringToTimestampCast>(source, result, count, error_message);
+    case LogicalTypeId::DECIMAL:
+      return ToDecimalCastSwitch<string_t, StringToDecimalOperator>(source, result, count, error_message);
     default:
       break;
   }
@@ -300,19 +358,8 @@ static auto DecimalCastSwitch(Vector &source, Vector &result, idx_t count, std::
                                                                                           &input);
       return true;
     }
-    case LogicalTypeId::DECIMAL: {
-      switch (result.GetType()) {
-        case PhysicalType::SMALLINT:
-          return VectorDecimalCastLoop<INPUT_TYPE, int16_t>(source, result, count, error_message);
-        case PhysicalType::INTEGER:
-          return VectorDecimalCastLoop<INPUT_TYPE, int32_t>(source, result, count, error_message);
-        case PhysicalType::BIGINT:
-          return VectorDecimalCastLoop<INPUT_TYPE, int64_t>(source, result, count, error_message);
-        default:
-          throw NotImplementedException(
-              fmt::format("cast: unsupported DECIMAL backing type {}", LogicalType::NameOf(result.GetType())));
-      }
-    }
+    case LogicalTypeId::DECIMAL:
+      return ToDecimalCastSwitch<INPUT_TYPE, DecimalCastOperator>(source, result, count, error_message);
     case LogicalTypeId::FLOAT:
       return DecimalToFloatingLoop<INPUT_TYPE, float>(source, result, count);
     case LogicalTypeId::DOUBLE:
