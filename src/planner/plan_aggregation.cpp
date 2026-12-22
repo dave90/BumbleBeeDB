@@ -49,7 +49,8 @@ auto Planner::PlanAggCall(const BoundAggCall &agg_call, const std::vector<Abstra
       // that raw integer in a double and would re-scale it at finalize (SUM/AVG/MIN/MAX come out
       // 10^scale too large). Cast DECIMAL to DOUBLE up front so every aggregate accumulates the
       // real value uniformly (matches the ungrouped path, which already reads values as reals).
-      const auto &type = ret->GetReturnType().GetType();
+      // A copy: GetReturnType returns by value, so a reference into it would dangle.
+      const LogicalType type = ret->GetReturnType().GetType();
       if (type.GetTypeId() == LogicalTypeId::DECIMAL && !(agg_call.is_distinct_ && agg_call.func_name_ == "count")) {
         // Values are deduplicated after this cast, so it must keep different ones apart: a DOUBLE holds
         // any 15-digit decimal, no more. COUNT(DISTINCT) reads no value and keeps the DECIMAL itself.
