@@ -12,6 +12,9 @@
 
 #include "planner/planner.h"
 
+#include <string>
+#include <tuple>
+
 #include "execution/expressions/constant_value_expression.h"
 #include "execution/expressions/subquery_expression.h"
 #include "execution/plans/aggregation_plan.h"
@@ -165,6 +168,71 @@ TEST(PlannerTest, PlanOrderByLimit) {
   const auto &sort = plan->GetChildAt(0);
   ASSERT_EQ(sort->GetType(), PlanType::Sort);
   EXPECT_EQ(dynamic_cast<const SortPlanNode &>(*sort).GetOrderBy().size(), 1U);
+}
+
+TEST(PlannerTest, PlanOrderByHiddenColumn) {
+  auto catalog = MakeTestCatalog();
+  // x is not selected: it rides along as a second column and is dropped above the Limit, which must
+  // stay directly over the Sort to become a TopN.
+  auto plan = TryPlan(*catalog, "SELECT z FROM y ORDER BY x LIMIT 10");
+  ASSERT_EQ(plan->GetType(), PlanType::Projection);
+  ASSERT_EQ(plan->OutputSchema().GetColumnCount(), 1U);
+  EXPECT_EQ(plan->OutputSchema().GetColumn(0).GetName(), "y.z");
+  const auto &limit = plan->GetChildAt(0);
+  ASSERT_EQ(limit->GetType(), PlanType::Limit);
+  const auto &sort = limit->GetChildAt(0);
+  ASSERT_EQ(sort->GetType(), PlanType::Sort);
+  EXPECT_EQ(sort->OutputSchema().GetColumnCount(), 2U);
+  EXPECT_EQ(std::get<2>(dynamic_cast<const SortPlanNode &>(*sort).GetOrderBy()[0])->ToString(), "#0.1");
+}
+
+TEST(PlannerTest, PlanOrderBySelectedKeyAddsNoColumn) {
+  auto catalog = MakeTestCatalog();
+  for (const auto *query :
+       {"SELECT x, z FROM y ORDER BY z", "SELECT x, z AS k FROM y ORDER BY k", "SELECT x, z AS k FROM y ORDER BY y.z",
+        "SELECT x, z + 1 FROM y ORDER BY z + 1", "SELECT x, count(*) FROM y GROUP BY x ORDER BY count(*)",
+        "SELECT x, sum(z) AS s FROM y GROUP BY x ORDER BY sum(z)"}) {
+    auto plan = TryPlan(*catalog, query);
+    ASSERT_EQ(plan->GetType(), PlanType::Sort) << query;
+    EXPECT_EQ(plan->OutputSchema().GetColumnCount(), 2U) << query;
+    EXPECT_EQ(std::get<2>(dynamic_cast<const SortPlanNode &>(*plan).GetOrderBy()[0])->ToString(), "#0.1") << query;
+  }
+}
+
+TEST(PlannerTest, OrderByAliasWinsOverTheColumnItShadows) {
+  auto catalog = MakeTestCatalog();
+  const auto sort_key = [&](const std::string &query) {
+    auto sort = FindPlanNode(TryPlan(*catalog, query), PlanType::Sort);
+    return std::get<2>(dynamic_cast<const SortPlanNode &>(*sort).GetOrderBy()[0])->ToString();
+  };
+  EXPECT_EQ(sort_key("SELECT z AS k, x AS z FROM y ORDER BY z"), "#0.1");
+  EXPECT_EQ(sort_key("SELECT x AS z, z AS k FROM y ORDER BY z"), "#0.0");
+  EXPECT_EQ(sort_key("SELECT z AS k, x AS z FROM y ORDER BY y.z"), "#0.0");
+  EXPECT_EQ(sort_key("SELECT x, z AS k FROM y ORDER BY z"), "#0.1") << "the column behind an alias still resolves";
+}
+
+TEST(PlannerTest, PlanOrderByAggregate) {
+  auto catalog = MakeTestCatalog();
+  const auto aggregates = [&](const std::string &query) {
+    auto agg = FindPlanNode(TryPlan(*catalog, query), PlanType::Aggregation);
+    return dynamic_cast<const AggregationPlanNode &>(*agg).GetAggregates().size();
+  };
+  EXPECT_EQ(aggregates("SELECT x, count(*) FROM y GROUP BY x ORDER BY count(*)"), 1U) << "computed once";
+  EXPECT_EQ(aggregates("SELECT x FROM y GROUP BY x ORDER BY count(*)"), 1U);
+  EXPECT_EQ(aggregates("SELECT x, count(z) FROM y GROUP BY x ORDER BY count(*)"), 2U);
+  // 1 and '1' print the same but are different arguments.
+  EXPECT_EQ(aggregates("SELECT x, max(1) FROM y GROUP BY x ORDER BY max('1')"), 2U);
+
+  auto plan = TryPlan(*catalog, "SELECT x FROM y GROUP BY x ORDER BY count(*)");
+  EXPECT_EQ(plan->GetType(), PlanType::Projection);
+  EXPECT_EQ(plan->OutputSchema().GetColumnCount(), 1U);
+}
+
+TEST(PlannerTest, OrderByHiddenColumnNeedsOneValuePerRow) {
+  auto catalog = MakeTestCatalog();
+  EXPECT_THROW(TryPlan(*catalog, "SELECT DISTINCT z FROM y ORDER BY x"), Exception);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT z FROM y GROUP BY z ORDER BY x"), Exception);
+  EXPECT_NO_THROW(TryPlan(*catalog, "SELECT DISTINCT z FROM y ORDER BY z + 1"));
 }
 
 TEST(PlannerTest, PlanSubqueryInFrom) {

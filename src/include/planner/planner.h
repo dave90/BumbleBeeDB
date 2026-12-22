@@ -159,7 +159,27 @@ class Planner {
   auto PlanConstant(const BoundConstant &expr, const std::vector<AbstractPlanNodeRef> &children)
       -> AbstractExpressionRef;
 
-  auto PlanSelectAgg(const SelectStatement &statement, AbstractPlanNodeRef child) -> AbstractPlanNodeRef;
+  /**
+   * @brief Plan an aggregating SELECT up to its projection: aggregation, HAVING, SELECT list.
+   *
+   * @param statement The SELECT.
+   * @param hidden The ORDER BY keys to carry as extra columns, see PlanSelectList.
+   * @param child The plan of the FROM and WHERE clauses.
+   * @return AbstractPlanNodeRef The projection over the aggregation.
+   */
+  auto PlanSelectAgg(const SelectStatement &statement, const std::vector<BoundExpression *> &hidden,
+                     AbstractPlanNodeRef child) -> AbstractPlanNodeRef;
+
+  /**
+   * @brief Project the SELECT list, followed by the ORDER BY keys it does not provide.
+   *
+   * @param statement The SELECT.
+   * @param hidden The ORDER BY keys to append. PlanSelect sorts on them and then drops them.
+   * @param child The plan supplying the columns (an aggregation's output, for an aggregating SELECT).
+   * @return AbstractPlanNodeRef The projection.
+   */
+  auto PlanSelectList(const SelectStatement &statement, const std::vector<BoundExpression *> &hidden,
+                      AbstractPlanNodeRef child) -> AbstractPlanNodeRef;
 
   /**
    * @brief Apply a bound WHERE clause to `plan`, flattening its subquery conjuncts into joins.

@@ -1,0 +1,44 @@
+# ORDER BY a column that is not selected, over an external table: the hidden key must survive column
+# pruning, the TopN's dynamic filter on the scan and late materialization. Every INSERT writes its
+# own part file.
+# config: threads=4
+
+statement ok
+CREATE TABLE t (k BIGINT, s VARCHAR, a INT, b VARCHAR, c DOUBLE) WITH (format='parquet', location='${TMPDIR}');
+
+statement ok
+INSERT INTO t VALUES (30, 'x', 1, 'b1', 1.5), (31, '', 2, 'b2', 2.5), (32, 'y', 3, NULL, 3.5);
+
+statement ok
+INSERT INTO t VALUES (10, 'z', 4, 'a long string that is not inlined', 4.5), (11, '', 5, 'b5', NULL);
+
+statement ok
+INSERT INTO t VALUES (NULL, 'x', 6, 'b6', 6.5), (20, 'x', 7, 'b7', 7.5);
+
+# The shape of ClickBench q24.
+query
+SELECT s FROM t WHERE s <> '' ORDER BY k LIMIT 3;
+----
+'z'
+'x'
+'x'
+
+# Wide enough for late materialization: only k decides which rows are kept.
+query
+SELECT s, a, b, c FROM t ORDER BY k LIMIT 3;
+----
+'z' 4 'a long string that is not inlined' 4.5
+'' 5 'b5' NULL
+'x' 7 'b7' 7.5
+
+query
+SELECT s, a, b, c FROM t ORDER BY k DESC LIMIT 2 OFFSET 1;
+----
+'y' 3 NULL 3.5
+'' 2 'b2' 2.5
+
+query
+SELECT s, COUNT(*) FROM t GROUP BY s ORDER BY COUNT(*) DESC, s LIMIT 2;
+----
+'x' 3
+'' 2
