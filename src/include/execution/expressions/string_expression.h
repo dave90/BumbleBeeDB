@@ -68,8 +68,8 @@ class StringExpression : public AbstractExpression {
    */
   StringExpression(AbstractExpressionRef arg, StringExpressionType expr_type)
       : AbstractExpression({std::move(arg)}, Column::Make("<val>", LogicalType(expr_type == StringExpressionType::Length
-                                                                         ? LogicalTypeId::BIGINT
-                                                                         : LogicalTypeId::STRING))),
+                                                                                   ? LogicalTypeId::BIGINT
+                                                                                   : LogicalTypeId::STRING))),
         expr_type_{expr_type} {
     if (GetChildAt(0)->GetReturnType().GetType() != LogicalType(LogicalTypeId::STRING)) {
       throw NotImplementedException("expected the argument to be a string");
