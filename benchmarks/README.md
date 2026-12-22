@@ -114,7 +114,9 @@ noise: each DML test runs once.
 
 33 of the 43 ClickBench queries are in the suite. q15, q16, q18, q24, q27, q38, q40, q41 and q42 were
 added and timed a day later (2026-12-22): they are in the chart but not in the mean. q18 and q42 wrap
-`EventTime` in `to_timestamp()`, since the parquet file stores it as an integer (Unix seconds).
+`EventTime` in `to_timestamp()`, since the parquet file stores it as an integer (Unix seconds). The q18,
+q27 and q42 times come from a separate run that alternated the two engines (best of 4, 6 and 8), so no
+results CSV holds them.
 q24 adds a `SearchPhrase` tie-breaker to the official query, whose `LIMIT` cuts through rows with the
 same `EventTime`. Two queries have no matching output:
 

@@ -1,6 +1,7 @@
-# GROUP BY may name a SELECT alias (of any expression: group_by/group_by_expression.slt), here of a plain column (`l_suppkey AS supplier_no ... GROUP BY
-# supplier_no`, the TPC-H q15 view shape). The alias resolves to the UNDERLYING column — GROUP BY
-# runs on the aggregation's input. A FROM-scope column of the same name wins over the alias.
+# GROUP BY may name a SELECT alias, here of a plain column (`l_suppkey AS supplier_no ... GROUP BY
+# supplier_no`, the TPC-H q15 view shape); for expressions see group_by/group_by_expression.slt. The
+# alias resolves to the UNDERLYING column — GROUP BY runs on the aggregation's input. A FROM-scope
+# column of the same name wins over the alias.
 
 statement ok
 CREATE TABLE li (sk INT, price INT);

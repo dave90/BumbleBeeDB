@@ -28,8 +28,9 @@ auto Timestamp::FromEpochNano(int64_t ns) -> timestamp_t { return ns / 1000; }
 auto Timestamp::FromEpochMicroSeconds(int64_t micros) -> timestamp_t { return micros; }
 
 auto Timestamp::GetTime(timestamp_t timestamp) -> int64_t {
-  auto days = Timestamp::GetDate(timestamp);
-  return timestamp - (static_cast<int64_t>(days) * MICROS_PER_DAY);
+  // Not `timestamp - midnight`: midnight of the first representable day is out of the int64 range.
+  const auto time = timestamp % MICROS_PER_DAY;
+  return time < 0 ? time + MICROS_PER_DAY : time;
 }
 
 auto Timestamp::GetDate(timestamp_t timestamp) -> date_t {
@@ -59,7 +60,7 @@ void Timestamp::Convert(int64_t dtime, int32_t &hour, int32_t &min, int32_t &sec
 
 void Timestamp::Convert(timestamp_t timestamp, date_t &out_date, int64_t &out_time) {
   out_date = GetDate(timestamp);
-  out_time = timestamp - (static_cast<int64_t>(out_date) * MICROS_PER_DAY);
+  out_time = GetTime(timestamp);
 }
 
 auto Timestamp::Length(int32_t time[], char micro_buffer[]) -> idx_t {

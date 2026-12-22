@@ -15,9 +15,9 @@
 #include <string>
 #include <tuple>
 
+#include "common/exception.h"
 #include "execution/expressions/constant_value_expression.h"
 #include "execution/expressions/subquery_expression.h"
-#include "common/exception.h"
 #include "execution/plans/aggregation_plan.h"
 #include "execution/plans/filter_plan.h"
 #include "execution/plans/hash_join_plan.h"
@@ -137,6 +137,8 @@ TEST(PlannerTest, GroupedExpressionReadsTheKeyColumn) {
   EXPECT_THROW(TryPlan(*catalog, "SELECT z, count(*) FROM y GROUP BY z + 1"), Exception);
   EXPECT_THROW(TryPlan(*catalog, "SELECT z + 2, count(*) FROM y GROUP BY z + 1"), Exception);
   EXPECT_THROW(TryBind(*catalog, "SELECT count(*) AS n FROM y GROUP BY n"), BinderException);
+  // `x` is in both tables: ambiguous, whatever the alias says.
+  EXPECT_THROW(TryBind(*catalog, "SELECT a.x + 1 AS x, count(*) FROM a, b GROUP BY x"), BinderException);
 }
 
 TEST(PlannerTest, PlanCountStar) {
