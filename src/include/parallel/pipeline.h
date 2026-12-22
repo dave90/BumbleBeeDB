@@ -56,7 +56,8 @@ class Pipeline {
 
   std::atomic<idx_t> dependencies_remaining_{0};
   std::atomic<idx_t> tasks_remaining_{0};
-  std::atomic<idx_t> finalize_tasks_remaining_{0};  // finalize-task seam, armed to 1 today
+  std::atomic<idx_t> finalize_tasks_remaining_{0};
+  std::atomic<bool> no_output_possible_{false};  // some Finalize task said NO_OUTPUT_POSSIBLE
   std::atomic<idx_t> finalize_stage_{0};
   std::atomic<bool> dead_{false};  // an upstream NO_OUTPUT_POSSIBLE: run with an empty source
   std::atomic<bool> stop_{false};  // LIMIT satisfied: all tasks bail

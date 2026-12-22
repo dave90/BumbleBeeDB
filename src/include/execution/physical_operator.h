@@ -167,6 +167,11 @@ class PhysicalOperator {
   virtual void Combine(ExecutionContext &context, GlobalSinkState &gstate, LocalSinkState &lstate) const;
   virtual auto Finalize(ClientContext &context, GlobalSinkState &gstate, idx_t stage, idx_t task_idx,
                         idx_t task_count) const -> SinkFinalizeType;
+  /** How many tasks Finalize is worth splitting into, asked once after the last Combine. The executor
+   * may run fewer; `Finalize` learns the actual `task_count` and must do all the work between them. */
+  virtual auto FinalizeTaskCount(ClientContext & /*context*/, const GlobalSinkState & /*gstate*/) const -> idx_t {
+    return 1;
+  }
   virtual auto ParallelSink() const -> bool { return true; }
   /** True when this sink's output order must match the serial input order. Such a sink may run
    * in parallel only over a source that provides batch indexes (and with no operator in between

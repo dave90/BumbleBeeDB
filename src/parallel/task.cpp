@@ -52,4 +52,10 @@ void PipelineTask::Execute() {
   executor_.TaskFinished();
 }
 
+void FinalizeTask::Execute() {
+  // Same order as PipelineTask: releasing dependents (A) comes before giving up our own count (B).
+  executor_.RunFinalizeTask(pipeline_, task_idx_, task_count_);
+  executor_.TaskFinished();
+}
+
 }  // namespace bumblebee

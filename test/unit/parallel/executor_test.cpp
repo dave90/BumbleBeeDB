@@ -13,11 +13,13 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <vector>
 
 #include "catalog/catalog.h"
+#include "common/exception.h"
 #include "concurrency/transaction_manager.h"
 #include "execution/physical_operator.h"
 #include "gtest/gtest.h"
@@ -295,6 +297,68 @@ TEST(ExecutorTest, PeakTaskDemandTakesTheWidestLinkOfAChain) {
   ASSERT_EQ(executor.Pipelines().size(), 2u);
   EXPECT_EQ(executor.PeakTaskDemand(), 5u);  // max(5, 1), not 6
   executor.ExecuteQuery();
+}
+
+/** @brief A breaker whose Finalize asks for several tasks, one of which may throw. */
+class MockParallelFinalize : public MockBreaker {
+ public:
+  MockParallelFinalize(std::unique_ptr<PhysicalOperator> child, idx_t tasks, bool fail)
+      : MockBreaker(std::move(child)), tasks_(tasks), fail_(fail) {}
+
+  auto FinalizeTaskCount(ClientContext & /*ctx*/, const GlobalSinkState & /*g*/) const -> idx_t override {
+    return tasks_;
+  }
+  auto Finalize(ClientContext & /*ctx*/, GlobalSinkState & /*g*/, idx_t /*stage*/, idx_t task_idx,
+                idx_t task_count) const -> SinkFinalizeType override {
+    task_count_.store(task_count);
+    ran_.fetch_add(idx_t{1} << (4 * task_idx));  // one hex digit per task index
+    if (fail_ && task_idx == task_count - 1) {
+      throw ExecutionException("finalize failed");
+    }
+    return SinkFinalizeType::READY;
+  }
+  auto GetData(ExecutionContext & /*ctx*/, DataChunk & /*output*/, GlobalSourceState & /*g*/,
+               LocalSourceState & /*l*/) const -> SourceResultType override {
+    ran_when_read_.store(ran_.load());
+    return SourceResultType::FINISHED;
+  }
+
+  idx_t tasks_;
+  bool fail_;
+  mutable std::atomic<idx_t> ran_{0};
+  mutable std::atomic<idx_t> ran_when_read_{0};
+  mutable std::atomic<idx_t> task_count_{0};
+};
+
+// Every Finalize task runs exactly once, no more of them than there are threads, and the pipeline
+// that reads the sink starts only after the last one.
+TEST(ExecutorTest, ParallelFinalizeRunsEveryTaskBeforeTheDependents) {
+  for (int rep = 0; rep < 50; rep++) {
+    Harness h;
+    h.client.config_.max_threads_ = 4;
+    auto scan = std::make_unique<MockWideScan>(std::vector<int>{1, 2, 3, 4}, 1, /*threads=*/4);
+    auto breaker = std::make_unique<MockParallelFinalize>(std::move(scan), /*tasks=*/100, /*fail=*/false);
+    const auto &op = *breaker;
+    auto collector = std::make_unique<MockCollector>(std::move(breaker));
+    Executor executor(h.client);
+    executor.Initialize(*collector);
+    executor.ExecuteQuery();
+    EXPECT_EQ(op.task_count_.load(), 4u);
+    EXPECT_EQ(op.ran_when_read_.load(), 0x1111u);
+  }
+}
+
+TEST(ExecutorTest, AFailedFinalizeTaskFailsTheQuery) {
+  Harness h;
+  h.client.config_.max_threads_ = 4;
+  auto scan = std::make_unique<MockWideScan>(std::vector<int>{1, 2}, 1, /*threads=*/4);
+  auto breaker = std::make_unique<MockParallelFinalize>(std::move(scan), /*tasks=*/3, /*fail=*/true);
+  const auto &op = *breaker;
+  auto collector = std::make_unique<MockCollector>(std::move(breaker));
+  Executor executor(h.client);
+  executor.Initialize(*collector);
+  EXPECT_THROW(executor.ExecuteQuery(), ExecutionException);
+  EXPECT_EQ(op.ran_when_read_.load(), 0u) << "the dependent pipeline must not run";
 }
 
 }  // namespace bumblebee
