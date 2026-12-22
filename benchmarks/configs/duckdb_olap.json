@@ -264,10 +264,31 @@
       "num_tries": 1
     },
     {
+      "test": "tpch_q06",
+      "file": "tpch/q06.sql",
+      "timeout": 120
+    },
+    {
+      "test": "tpch_q07",
+      "file": "tpch/q07.sql",
+      "timeout": 120
+    },
+    {
+      "test": "tpch_q08",
+      "file": "tpch/q08.sql",
+      "timeout": 120
+    },
+    {
       "test": "tpch_q10",
       "file": "tpch/q10.sql",
       "timeout": 90,
       "num_tries": 1
+    },
+    {
+      "test": "tpch_q11",
+      "file": "tpch/q11.sql",
+      "timeout": 120,
+      "note": "the fraction is 0.0001 / SF, so 0.00002 at SF5"
     },
     {
       "test": "tpch_q12",
@@ -285,9 +306,25 @@
       "timeout": 300
     },
     {
+      "test": "tpch_q16",
+      "file": "tpch/q16.sql",
+      "timeout": 120
+    },
+    {
       "test": "tpch_q17",
       "file": "tpch/q17.sql",
       "timeout": 300
+    },
+    {
+      "test": "tpch_q18",
+      "file": "tpch/q18.sql",
+      "timeout": 120
+    },
+    {
+      "test": "tpch_q22",
+      "file": "tpch/q22.sql",
+      "timeout": 120,
+      "note": "deviation from the official query: substring(c_phone from 1 for 2) is written with regexp_replace on both engines, since BumbleBeeDB has no substring"
     },
     {
       "test": "tpch_mq07",
