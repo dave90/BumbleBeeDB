@@ -466,7 +466,6 @@ TEST_F(CopyNullTest, ListSourceNullRowWithGarbageEntryIsNotDereferenced) {
   EXPECT_TRUE(target.GetValue(2) == Value::List(list_type, {Value(8), Value(9)}));
 }
 
-
 TEST_F(VectorOperationsCopyTest, ScatterWritesOnlyTheSelectedRows) {
   for (idx_t i = 0; i < TEST_COUNT; i++) {
     target_->SetValue(i, Value(-1));

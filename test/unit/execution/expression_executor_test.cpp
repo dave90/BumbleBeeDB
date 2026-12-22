@@ -455,7 +455,6 @@ TEST(ExpressionExecutorTest, ConcurrentRegexpReplaceOverASharedExpression) {
   EXPECT_EQ(matching, std::vector<int>(THREADS, 3 * ROWS));
 }
 
-
 static auto Compare(AbstractExpressionRef left, AbstractExpressionRef right, ComparisonType type)
     -> AbstractExpressionRef {
   return std::make_shared<ComparisonExpression>(std::move(left), std::move(right), type);
@@ -507,10 +506,10 @@ TEST(ExpressionExecutorTest, CaseIsLazy) {
   const auto s = std::make_shared<ColumnValueExpression>(0, 0, Column::Make("s", string_type));
   const auto text = [](const char *t) { return std::make_shared<ConstantValueExpression>(Value(t)); };
   const auto as_int = std::make_shared<CastExpression>(s, kInt, /*strict=*/true);
-  const CaseExpression expr({Compare(s, text(""), ComparisonType::Equal), Const(0),
-                             Compare(s, text("x"), ComparisonType::Equal), Const(-1),
-                             Compare(as_int, Const(10), ComparisonType::GreaterThan), as_int, Const(1)},
-                            kInt);
+  const CaseExpression expr(
+      {Compare(s, text(""), ComparisonType::Equal), Const(0), Compare(s, text("x"), ComparisonType::Equal), Const(-1),
+       Compare(as_int, Const(10), ComparisonType::GreaterThan), as_int, Const(1)},
+      kInt);
   ExpressionExecutor exec(expr);
   Vector out(kInt);
   exec.ExecuteExpression(chunk, out);
