@@ -1,0 +1,23 @@
+# One INSERT writing several vectors into one part file (issue #21): on the small-vector build every 4 rows
+# are their own vector, and NULLs leave each vector with a different number of stored values.
+
+statement ok
+CREATE TABLE p (a BIGINT, s VARCHAR, b BOOLEAN) WITH (format='parquet', location='${TMPDIR}');
+
+statement ok
+INSERT INTO p VALUES (1, 'one', CAST(1 AS BOOLEAN)), (2, NULL, NULL), (3, 'three', CAST(0 AS BOOLEAN)), (NULL, 'four', CAST(1 AS BOOLEAN)), (5, 'five', CAST(1 AS BOOLEAN)), (6, 'a string that is not inlined', NULL), (7, NULL, CAST(0 AS BOOLEAN)), (8, 'eight', CAST(1 AS BOOLEAN)), (9, 'nine', CAST(0 AS BOOLEAN)), (10, 'ten', CAST(1 AS BOOLEAN)), (11, 'eleven', CAST(0 AS BOOLEAN));
+
+query rowsort
+SELECT a, s, b FROM p;
+----
+1 'one' true
+2 NULL NULL
+3 'three' false
+NULL 'four' true
+5 'five' true
+6 'a string that is not inlined' NULL
+7 NULL false
+8 'eight' true
+9 'nine' false
+10 'ten' true
+11 'eleven' false
