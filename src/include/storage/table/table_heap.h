@@ -155,6 +155,9 @@ class TableHeap : public TableStorage {
     auto Count() const -> idx_t { return offsets.size(); }
   };
 
+  /** @brief Compute the byte sizes of every row in `chunk` (fixed width + varlen payloads). */
+  auto ComputeRowSizes(DataChunk &chunk) const -> std::vector<uint32_t>;
+
   /** @brief Scatter every row of `chunk` into a contiguous RowLayout byte buffer (one SIMD pass). */
   auto ScatterChunk(DataChunk &chunk) -> ScatteredRows;
 
@@ -167,9 +170,6 @@ class TableHeap : public TableStorage {
   auto AcquireTablePageWriteLock(RID rid) -> WritePageGuard { return bpm_->WritePage(rid.GetPageId()); }
 
  private:
-  /** @brief Compute the byte sizes of every row in `chunk` (fixed width + varlen payloads). */
-  auto ComputeRowSizes(DataChunk &chunk) const -> std::vector<uint32_t>;
-
   BufferPoolManager *bpm_;
   SchemaRef schema_;
   RowLayout layout_;
