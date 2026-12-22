@@ -262,6 +262,19 @@ class VectorOperations {
   /** @brief Copy through a source selection, scattering into `target` through `target_sel`. */
   static void Copy(const Vector &source, Vector &target, const SelectionVector &sel, const SelectionVector *target_sel,
                    idx_t source_count, idx_t source_offset, idx_t target_offset);
+
+  /**
+   * @brief Write the first `count` rows of `source` into `target`, row i at position `target_sel[i]`.
+   *
+   * Unlike Copy, string bytes are NOT copied: the target's handles point into the source's heap, which
+   * the target keeps alive. NULLs are carried over.
+   *
+   * @param source The vector to read, in any encoding.
+   * @param target The FLAT vector to write, of the same physical type.
+   * @param target_sel Where each row goes.
+   * @param count The number of rows.
+   */
+  static void Scatter(Vector &source, Vector &target, const SelectionVector &target_sel, idx_t count);
 };
 
 }  // namespace bumblebee

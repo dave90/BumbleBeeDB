@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "common/exception.h"
+#include "type/physical_type_dispatch.h"
 #include "type/vector/operations/vector_operations.h"
 
 namespace bumblebee {
@@ -284,6 +285,68 @@ void VectorOperations::Copy(const Vector &source, Vector &target, const Selectio
 
   if (target_vtype != VectorType::FLAT_VECTOR) {
     target.SetVectorType(target_vtype);
+  }
+}
+
+template <class T>
+static void TemplatedScatter(const Vector &source, const VectorData &sdata, Vector &target,
+                             const SelectionVector &target_sel, idx_t count) {
+  const auto *ldata = reinterpret_cast<const T *>(sdata.data_);
+  auto *tdata = FlatVector::GetData<T>(target);
+  if (source.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+    const T value = ldata[0];
+    for (idx_t i = 0; i < count; i++) {
+      tdata[target_sel.GetIndex(i)] = value;
+    }
+    return;
+  }
+  for (idx_t i = 0; i < count; i++) {
+    tdata[target_sel.GetIndex(i)] = ldata[sdata.sel_->GetIndex(i)];
+  }
+}
+
+void VectorOperations::Scatter(Vector &source, Vector &target, const SelectionVector &target_sel, idx_t count) {
+  BUMBLEBEE_ASSERT(source.GetType() == target.GetType(),
+                   "VectorOperations::Scatter: the source and the target have different types");
+  BUMBLEBEE_ASSERT(target.GetVectorType() == VectorType::FLAT_VECTOR,
+                   "VectorOperations::Scatter: the target must be a flat vector");
+  if (count == 0) {
+    return;
+  }
+  const auto type = source.GetType();
+  if (type == PhysicalType::LIST || type == PhysicalType::ARRAY) {
+    // The elements have to move into the target's child: that is Copy's job.
+    Copy(source, target, FlatVector::INCREMENTAL_SELECTION_VECTOR, &target_sel, count, 0, 0);
+    return;
+  }
+
+  VectorData sdata;
+  source.Orrify(count, sdata);
+  const bool all_valid = sdata.validity_->AllValid();
+  DispatchNumericAndStringPhysicalType(
+      type, [&]<class T>() { TemplatedScatter<T>(source, sdata, target, target_sel, count); },
+      [&]() {
+        throw NotImplementedException(
+            fmt::format("VectorOperations::Scatter: unsupported type {}", LogicalType::NameOf(type)));
+      });
+  if (type == PhysicalType::STRING) {
+    if (!all_valid) {
+      // The handle of a NULL row is indeterminate: never let it out.
+      auto *tdata = FlatVector::GetData<string_t>(target);
+      for (idx_t i = 0; i < count; i++) {
+        if (!sdata.validity_->RowIsValid(sdata.sel_->GetIndex(i))) {
+          tdata[target_sel.GetIndex(i)] = string_t("", 0);
+        }
+      }
+    }
+    StringVector::AddHeapReference(target, source);
+  }
+
+  if (!all_valid || !target.Validity().AllValid()) {
+    ValidityMask &tmask = FlatVector::Validity(target);
+    for (idx_t i = 0; i < count; i++) {
+      tmask.Set(target_sel.GetIndex(i), sdata.validity_->RowIsValid(sdata.sel_->GetIndex(i)));
+    }
   }
 }
 

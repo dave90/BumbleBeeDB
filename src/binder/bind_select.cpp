@@ -35,6 +35,7 @@
 #include "binder/expressions/bound_column_ref.h"
 #include "binder/expressions/bound_constant.h"
 #include "binder/expressions/bound_func_call.h"
+#include "binder/expressions/bound_case.h"
 #include "binder/expressions/bound_in_expr.h"
 #include "binder/expressions/bound_outer_column_ref.h"
 #include "binder/expressions/bound_star.h"
@@ -1013,6 +1014,25 @@ auto Binder::BindBoolExpr(duckdb_libpgquery::PGBoolExpr *root) -> std::unique_pt
   UNREACHABLE("We should have handled all cases!");
 }
 
+auto Binder::BindCase(duckdb_libpgquery::PGCaseExpr *root) -> std::unique_ptr<BoundExpression> {
+  std::vector<std::unique_ptr<BoundExpression>> children;
+  for (auto *cell = root->args->head; cell != nullptr; cell = cell->next) {
+    auto *when = reinterpret_cast<duckdb_libpgquery::PGCaseWhen *>(cell->data.ptr_value);
+    auto condition = BindExpression(reinterpret_cast<duckdb_libpgquery::PGNode *>(when->expr));
+    if (root->arg != nullptr) {
+      // Bound again for every WHEN: a bound tree has a single owner, so the operand cannot be shared.
+      condition = std::make_unique<BoundBinaryOp>(
+          "=", BindExpression(reinterpret_cast<duckdb_libpgquery::PGNode *>(root->arg)), std::move(condition));
+    }
+    children.push_back(std::move(condition));
+    children.push_back(BindExpression(reinterpret_cast<duckdb_libpgquery::PGNode *>(when->result)));
+  }
+  children.push_back(root->defresult != nullptr
+                         ? BindExpression(reinterpret_cast<duckdb_libpgquery::PGNode *>(root->defresult))
+                         : std::make_unique<BoundConstant>(Value::Null()));
+  return std::make_unique<BoundCase>(std::move(children));
+}
+
 auto Binder::BindExpression(duckdb_libpgquery::PGNode *node) -> std::unique_ptr<BoundExpression> {
   BUMBLEBEE_ASSERT(node != nullptr, "nullptr");
   switch (node->type) {
@@ -1041,6 +1061,8 @@ auto Binder::BindExpression(duckdb_libpgquery::PGNode *node) -> std::unique_ptr<
       const bool negated = null_test->nulltesttype == duckdb_libpgquery::IS_NOT_NULL;
       return std::make_unique<BoundUnaryOp>(negated ? "is_not_null" : "is_null", std::move(arg));
     }
+    case duckdb_libpgquery::T_PGCaseExpr:
+      return BindCase(reinterpret_cast<duckdb_libpgquery::PGCaseExpr *>(node));
     case duckdb_libpgquery::T_PGSubLink:
       return BindSubLink(reinterpret_cast<duckdb_libpgquery::PGSubLink *>(node));
     default:

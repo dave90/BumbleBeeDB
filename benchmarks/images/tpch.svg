@@ -1,23 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="462" viewBox="0 0 760 462" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
-<rect width="760" height="462" fill="#ffffff" rx="8"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="530" viewBox="0 0 760 530" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<rect width="760" height="530" fill="#ffffff" rx="8"/>
 <text x="20" y="30" font-size="17" font-weight="600" fill="#191919">TPC-H: BumbleBeeDB vs DuckDB</text>
-<text x="20" y="50" font-size="12" fill="#666666">30M-row lineitem (~SF5) · best wall time per query · geomean 1.56</text>
+<text x="20" y="50" font-size="12" fill="#666666">30M-row lineitem (~SF5) · best wall time per query · geomean 1.56 over the queries of the first run</text>
 <rect x="20" y="64" width="12" height="12" fill="#257de0" rx="2"/><text x="38" y="74" font-size="12" fill="#191919">DuckDB</text>
 <rect x="110" y="64" width="12" height="12" fill="#f47230" rx="2"/><text x="128" y="74" font-size="12" fill="#191919">BumbleBeeDB</text>
 <text x="740" y="74" font-size="11" fill="#666666" text-anchor="end">ratio</text>
-<line x1="110.0" x2="110.0" y1="88" y2="398" stroke="#e7e7e7"/>
-<text x="110.0" y="414" font-size="11" fill="#666666" text-anchor="middle">0.01 s</text>
-<line x1="209.2" x2="209.2" y1="88" y2="398" stroke="#e7e7e7"/>
-<text x="209.2" y="414" font-size="11" fill="#666666" text-anchor="middle">0.02 s</text>
-<line x1="340.4" x2="340.4" y1="88" y2="398" stroke="#e7e7e7"/>
-<text x="340.4" y="414" font-size="11" fill="#666666" text-anchor="middle">0.05 s</text>
-<line x1="439.6" x2="439.6" y1="88" y2="398" stroke="#e7e7e7"/>
-<text x="439.6" y="414" font-size="11" fill="#666666" text-anchor="middle">0.1 s</text>
-<line x1="538.8" x2="538.8" y1="88" y2="398" stroke="#e7e7e7"/>
-<text x="538.8" y="414" font-size="11" fill="#666666" text-anchor="middle">0.2 s</text>
-<line x1="670.0" x2="670.0" y1="88" y2="398" stroke="#e7e7e7"/>
-<text x="670.0" y="414" font-size="11" fill="#666666" text-anchor="middle">0.5 s</text>
-<text x="390.0" y="432" font-size="11" fill="#666666" text-anchor="middle">time (s, log scale)</text>
+<line x1="110.0" x2="110.0" y1="88" y2="466" stroke="#e7e7e7"/>
+<text x="110.0" y="482" font-size="11" fill="#666666" text-anchor="middle">0.01 s</text>
+<line x1="209.2" x2="209.2" y1="88" y2="466" stroke="#e7e7e7"/>
+<text x="209.2" y="482" font-size="11" fill="#666666" text-anchor="middle">0.02 s</text>
+<line x1="340.4" x2="340.4" y1="88" y2="466" stroke="#e7e7e7"/>
+<text x="340.4" y="482" font-size="11" fill="#666666" text-anchor="middle">0.05 s</text>
+<line x1="439.6" x2="439.6" y1="88" y2="466" stroke="#e7e7e7"/>
+<text x="439.6" y="482" font-size="11" fill="#666666" text-anchor="middle">0.1 s</text>
+<line x1="538.8" x2="538.8" y1="88" y2="466" stroke="#e7e7e7"/>
+<text x="538.8" y="482" font-size="11" fill="#666666" text-anchor="middle">0.2 s</text>
+<line x1="670.0" x2="670.0" y1="88" y2="466" stroke="#e7e7e7"/>
+<text x="670.0" y="482" font-size="11" fill="#666666" text-anchor="middle">0.5 s</text>
+<text x="390.0" y="500" font-size="11" fill="#666666" text-anchor="middle">time (s, log scale)</text>
 <text x="100" y="112.0" font-size="12" fill="#191919" text-anchor="end">q01</text>
 <path d="M110.0,97.0 H517.3 A4,4 0 0 1 521.3,101.0 V104.0 A4,4 0 0 1 517.3,108.0 H110.0 Z" fill="#257de0"><title>q01 DuckDB: 0.177 s</title></path>
 <path d="M110.0,110.0 H602.1 A4,4 0 0 1 606.1,114.0 V117.0 A4,4 0 0 1 602.1,121.0 H110.0 Z" fill="#f47230"><title>q01 BumbleBeeDB: 0.320 s</title></path>
@@ -42,18 +42,26 @@
 <path d="M110.0,267.0 H548.5 A4,4 0 0 1 552.5,271.0 V274.0 A4,4 0 0 1 548.5,278.0 H110.0 Z" fill="#257de0"><title>q10 DuckDB: 0.220 s</title></path>
 <path d="M110.0,280.0 H565.6 A4,4 0 0 1 569.6,284.0 V287.0 A4,4 0 0 1 565.6,291.0 H110.0 Z" fill="#f47230"><title>q10 BumbleBeeDB: 0.248 s</title></path>
 <text x="740" y="282.0" font-size="12" fill="#191919" text-anchor="end">1.13x</text>
-<text x="100" y="316.0" font-size="12" fill="#191919" text-anchor="end">q15</text>
-<path d="M110.0,301.0 H495.5 A4,4 0 0 1 499.5,305.0 V308.0 A4,4 0 0 1 495.5,312.0 H110.0 Z" fill="#257de0"><title>q15 DuckDB: 0.152 s</title></path>
-<path d="M110.0,314.0 H565.0 A4,4 0 0 1 569.0,318.0 V321.0 A4,4 0 0 1 565.0,325.0 H110.0 Z" fill="#f47230"><title>q15 BumbleBeeDB: 0.247 s</title></path>
-<text x="740" y="316.0" font-size="12" fill="#191919" text-anchor="end">1.62x</text>
-<text x="100" y="350.0" font-size="12" fill="#191919" text-anchor="end">q17</text>
-<path d="M110.0,335.0 H466.4 A4,4 0 0 1 470.4,339.0 V342.0 A4,4 0 0 1 466.4,346.0 H110.0 Z" fill="#257de0"><title>q17 DuckDB: 0.124 s</title></path>
-<path d="M110.0,348.0 H571.3 A4,4 0 0 1 575.3,352.0 V355.0 A4,4 0 0 1 571.3,359.0 H110.0 Z" fill="#f47230"><title>q17 BumbleBeeDB: 0.258 s</title></path>
-<text x="740" y="350.0" font-size="12" fill="#191919" text-anchor="end">2.08x</text>
-<text x="100" y="384.0" font-size="12" fill="#191919" text-anchor="end">mq07</text>
-<path d="M110.0,369.0 H486.8 A4,4 0 0 1 490.8,373.0 V376.0 A4,4 0 0 1 486.8,380.0 H110.0 Z" fill="#257de0"><title>mq07 DuckDB: 0.143 s</title></path>
-<path d="M110.0,382.0 H574.0 A4,4 0 0 1 578.0,386.0 V389.0 A4,4 0 0 1 574.0,393.0 H110.0 Z" fill="#f47230"><title>mq07 BumbleBeeDB: 0.263 s</title></path>
-<text x="740" y="384.0" font-size="12" fill="#191919" text-anchor="end">1.84x</text>
-<line x1="110" x2="110" y1="88" y2="398" stroke="#9c9c9c"/>
-<text x="20" y="448" font-size="11" fill="#666666">Shorter bars are better; ratio = BumbleBeeDB ÷ DuckDB.</text>
+<text x="100" y="316.0" font-size="12" fill="#191919" text-anchor="end">q12</text>
+<path d="M110.0,301.0 H476.3 A4,4 0 0 1 480.3,305.0 V308.0 A4,4 0 0 1 476.3,312.0 H110.0 Z" fill="#257de0"><title>q12 DuckDB: 0.133 s</title></path>
+<path d="M110.0,314.0 H566.7 A4,4 0 0 1 570.7,318.0 V321.0 A4,4 0 0 1 566.7,325.0 H110.0 Z" fill="#f47230"><title>q12 BumbleBeeDB: 0.250 s</title></path>
+<text x="740" y="316.0" font-size="12" fill="#191919" text-anchor="end">1.88x</text>
+<text x="100" y="350.0" font-size="12" fill="#191919" text-anchor="end">q14</text>
+<path d="M110.0,335.0 H490.7 A4,4 0 0 1 494.7,339.0 V342.0 A4,4 0 0 1 490.7,346.0 H110.0 Z" fill="#257de0"><title>q14 DuckDB: 0.147 s</title></path>
+<path d="M110.0,348.0 H520.4 A4,4 0 0 1 524.4,352.0 V355.0 A4,4 0 0 1 520.4,359.0 H110.0 Z" fill="#f47230"><title>q14 BumbleBeeDB: 0.181 s</title></path>
+<text x="740" y="350.0" font-size="12" fill="#191919" text-anchor="end">1.23x</text>
+<text x="100" y="384.0" font-size="12" fill="#191919" text-anchor="end">q15</text>
+<path d="M110.0,369.0 H495.5 A4,4 0 0 1 499.5,373.0 V376.0 A4,4 0 0 1 495.5,380.0 H110.0 Z" fill="#257de0"><title>q15 DuckDB: 0.152 s</title></path>
+<path d="M110.0,382.0 H565.0 A4,4 0 0 1 569.0,386.0 V389.0 A4,4 0 0 1 565.0,393.0 H110.0 Z" fill="#f47230"><title>q15 BumbleBeeDB: 0.247 s</title></path>
+<text x="740" y="384.0" font-size="12" fill="#191919" text-anchor="end">1.62x</text>
+<text x="100" y="418.0" font-size="12" fill="#191919" text-anchor="end">q17</text>
+<path d="M110.0,403.0 H466.4 A4,4 0 0 1 470.4,407.0 V410.0 A4,4 0 0 1 466.4,414.0 H110.0 Z" fill="#257de0"><title>q17 DuckDB: 0.124 s</title></path>
+<path d="M110.0,416.0 H571.3 A4,4 0 0 1 575.3,420.0 V423.0 A4,4 0 0 1 571.3,427.0 H110.0 Z" fill="#f47230"><title>q17 BumbleBeeDB: 0.258 s</title></path>
+<text x="740" y="418.0" font-size="12" fill="#191919" text-anchor="end">2.08x</text>
+<text x="100" y="452.0" font-size="12" fill="#191919" text-anchor="end">mq07</text>
+<path d="M110.0,437.0 H486.8 A4,4 0 0 1 490.8,441.0 V444.0 A4,4 0 0 1 486.8,448.0 H110.0 Z" fill="#257de0"><title>mq07 DuckDB: 0.143 s</title></path>
+<path d="M110.0,450.0 H574.0 A4,4 0 0 1 578.0,454.0 V457.0 A4,4 0 0 1 574.0,461.0 H110.0 Z" fill="#f47230"><title>mq07 BumbleBeeDB: 0.263 s</title></path>
+<text x="740" y="452.0" font-size="12" fill="#191919" text-anchor="end">1.84x</text>
+<line x1="110" x2="110" y1="88" y2="466" stroke="#9c9c9c"/>
+<text x="20" y="516" font-size="11" fill="#666666">Shorter bars are better; ratio = BumbleBeeDB ÷ DuckDB.</text>
 </svg>

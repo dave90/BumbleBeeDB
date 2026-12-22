@@ -24,6 +24,7 @@
 #include "binder/expressions/bound_column_ref.h"
 #include "binder/expressions/bound_constant.h"
 #include "binder/expressions/bound_func_call.h"
+#include "binder/expressions/bound_case.h"
 #include "binder/expressions/bound_in_expr.h"
 #include "binder/expressions/bound_subquery_expr.h"
 #include "binder/expressions/bound_unary_op.h"
@@ -159,6 +160,11 @@ void Planner::AddAggCallToContext(BoundExpression &expr) {
       }
       return;
     }
+    case ExpressionType::CASE:
+      for (const auto &child : dynamic_cast<BoundCase &>(expr).children_) {
+        AddAggCallToContext(*child);
+      }
+      return;
     case ExpressionType::SUBQUERY:
       // A subquery's aggregates are planned by its own (nested) planner, never lifted here.
       return;
@@ -261,6 +267,8 @@ auto Planner::PlanExpression(const BoundExpression &expr, const std::vector<Abst
       return std::make_tuple(UNNAMED_COLUMN,
                              std::make_shared<InExpression>(std::move(in_children), in_expr.negated_));
     }
+    case ExpressionType::CASE:
+      return std::make_tuple(UNNAMED_COLUMN, PlanCase(dynamic_cast<const BoundCase &>(expr), children));
     case ExpressionType::SUBQUERY:
       return std::make_tuple(UNNAMED_COLUMN,
                              PlanScalarSubqueryExpression(dynamic_cast<const BoundSubqueryExpr &>(expr)));

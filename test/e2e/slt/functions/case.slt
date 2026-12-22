@@ -1,0 +1,233 @@
+# CASE, in the searched and the simple form. The expected values are DuckDB's.
+
+# Enough rows for several chunks on the small-vector build: short and long strings, '' and NULL.
+statement ok
+CREATE TABLE t(k INT, x INT, name VARCHAR, d DECIMAL(10,2), dt DATE);
+
+statement ok
+INSERT INTO t VALUES (1,0,'anna',CAST(1.25 AS DECIMAL(10,2)),'2024-01-01'),(2,5,'bob, whose name is far too long to inline',CAST(2.50 AS DECIMAL(10,2)),'2024-02-01'),(3,50,'carl',NULL,NULL),(4,0,NULL,CAST(4.00 AS DECIMAL(10,2)),'2024-03-01'),(5,7,'',CAST(5.75 AS DECIMAL(10,2)),'2024-04-01'),(6,NULL,'fay, whose name is also too long to inline',CAST(6.10 AS DECIMAL(10,2)),'2024-05-01'),(7,12,'12',CAST(7.00 AS DECIMAL(10,2)),'2024-06-01'),(8,9,'gus',CAST(0.00 AS DECIMAL(10,2)),NULL),(9,-3,'hal',CAST(9.99 AS DECIMAL(10,2)),'2023-12-31');
+
+# The searched form: the first matching WHEN wins, and a NULL condition matches nothing.
+query
+SELECT k, CASE WHEN x = 0 THEN 'zero' WHEN x < 10 THEN name ELSE 'big' END FROM t ORDER BY k;
+----
+1 'zero'
+2 'bob, whose name is far too long to inline'
+3 'big'
+4 'zero'
+5 ''
+6 'big'
+7 'big'
+8 'gus'
+9 'hal'
+
+# The simple form. Without an ELSE the other rows are NULL.
+query
+SELECT k, CASE x WHEN 0 THEN 'zero' WHEN 5 THEN 'five' WHEN 0 THEN 'never' END FROM t ORDER BY k;
+----
+1 'zero'
+2 'five'
+3 NULL
+4 'zero'
+5 NULL
+6 NULL
+7 NULL
+8 NULL
+9 NULL
+
+# A result is computed only for its own rows, and a condition only for the rows still unmatched: any
+# other name would make the cast fail.
+query
+SELECT k, CASE WHEN name = '12' THEN CAST(name AS INT) ELSE -1 END FROM t ORDER BY k;
+----
+1 -1
+2 -1
+3 -1
+4 -1
+5 -1
+6 -1
+7 12
+8 -1
+9 -1
+
+query
+SELECT k, CASE WHEN name = '' THEN 'empty' WHEN name <> '12' THEN 'text' WHEN CAST(name AS INT) > 10 THEN 'number' ELSE 'null' END FROM t WHERE k <> 4 ORDER BY k;
+----
+1 'text'
+2 'text'
+3 'text'
+5 'empty'
+6 'text'
+7 'number'
+8 'text'
+9 'text'
+
+# The results meet at a common type: DECIMAL (rescaled), DATE, DOUBLE.
+query
+SELECT k, CASE WHEN x < 10 THEN 1 WHEN x IS NULL THEN d ELSE 3000000000 END FROM t ORDER BY k;
+----
+1 1.00
+2 1.00
+3 3000000000.00
+4 1.00
+5 1.00
+6 6.10
+7 3000000000.00
+8 1.00
+9 1.00
+
+query
+SELECT k, CASE WHEN x = 5 THEN '1999-12-31' WHEN x = 7 THEN NULL ELSE dt END FROM t ORDER BY k;
+----
+1 2024-01-01
+2 1999-12-31
+3 NULL
+4 2024-03-01
+5 NULL
+6 2024-05-01
+7 2024-06-01
+8 NULL
+9 2023-12-31
+
+query
+SELECT k, CASE WHEN x > 8 THEN CAST(0.5 AS DOUBLE) ELSE x END FROM t ORDER BY k;
+----
+1 0
+2 5
+3 0.5
+4 0
+5 7
+6 NULL
+7 0.5
+8 0.5
+9 -3
+
+# Nested, with functions and LIKE.
+query
+SELECT k, CASE WHEN x > 1 THEN CASE WHEN x > 8 THEN 'hi' ELSE upper(name) END WHEN name LIKE '%a%' THEN lower(name) ELSE '-' END FROM t ORDER BY k;
+----
+1 'anna'
+2 'BOB, WHOSE NAME IS FAR TOO LONG TO INLINE'
+3 'hi'
+4 '-'
+5 ''
+6 'fay, whose name is also too long to inline'
+7 'hi'
+8 'hi'
+9 'hal'
+
+# AND / OR / IN conditions.
+query
+SELECT k, CASE WHEN x > 5 AND k < 8 THEN 1 WHEN x IN (0, 9) OR k = 9 THEN 2 ELSE 3 END FROM t ORDER BY k;
+----
+1 2
+2 3
+3 1
+4 2
+5 1
+6 3
+7 1
+8 2
+9 2
+
+# Inside aggregates (the TPC-H q12 / q14 shape).
+query
+SELECT SUM(CASE WHEN x > 5 THEN 1 ELSE 0 END), COUNT(CASE WHEN x > 5 THEN 1 END), COUNT(DISTINCT CASE WHEN x > 5 THEN 1 ELSE x END), MAX(CASE WHEN x > 5 THEN k END) FROM t;
+----
+4 4 4 8
+
+# As a group key: through its alias (ClickBench q39) and repeated.
+query
+SELECT CASE WHEN x > 5 THEN 'high' ELSE 'low' END AS b, COUNT(*), MAX(name) FROM t GROUP BY b ORDER BY b;
+----
+'high' 4 'gus'
+'low' 5 'hal'
+
+query
+SELECT CASE WHEN x > 5 THEN 'high' ELSE 'low' END, SUM(k) FROM t GROUP BY CASE WHEN x > 5 THEN 'high' ELSE 'low' END ORDER BY SUM(k);
+----
+'low' 22
+'high' 23
+
+query
+SELECT k, CASE WHEN (x = 0 AND k < 4) THEN name ELSE '' END AS src, COUNT(*) AS c FROM t GROUP BY k, src ORDER BY c DESC, k LIMIT 3 OFFSET 1;
+----
+2 '' 1
+3 '' 1
+4 '' 1
+
+# Over aggregates: each call keeps its own place.
+query
+SELECT CASE WHEN COUNT(*) > 50 THEN SUM(k) WHEN MIN(k) = 1 THEN MAX(k) ELSE COUNT(x) END, MIN(x), COUNT(*) FROM t;
+----
+9 -3 9
+
+query
+SELECT k > 4, MIN(k), CASE WHEN SUM(k) > 20 THEN MAX(k) ELSE MIN(k) END AS m, COUNT(*) FROM t GROUP BY k > 4 HAVING CASE WHEN COUNT(*) > 3 THEN 1 ELSE 2 END > 0 ORDER BY m;
+----
+false 1 1 4
+true 5 9 5
+
+# In WHERE, ORDER BY and a join condition.
+query
+SELECT k FROM t WHERE CASE WHEN x = 0 THEN 1 WHEN name = '' THEN 1 ELSE 0 END = 1 AND k < 5 ORDER BY k;
+----
+1
+4
+
+query
+SELECT k FROM t ORDER BY CASE WHEN x = 0 THEN 0 ELSE 1 END, k DESC;
+----
+4
+1
+9
+8
+7
+6
+5
+3
+2
+
+query
+SELECT a.k, b.k, CASE WHEN b.k IS NULL THEN 'none' ELSE b.name END FROM t a LEFT JOIN t b ON a.k = CASE WHEN b.x = 0 THEN b.k + 1 ELSE b.k END ORDER BY a.k, b.k;
+----
+1 NULL 'none'
+2 1 'anna'
+2 2 'bob, whose name is far too long to inline'
+3 3 'carl'
+4 NULL 'none'
+5 4 NULL
+5 5 ''
+6 6 'fay, whose name is also too long to inline'
+7 7 '12'
+8 8 'gus'
+9 9 'hal'
+
+# A scalar subquery as a result.
+query
+SELECT k, CASE WHEN k = 1 THEN (SELECT MAX(k) FROM t) ELSE 0 END FROM t WHERE k < 3 ORDER BY k;
+----
+1 9
+2 0
+
+# Constants only.
+query
+SELECT CASE WHEN NULL THEN 1 ELSE 2 END, CASE WHEN 1 = 1 THEN NULL END, CASE 2 WHEN 1 THEN 'a' WHEN 2 THEN 'b' END;
+----
+2 NULL 'b'
+
+# The DDL/DML paths take it too.
+statement ok
+UPDATE t SET x = CASE WHEN x IS NULL THEN -1 WHEN x > 10 THEN 10 ELSE x END;
+
+query
+SELECT k, x FROM t WHERE k IN (3, 6, 7, 9) ORDER BY k;
+----
+3 10
+6 -1
+7 10
+9 -3
+
+# A result that does not fit the common type is an error, not a NULL.
+statement error
+SELECT CASE WHEN k = 1 THEN dt ELSE 'not a date' END FROM t;

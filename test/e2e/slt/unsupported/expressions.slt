@@ -28,10 +28,7 @@ SELECT a % b FROM t;
 statement error
 SELECT s || s FROM t;
 
-# CASE / COALESCE — not implemented in the binder. (CAST is supported; see functions/casts.slt.)
-statement error
-SELECT CASE WHEN a = 1 THEN 1 ELSE 0 END FROM t;
-
+# COALESCE — not implemented in the binder. (CASE: functions/case.slt; CAST: functions/casts.slt.)
 statement error
 SELECT COALESCE(b, 0) FROM t;
 

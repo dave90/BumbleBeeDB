@@ -50,6 +50,7 @@ class BoundJoinRef;
 class BoundExpressionListRef;
 class BoundAggCall;
 class BoundCTERef;
+class BoundCase;
 class BoundFuncCall;
 class BoundSubqueryExpr;
 class ColumnValueExpression;
@@ -163,6 +164,9 @@ class Planner {
 
   auto PlanBinaryOp(const BoundBinaryOp &expr, const std::vector<AbstractPlanNodeRef> &children)
       -> AbstractExpressionRef;
+
+  /** @brief Plan a CASE: its conditions become BOOLEAN and its results the common type of them all. */
+  auto PlanCase(const BoundCase &expr, const std::vector<AbstractPlanNodeRef> &children) -> AbstractExpressionRef;
 
   auto PlanFuncCall(const BoundFuncCall &expr, const std::vector<AbstractPlanNodeRef> &children)
       -> AbstractExpressionRef;

@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "execution/expressions/abstract_expression.h"
+#include "execution/expressions/case_expression.h"
+#include "execution/expressions/comparison_expression.h"
 #include "type/regexp_replacer.h"
 #include "type/vector/data_chunk.h"
 #include "type/vector/selection_vector.h"
@@ -97,6 +99,69 @@ class ExpressionExecutor {
     idx_t count_{0};
   };
 
+  /** What evaluating one CASE needs, prepared once and reused for every chunk. */
+  struct CaseState {
+    /** The input columns each child of the CASE reads, in child order. */
+    std::vector<std::vector<idx_t>> columns_;
+    /** The comparisons AND-ed in each WHEN, if it can be tested in place (see EvaluateCase); else empty. */
+    std::vector<std::vector<const ComparisonExpression *>> conjuncts_;
+    /** The rows no WHEN matched so far, ascending. */
+    SelectionVector remaining_;
+    /** The rows the current WHEN matched, ascending. */
+    SelectionVector matched_;
+    /** The same as positions in the view, for a WHEN tested on one. */
+    SelectionVector view_matched_;
+    SelectionVector scratch_;
+    /** How many rows the selections have room for. */
+    idx_t capacity_{0};
+    /** The input narrowed to some of its rows. Holds only the columns being read, and only while they are. */
+    DataChunk view_;
+  };
+
+  /**
+   * @brief Evaluate a CASE lazily: every child runs only over the rows that reach it.
+   *
+   * @param expr The CASE.
+   * @param input The rows.
+   * @param count The number of rows.
+   * @return The result of each row.
+   */
+  auto EvaluateCase(const CaseExpression &expr, DataChunk &input, idx_t count) -> Vector;
+
+  /** @brief The prepared state of `expr`, with room for `count` rows. */
+  auto GetCaseState(const CaseExpression &expr, DataChunk &input, idx_t count) -> CaseState &;
+
+  /**
+   * @brief Find the rows of `input` where the boolean `expr` is true.
+   *
+   * @param expr The predicate.
+   * @param input The rows.
+   * @param count The number of rows.
+   * @param sel Filled with the matching rows, ascending.
+   * @param scratch Room for `count` rows. Must not be in use further up the evaluation stack.
+   * @return The number of matching rows.
+   */
+  auto SelectRows(const AbstractExpression &expr, DataChunk &input, idx_t count, SelectionVector &sel,
+                  SelectionVector &scratch) -> idx_t;
+
+  /**
+   * @brief Run AND-ed comparisons as a narrowing chain over the rows `rows` (nullptr = all) names.
+   *
+   * The operands are evaluated over the whole input, only the comparisons are restricted to the rows.
+   *
+   * @param conjuncts The comparisons, at least one.
+   * @param input The rows.
+   * @param count The number of rows in `input`.
+   * @param rows The rows to test, or nullptr.
+   * @param row_count How many rows to test.
+   * @param sel Filled with the matching rows. Neither it nor `scratch` may be `rows`.
+   * @param scratch Room for `count` rows.
+   * @return The number of matching rows.
+   */
+  auto SelectConjuncts(const std::vector<const ComparisonExpression *> &conjuncts, DataChunk &input, idx_t count,
+                       const SelectionVector *rows, idx_t row_count, SelectionVector &sel, SelectionVector &scratch)
+      -> idx_t;
+
   /** @brief Recursively evaluate `expr` over `input` (`count` rows), returning its column vector. */
   auto Evaluate(const AbstractExpression &expr, DataChunk &input, idx_t count) -> Vector;
 
@@ -111,6 +176,8 @@ class ExpressionExecutor {
   std::unordered_map<const AbstractExpression *, ConstantInList> in_lists_;
   /** The compiled pattern of each regexp_replace node: once per thread, not per chunk. */
   std::unordered_map<const AbstractExpression *, RegexpReplacer> regexp_replacers_;
+  /** The state of each CASE node. */
+  std::unordered_map<const AbstractExpression *, CaseState> case_states_;
 };
 
 }  // namespace bumblebee

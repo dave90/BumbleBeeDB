@@ -198,7 +198,9 @@ DATE/TIMESTAMP columns and predicates. Scalar functions: `lower`, `upper`, `leng
 `third_party/re2`; the options must be a string literal, and a replacement naming a group the pattern
 lacks leaves the string unchanged). Field values follow DuckDB, but `date_trunc` keeps a TIMESTAMP a
 TIMESTAMP (DuckDB returns a DATE from `day` up), `to_timestamp` has no time zone, and only truncation
-units are accepted.
+units are accepted. `CASE` (searched and simple form) is lazy: a condition runs only over the rows no earlier `WHEN`
+matched and a result only over its own, so `CASE WHEN s <> '' THEN CAST(s AS INT) END` never casts `''`. The results
+are cast to their common type; a number mixed with a string becomes a string (DuckDB converts a string literal).
 
 Current limitations to keep in mind (several are pinned by tests in `test/e2e/slt/unsupported/`):
 
@@ -212,6 +214,7 @@ Current limitations to keep in mind (several are pinned by tests in `test/e2e/sl
   The budget is shared by the whole query: an in-memory hash join (or sort) that just fits can leave too
   little for the sets, and the query then fails although a smaller budget, which pushes the join out of
   core, succeeds. `--prefer-external` works around it.
+- A simple `CASE x WHEN v ...` evaluates `x` once per `WHEN` (it is bound as `x = v` conditions).
 - `FILTER`, `WITHIN GROUP`, `EXPORT_STATE` and `VARIADIC` on an aggregate are refused.
 - `GROUP BY` takes an expression, or the SELECT alias of one (a FROM column of that name wins, and is an
   error when ambiguous). `GROUP BY 1` groups by the constant, not by the first column. A key that mixes a

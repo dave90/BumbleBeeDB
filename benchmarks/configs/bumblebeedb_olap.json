@@ -215,6 +215,12 @@
       "note": "deviation from the official query: URL tie-breaker added (many groups tie at the offset), dates are day numbers as in q37"
     },
     {
+      "test": "clickbench_q39",
+      "file": "clickbench/q39.sql",
+      "timeout": 300,
+      "note": "deviation from the official query: tie-breaker on every group key added (many groups tie at the offset), dates are day numbers as in q37"
+    },
+    {
       "test": "clickbench_q40",
       "file": "clickbench/q40.sql",
       "timeout": 300,
@@ -261,6 +267,16 @@
       "test": "tpch_q10",
       "file": "tpch/q10.sql",
       "timeout": 300
+    },
+    {
+      "test": "tpch_q12",
+      "file": "tpch/q12.sql",
+      "timeout": 120
+    },
+    {
+      "test": "tpch_q14",
+      "file": "tpch/q14.sql",
+      "timeout": 120
     },
     {
       "test": "tpch_q15",

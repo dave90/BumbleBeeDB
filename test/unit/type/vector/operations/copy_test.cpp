@@ -466,4 +466,47 @@ TEST_F(CopyNullTest, ListSourceNullRowWithGarbageEntryIsNotDereferenced) {
   EXPECT_TRUE(target.GetValue(2) == Value::List(list_type, {Value(8), Value(9)}));
 }
 
+
+TEST_F(VectorOperationsCopyTest, ScatterWritesOnlyTheSelectedRows) {
+  for (idx_t i = 0; i < TEST_COUNT; i++) {
+    target_->SetValue(i, Value(-1));
+  }
+  source_->SetInvalid(1);
+  SelectionVector sel(3);
+  sel.SetIndex(0, 4);
+  sel.SetIndex(1, 9);
+  sel.SetIndex(2, 70);
+  VectorOperations::Scatter(*source_, *target_, sel, 3);
+  EXPECT_EQ(target_->GetValue(3).GetAs<int>(), -1);
+  EXPECT_EQ(target_->GetValue(4).GetAs<int>(), 0);
+  EXPECT_FALSE(target_->RowIsValid(9));
+  EXPECT_EQ(target_->GetValue(70).GetAs<int>(), 20);
+
+  // A constant is broadcast, and a valid value clears the NULL a row held.
+  Vector constant(Value(42));
+  VectorOperations::Scatter(constant, *target_, sel, 3);
+  for (const idx_t row : {4, 9, 70}) {
+    ASSERT_TRUE(target_->RowIsValid(row));
+    EXPECT_EQ(target_->GetValue(row).GetAs<int>(), 42);
+  }
+}
+
+TEST_F(VectorOperationsCopyTest, ScatterSharesStringBytes) {
+  const std::string text = "a string much too long to be inlined";
+  Vector target{LogicalType(LogicalTypeId::STRING)};
+  SelectionVector sel(2);
+  sel.SetIndex(0, 5);
+  sel.SetIndex(1, 2);
+  {
+    Vector source{LogicalType(LogicalTypeId::STRING)};
+    source.SetValue(0, Value(text));
+    source.SetInvalid(1);
+    VectorOperations::Scatter(source, target, sel, 2);
+    EXPECT_EQ(FlatVector::GetData<string_t>(target)[5].GetDataUnsafe(),
+              FlatVector::GetData<string_t>(source)[0].GetDataUnsafe());
+  }
+  EXPECT_EQ(target.GetValue(5).GetString(), text);
+  EXPECT_FALSE(target.RowIsValid(2));
+}
+
 }  // namespace bumblebee
