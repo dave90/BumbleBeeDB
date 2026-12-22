@@ -112,7 +112,7 @@ noise: each DML test runs once.
 
 ![ClickBench: BumbleBeeDB vs DuckDB time per query](images/clickbench.svg)
 
-41 of the 43 ClickBench queries are in the suite. q15, q16, q18, q24, q27, q38, q40, q41 and q42 were
+42 of the 43 ClickBench queries are in the suite. q15, q16, q18, q24, q27, q38, q40, q41 and q42 were
 added and timed a day later (2026-12-22): they are in the chart but not in the mean. q18 and q42 wrap
 `EventTime` in `to_timestamp()`, since the parquet file stores it as an integer (Unix seconds). The q18,
 q27 and q42 times come from a separate run that alternated the two engines (best of 4, 6 and 8), so no
@@ -121,6 +121,8 @@ The `COUNT(DISTINCT)` queries (q04, q05, q08, q09, q10, q11, q13 and q22) were a
 are in the chart but not in the mean either. Their times are the best of 8 runs that alternated the two
 engines: 1.11x to 1.91x DuckDB. The distinct sets live in memory, so q04 needs more than the shell's
 default 256 MB budget; the config passes 8 GB.
+q28 (`regexp_replace`) was added the same day, and is in the chart but not in the mean either: 13.9 s
+against 13.2 s (1.05x), best of 6 runs that alternated the two engines. Both use RE2.
 q24 adds a `SearchPhrase` tie-breaker to the official query, whose `LIMIT` cuts through rows with the
 same `EventTime`. Two queries have no matching output:
 

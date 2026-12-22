@@ -31,6 +31,7 @@
 #include "execution/expressions/is_null_expression.h"
 #include "execution/expressions/like_expression.h"
 #include "execution/expressions/logic_expression.h"
+#include "execution/expressions/regexp_replace_expression.h"
 #include "execution/expressions/string_expression.h"
 #include "execution/expressions/to_timestamp_expression.h"
 #include "type/value.h"
@@ -612,6 +613,15 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     Vector arg = Evaluate(*to_ts->children_[0], input, count);
     Vector result(to_ts->GetReturnType().GetType());
     VectorOperations::EpochSecondsToTimestamp(arg, result, count);
+    return result;
+  }
+  if (const auto *regexp = dynamic_cast<const RegexpReplaceExpression *>(&expr)) {
+    Vector str = Evaluate(*regexp->children_[0], input, count);
+    Vector pattern = Evaluate(*regexp->children_[1], input, count);
+    Vector replacement = Evaluate(*regexp->children_[2], input, count);
+    Vector result(regexp->GetReturnType().GetType());
+    auto &replacer = regexp_replacers_.try_emplace(regexp, regexp->options_).first->second;
+    VectorOperations::RegexpReplace(replacer, str, pattern, replacement, result, count);
     return result;
   }
 

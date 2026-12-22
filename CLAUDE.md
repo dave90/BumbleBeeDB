@@ -194,8 +194,11 @@ otherwise), EXPLAIN (incl. physical), VARCHAR/INT/BIGINT/DECIMAL/DATE/TIMESTAMP/
 `CAST(x AS T)` / `x::T` (strict: failed conversions error), string literals coercing into
 DATE/TIMESTAMP columns and predicates. Scalar functions: `lower`, `upper`, `length` (characters),
 `extract(part FROM x)` / `date_part`, `date_trunc` (the unit must be a string literal), `to_timestamp`
-(whole Unix seconds, UTC). Field values follow DuckDB, but `date_trunc` keeps a TIMESTAMP a TIMESTAMP
-(DuckDB returns a DATE from `day` up), `to_timestamp` has no time zone, and only truncation units are accepted.
+(whole Unix seconds, UTC), `regexp_replace(str, pattern, replacement [, options])` (RE2, vendored in
+`third_party/re2`; the options must be a string literal, and a replacement naming a group the pattern
+lacks leaves the string unchanged). Field values follow DuckDB, but `date_trunc` keeps a TIMESTAMP a
+TIMESTAMP (DuckDB returns a DATE from `day` up), `to_timestamp` has no time zone, and only truncation
+units are accepted.
 
 Current limitations to keep in mind (several are pinned by tests in `test/e2e/slt/unsupported/`):
 

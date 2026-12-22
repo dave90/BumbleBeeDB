@@ -12,12 +12,13 @@
 
 #include "type/string_heap.h"
 
+#include <algorithm>
+
 #include "common/macros.h"
 
 namespace bumblebee {
 
 auto StringHeap::AddBlob(const char *data, idx_t len) -> string_t {
-  BUMBLEBEE_ASSERT(len <= MINIMUM_HEAP_SIZE, "String too large for chunk");
   auto new_string = AddEmptyString(len);
   memcpy(new_string.GetDataWriteable(), data, len);
   new_string.GetDataWriteable()[len] = '\0';
@@ -25,10 +26,9 @@ auto StringHeap::AddBlob(const char *data, idx_t len) -> string_t {
 }
 
 auto StringHeap::AddEmptyString(idx_t len) -> string_t {
-  BUMBLEBEE_ASSERT(len <= MINIMUM_HEAP_SIZE, "String too large for chunk");
   if (!chunk_ || chunk_->current_position_ + len + 1 >= chunk_->maximum_size_) {
-    // Create a new chunk. NOTE: the maximum string length supported is MINIMUM_HEAP_SIZE.
-    auto new_chunk = std::make_unique<StringChunk>(MINIMUM_HEAP_SIZE);
+    // Create a new chunk. A string that does not fit a standard one gets a chunk of its own size.
+    auto new_chunk = std::make_unique<StringChunk>(std::max<idx_t>(MINIMUM_HEAP_SIZE, len + 1));
     if (chunk_) {
       new_chunk->prev_ = std::move(chunk_);
     }

@@ -351,6 +351,21 @@ TEST(PlannerTest, ScalarFunctionBadCallsThrow) {
   EXPECT_THROW(TryBind(*catalog, "SELECT other.length(x) FROM c"), BinderException);
 }
 
+TEST(PlannerTest, RegexpReplaceCalls) {
+  auto catalog = MakeTestCatalog();
+  const LogicalType string_type(LogicalTypeId::STRING);
+  EXPECT_EQ(OnlyColumnType(*catalog, "SELECT regexp_replace(x, 'a', 'b') FROM c"), string_type);
+  EXPECT_EQ(OnlyColumnType(*catalog, "SELECT regexp_replace(x, NULL, 'b', 'g') FROM c"), string_type);
+
+  EXPECT_THROW(TryPlan(*catalog, "SELECT regexp_replace(x, 'a') FROM c"), PlannerException);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT regexp_replace(x, 'a', 'b', x) FROM c"), PlannerException);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT regexp_replace(x, 'a', 'b') FROM y"), NotImplementedException);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT regexp_replace(x, 1, 'b') FROM c"), NotImplementedException);
+  // An invalid literal pattern or option is reported while planning.
+  EXPECT_THROW(TryPlan(*catalog, "SELECT regexp_replace(x, '(', 'b') FROM c"), ExecutionException);
+  EXPECT_THROW(TryPlan(*catalog, "SELECT regexp_replace(x, 'a', 'b', 'q') FROM c"), ExecutionException);
+}
+
 // ---------------------------------------------------------------------------
 // DML
 // ---------------------------------------------------------------------------
