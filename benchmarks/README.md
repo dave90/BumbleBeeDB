@@ -112,7 +112,8 @@ noise: each DML test runs once.
 
 ![ClickBench: BumbleBeeDB vs DuckDB time per query](images/clickbench.svg)
 
-24 of the 43 ClickBench queries are in the suite. Two have no matching output:
+27 of the 43 ClickBench queries are in the suite; the chart and the mean predate the last three
+(q38, q40, q41, below). Two have no matching output:
 
 * **q03**: `SUM(UserID)` overflows the 64-bit accumulator (DuckDB sums in 128 bits).
 * **q36**: `EventDate` is an integer (days since 1970) in the parquet file, and the query
@@ -145,6 +146,17 @@ Three of them exposed engine gaps, now closed:
   materialization. A narrow TopN over `URL` and `EventTime` finds the 10 rows' ids, then only
   the row groups holding them are read for the other 103 columns, instead of every row group the
   TopN cutoff could not exclude.
+
+**`LIMIT ... OFFSET` (issue #5)** added q38, q40 and q41 on 2026-12-22 (best of 3, seconds, DuckDB
+rerun in the same sitting). All three match DuckDB, row order included:
+
+| Query | DuckDB | BumbleBeeDB | Ratio | Change from the official query |
+|---|---:|---:|---:|---|
+| q38 | 0.064 | 0.061 | 0.95x | `URL` tie-breaker added; dates as day numbers, like q37 |
+| q40 | 0.052 | 0.041 | 0.79x | `URLHash, EventDate` tie-breaker added; dates as day numbers |
+| q41 | 0.053 | 0.043 | 0.81x | `WindowClientWidth, WindowClientHeight` tie-breaker added; dates as day numbers |
+
+Without the tie-breakers the 10 rows are arbitrary: 1,235 groups tie at q38's offset, 4,276 at q41's.
 
 ### TPC-H vs DuckDB
 
