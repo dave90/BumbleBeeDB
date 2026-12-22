@@ -34,6 +34,16 @@
       "note": "mismatch: UserID spans the full int64 range, so SUM(UserID) overflows the int64/double accumulator and AVG is off; DuckDB uses a 128-bit HUGEINT accumulator (WS1 residual)"
     },
     {
+      "test": "clickbench_q04",
+      "file": "clickbench/q04.sql",
+      "timeout": 300
+    },
+    {
+      "test": "clickbench_q05",
+      "file": "clickbench/q05.sql",
+      "timeout": 300
+    },
+    {
       "test": "clickbench_q06",
       "file": "clickbench/q06.sql",
       "timeout": 300
@@ -44,8 +54,33 @@
       "timeout": 300
     },
     {
+      "test": "clickbench_q08",
+      "file": "clickbench/q08.sql",
+      "timeout": 300
+    },
+    {
+      "test": "clickbench_q09",
+      "file": "clickbench/q09.sql",
+      "timeout": 300
+    },
+    {
+      "test": "clickbench_q10",
+      "file": "clickbench/q10.sql",
+      "timeout": 300
+    },
+    {
+      "test": "clickbench_q11",
+      "file": "clickbench/q11.sql",
+      "timeout": 300
+    },
+    {
       "test": "clickbench_q12",
       "file": "clickbench/q12.sql",
+      "timeout": 300
+    },
+    {
+      "test": "clickbench_q13",
+      "file": "clickbench/q13.sql",
       "timeout": 300
     },
     {
@@ -91,6 +126,11 @@
       "timeout": 300
     },
     {
+      "test": "clickbench_q22",
+      "file": "clickbench/q22.sql",
+      "timeout": 300
+    },
+    {
       "test": "clickbench_q23",
       "file": "clickbench/q23.sql",
       "timeout": 300
@@ -114,6 +154,11 @@
     {
       "test": "clickbench_q27",
       "file": "clickbench/q27.sql",
+      "timeout": 300
+    },
+    {
+      "test": "clickbench_q28",
+      "file": "clickbench/q28.sql",
       "timeout": 300
     },
     {

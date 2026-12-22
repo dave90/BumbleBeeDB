@@ -180,7 +180,17 @@ void Executor::CreateTasks(Pipeline &p, std::vector<TaskRef> &out) {
   for (idx_t i = 0; i < n; i++) {
     out.push_back(std::make_unique<PipelineTask>(*this, p, num_operators_));
   }
+}
+
+void Executor::Schedule(std::vector<TaskRef> tasks) {
+  const idx_t n = tasks.size();
   active_tasks_.fetch_add(n, std::memory_order_acq_rel);  // R1: before the caller decrements its own
+  try {
+    scheduler_.EnqueueAll(std::move(tasks));  // one lock, one notify_all
+  } catch (...) {
+    active_tasks_.fetch_sub(n, std::memory_order_acq_rel);  // none was published: nobody else will
+    throw;
+  }
 }
 
 void Executor::ReleaseDependents(Pipeline &p, bool no_output_possible) {
@@ -196,12 +206,46 @@ void Executor::ReleaseDependents(Pipeline &p, bool no_output_possible) {
     }
     CreateTasks(*dep, ready);  // ALWAYS schedule — a dead pipeline still runs, with an empty source
   }
-  scheduler_.EnqueueAll(std::move(ready));  // one lock, one notify_all
+  Schedule(std::move(ready));
 }
 
 void Executor::RunFinalize(Pipeline &p) {
-  auto verdict = p.sink_->Finalize(context_, *p.sink_gstate_, 0, 0, 1);  // fast path: last task finalizes inline
-  ReleaseDependents(p, verdict == SinkFinalizeType::NO_OUTPUT_POSSIBLE);
+  const idx_t n = std::clamp<idx_t>(p.sink_->FinalizeTaskCount(context_, *p.sink_gstate_), 1,
+                                    std::max<idx_t>(1, context_.config_.max_threads_));
+  // Armed before any task can be observed, like tasks_remaining_ in CreateTasks.
+  p.finalize_tasks_remaining_.store(n, std::memory_order_relaxed);
+  if (n > 1) {
+    std::vector<TaskRef> tasks;
+    tasks.reserve(n - 1);
+    for (idx_t i = 1; i < n; i++) {
+      tasks.push_back(std::make_unique<FinalizeTask>(*this, p, i, n));
+    }
+    Schedule(std::move(tasks));
+  }
+  RunFinalizeTask(p, 0, n);  // the calling worker takes one share itself
+}
+
+void Executor::RunFinalizeTask(Pipeline &p, idx_t task_idx, idx_t task_count) {
+  try {
+    if (!HasError() &&
+        p.sink_->Finalize(context_, *p.sink_gstate_, 0, task_idx, task_count) == SinkFinalizeType::NO_OUTPUT_POSSIBLE) {
+      p.no_output_possible_.store(true, std::memory_order_relaxed);
+    }
+  } catch (...) {
+    PushError(std::current_exception());  // a half-built sink state: fail the query
+  }
+  if (p.finalize_tasks_remaining_.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+    return;
+  }
+  if (HasError()) {
+    AbortPipeline(p);
+    return;
+  }
+  try {
+    ReleaseDependents(p, p.no_output_possible_.load(std::memory_order_relaxed));
+  } catch (...) {
+    PushError(std::current_exception());  // the dependents were not scheduled: the DAG drains
+  }
 }
 
 void Executor::AbortPipeline(Pipeline & /*p*/) {
@@ -225,10 +269,10 @@ void Executor::ExecuteQuery() {
       CreateTasks(*p, ready);
     }
   }
-  if (active_tasks_.load(std::memory_order_relaxed) == 0) {
+  if (ready.empty()) {
     return;  // nothing to run
   }
-  scheduler_.EnqueueAll(std::move(ready));
+  Schedule(std::move(ready));
 
   const idx_t nthreads =
       std::clamp<idx_t>(std::min<idx_t>(context_.config_.max_threads_, PeakTaskDemand()), 1, MAX_THREADS);

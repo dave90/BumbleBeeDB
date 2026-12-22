@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -20,6 +21,7 @@
 #include "binder/expressions/bound_agg_call.h"
 #include "binder/statement/select_statement.h"
 #include "common/exception.h"
+#include "execution/aggregate/aggregate_semantics.h"
 #include "execution/expressions/abstract_expression.h"
 #include "execution/expressions/cast_expression.h"
 #include "execution/expressions/column_value_expression.h"
@@ -36,10 +38,6 @@ namespace bumblebee {
 
 auto Planner::PlanAggCall(const BoundAggCall &agg_call, const std::vector<AbstractPlanNodeRef> &children)
     -> std::tuple<AggregationType, std::vector<AbstractExpressionRef>> {
-  if (agg_call.is_distinct_) {
-    throw NotImplementedException("DISTINCT inside an aggregate is not supported yet");
-  }
-
   std::vector<AbstractExpressionRef> exprs;
   {
     // An aggregate's argument cannot itself contain an aggregate, so plan it in a
@@ -51,8 +49,20 @@ auto Planner::PlanAggCall(const BoundAggCall &agg_call, const std::vector<Abstra
       // that raw integer in a double and would re-scale it at finalize (SUM/AVG/MIN/MAX come out
       // 10^scale too large). Cast DECIMAL to DOUBLE up front so every aggregate accumulates the
       // real value uniformly (matches the ungrouped path, which already reads values as reals).
-      if (ret->GetReturnType().GetType().GetTypeId() == LogicalTypeId::DECIMAL) {
+      // A copy: GetReturnType returns by value, so a reference into it would dangle.
+      const LogicalType type = ret->GetReturnType().GetType();
+      if (type.GetTypeId() == LogicalTypeId::DECIMAL && !(agg_call.is_distinct_ && agg_call.func_name_ == "count")) {
+        // Values are deduplicated after this cast, so it must keep different ones apart: a DOUBLE holds
+        // any 15-digit decimal, no more. COUNT(DISTINCT) reads no value and keeps the DECIMAL itself.
+        if (agg_call.is_distinct_ && (agg_call.func_name_ == "sum" || agg_call.func_name_ == "avg") &&
+            type.GetDecimalData().width_ > std::numeric_limits<double>::digits10) {
+          throw NotImplementedException("SUM/AVG(DISTINCT) over a DECIMAL of more than 15 digits is not supported");
+        }
         ret = std::make_shared<CastExpression>(std::move(ret), LogicalType(LogicalTypeId::DOUBLE));
+      }
+      if (agg_call.is_distinct_ && ret->GetReturnType().GetType().GetTypeId() == LogicalTypeId::UNKNOWN) {
+        // The distinct set needs a physical type; an untyped NULL is ignored whatever the type.
+        ret = std::make_shared<ConstantValueExpression>(Value::Null(LogicalType(LogicalTypeId::INTEGER)));
       }
       exprs.emplace_back(std::move(ret));
     }
@@ -114,6 +124,7 @@ auto Planner::PlanSelectAgg(const SelectStatement &statement, const std::vector<
 
   std::vector<AbstractExpressionRef> input_exprs;
   std::vector<AggregationType> agg_types;
+  std::vector<bool> distinct;
   // The aggregation node emits the group-by columns first, then the aggregates.
   const auto agg_begin_idx = group_by_exprs.size();
 
@@ -135,6 +146,7 @@ auto Planner::PlanSelectAgg(const SelectStatement &statement, const std::vector<
     }
 
     agg_types.push_back(agg_type);
+    distinct.push_back(agg_call.is_distinct_ && !IsExtremeAgg(agg_type));  // duplicates never change a MIN/MAX
     output_col_names.emplace_back(fmt::format("agg#{}", term_idx));
     LogicalType agg_result_type =
         AggregationPlanNode::AggResultType(agg_type, input_exprs.back()->GetReturnType().GetType());
@@ -147,8 +159,8 @@ auto Planner::PlanSelectAgg(const SelectStatement &statement, const std::vector<
   auto agg_output_schema = AggregationPlanNode::InferAggSchema(group_by_exprs, input_exprs, agg_types);
 
   AbstractPlanNodeRef plan = std::make_shared<AggregationPlanNode>(
-      std::make_shared<Schema>(ProjectionPlanNode::RenameSchema(agg_output_schema, output_col_names)),
-      std::move(child), std::move(group_by_exprs), std::move(input_exprs), std::move(agg_types));
+      std::make_shared<Schema>(ProjectionPlanNode::RenameSchema(agg_output_schema, output_col_names)), std::move(child),
+      std::move(group_by_exprs), std::move(input_exprs), std::move(agg_types), std::move(distinct));
 
   // Pass two: everything above the aggregation node.
   ctx_.group_keys_ = &statement.group_by_;

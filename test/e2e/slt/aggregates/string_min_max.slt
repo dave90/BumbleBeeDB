@@ -57,3 +57,14 @@ query
 SELECT MIN(s), MAX(s) FROM big;
 ----
 'a' 'z'
+
+# COUNT over a VARCHAR column counts the non-NULL rows, whatever the strings hold.
+query
+SELECT COUNT(s), COUNT(*), COUNT(n) FROM t;
+----
+4 5 5
+
+query
+SELECT COUNT(s) FROM t WHERE s IS NULL;
+----
+0

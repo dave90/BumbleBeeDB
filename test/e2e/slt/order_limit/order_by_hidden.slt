@@ -172,9 +172,13 @@ SELECT g, COUNT(*) FROM t WHERE g <> 2 GROUP BY g ORDER BY COUNT(v), g DESC;
 3 3
 1 2
 
-# Nor may COUNT(DISTINCT g), which the engine does not support, be answered with COUNT(g).
-statement error DISTINCT
-SELECT g, COUNT(g) FROM t GROUP BY g ORDER BY COUNT(DISTINCT g);
+# Nor may COUNT(DISTINCT g) be answered with COUNT(g): it is 1 for every group, which leaves g DESC.
+query
+SELECT g, COUNT(g) FROM t GROUP BY g ORDER BY COUNT(DISTINCT g), g DESC;
+----
+3 3
+2 1
+1 2
 
 # An aggregate inside an expression, next to HAVING and to aggregates of the SELECT list.
 query

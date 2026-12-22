@@ -27,6 +27,7 @@
 #include "execution/expressions/date_trunc_expression.h"
 #include "execution/expressions/like_expression.h"
 #include "execution/expressions/logic_expression.h"
+#include "execution/expressions/regexp_replace_expression.h"
 #include "execution/expressions/string_expression.h"
 #include "execution/expressions/to_timestamp_expression.h"
 #include "execution/plans/aggregation_plan.h"
@@ -165,6 +166,45 @@ static auto IntegerArgAsBigint(const std::string &func_name, AbstractExpressionR
   }
 }
 
+/** @return The value of `arg` if it is a constant, else nullptr. */
+static auto ConstantArg(const AbstractExpressionRef &arg) -> const Value * {
+  const auto *constant = dynamic_cast<const ConstantValueExpression *>(arg.get());
+  return constant == nullptr ? nullptr : &constant->val_;
+}
+
+/** @brief Plan `regexp_replace(str, pattern, replacement [, options])`. */
+static auto MakeRegexpReplace(std::vector<AbstractExpressionRef> args) -> AbstractExpressionRef {
+  if (args.size() != 3 && args.size() != 4) {
+    throw PlannerException(fmt::format("regexp_replace takes 3 or 4 arguments, got {}", args.size()));
+  }
+  const LogicalType string_type(LogicalTypeId::STRING);
+  bool has_null = false;
+  for (auto &arg : args) {
+    arg = TypeNullArg(std::move(arg), string_type);
+    const auto *value = ConstantArg(arg);
+    has_null = has_null || (value != nullptr && value->IsNull());
+  }
+  std::string options;
+  if (args.size() == 4) {
+    const auto *value = ConstantArg(args[3]);
+    if (value == nullptr || value->GetType() != string_type) {
+      throw PlannerException("the options of regexp_replace must be a string literal");
+    }
+    options = has_null ? "" : value->GetString();
+  }
+  auto call = std::make_shared<RegexpReplaceExpression>(std::move(args[0]), std::move(args[1]), std::move(args[2]),
+                                                        std::move(options));
+  // As in DuckDB, a NULL argument decides the result before the pattern and the options are looked at.
+  if (has_null) {
+    return std::make_shared<ConstantValueExpression>(Value::Null(string_type));
+  }
+  // Report an invalid literal pattern now, even if no row ever reaches it.
+  if (const auto *pattern = ConstantArg(call->GetChildAt(1)); pattern != nullptr) {
+    RegexpReplacer(call->options_).SetPattern(pattern->GetString());
+  }
+  return call;
+}
+
 auto Planner::GetFuncCallFromFactory(const std::string &func_name, std::vector<AbstractExpressionRef> args)
     -> AbstractExpressionRef {
   if (func_name == "lower" || func_name == "upper" || func_name == "length") {
@@ -190,6 +230,9 @@ auto Planner::GetFuncCallFromFactory(const std::string &func_name, std::vector<A
     CheckArgCount(func_name, args, 1);
     auto seconds = TypeNullArg(std::move(args[0]), LogicalType(LogicalTypeId::BIGINT));
     return std::make_shared<ToTimestampExpression>(IntegerArgAsBigint(func_name, std::move(seconds)));
+  }
+  if (func_name == "regexp_replace") {
+    return MakeRegexpReplace(std::move(args));
   }
   throw PlannerException(fmt::format("the function {} cannot be planned", func_name));
 }

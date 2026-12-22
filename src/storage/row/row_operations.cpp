@@ -12,7 +12,9 @@
 
 #include "storage/row/row_operations.h"
 
+#include <cmath>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include "common/exception.h"
@@ -101,7 +103,12 @@ static auto TemplatedMatchCol(const VectorData &col, data_ptr_t *rows, const Sel
     const bool row_valid = RowIsValid(row, col_no);
     bool equal;
     if (col_valid && row_valid) {
-      equal = data[col_row] == Load<T>(row + col_offset);
+      const T row_value = Load<T>(row + col_offset);
+      equal = data[col_row] == row_value;
+      if constexpr (NULL_EQUAL && std::is_floating_point_v<T>) {
+        // Grouping: NaN is one value, like NULL. (Under '==' every NaN would be a group of its own.)
+        equal = equal || (std::isnan(data[col_row]) && std::isnan(row_value));
+      }
     } else if (NULL_EQUAL) {
       equal = !col_valid && !row_valid;  // IS NOT DISTINCT FROM: NULL == NULL
     } else {

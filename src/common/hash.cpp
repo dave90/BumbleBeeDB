@@ -12,8 +12,10 @@
 
 #include "common/hash.h"
 
+#include <bit>
+#include <cmath>
 #include <cstring>
-#include <functional>
+#include <limits>
 
 namespace bumblebee {
 
@@ -27,14 +29,28 @@ auto Hash(int64_t val) -> hash_t {
   return MurmurHash64(static_cast<uint64_t>(val));
 }
 
+/**
+ * @brief Hash a floating-point value by its bits, after folding together the values that are equal:
+ * 0.0 with -0.0, and every NaN pattern (grouping treats NaN as one value).
+ *
+ * The bits need a full mix: round numbers differ only in their TOP bits, and the hash tables index
+ * with the low ones, so an unmixed (or merely multiplied) pattern piles them all into one bucket.
+ */
+static auto HashDouble(double val) -> hash_t {
+  if (val == 0.0) {
+    return Mix64(0);
+  }
+  return Mix64(std::bit_cast<uint64_t>(std::isnan(val) ? std::numeric_limits<double>::quiet_NaN() : val));
+}
+
 template <>
 auto Hash(float val) -> hash_t {
-  return std::hash<float>{}(val);
+  return HashDouble(val);
 }
 
 template <>
 auto Hash(double val) -> hash_t {
-  return std::hash<double>{}(val);
+  return HashDouble(val);
 }
 
 template <>

@@ -85,4 +85,18 @@ TEST_F(StringHeapTest, SingleChunkAllocation) {
   heap_.Destroy();
 }
 
+TEST_F(StringHeapTest, StringLargerThanAChunk) {
+  const std::string before(100, 'b');
+  const std::string large(3 * CHUNK_SIZE, 'x');
+  const std::string exact(CHUNK_SIZE, 'y');
+  auto s1 = heap_.AddString(before);
+  auto s2 = heap_.AddString(large);
+  auto s3 = heap_.AddString(exact);
+  auto s4 = heap_.AddString(before);
+  EXPECT_EQ(s1.GetString(), before);
+  EXPECT_EQ(s2.GetString(), large);
+  EXPECT_EQ(s3.GetString(), exact);
+  EXPECT_EQ(s4.GetString(), before);
+}
+
 }  // namespace bumblebee

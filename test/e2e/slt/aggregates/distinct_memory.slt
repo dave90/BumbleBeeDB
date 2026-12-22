@@ -1,0 +1,23 @@
+# The distinct sets are reserved against the query budget: one that does not fit is an error, not an
+# unbounded allocation, and the session goes on.
+# config: max_memory=500000 threads=1
+
+statement ok
+CREATE TABLE d (v INT);
+
+statement ok
+INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+
+statement ok
+CREATE TABLE t (x INT);
+
+statement ok
+INSERT INTO t SELECT a.v * 1000 + b.v * 100 + c.v * 10 + e.v FROM d a, d b, d c, d e;
+
+statement error memory budget
+SELECT COUNT(DISTINCT x) FROM t;
+
+query
+SELECT COUNT(DISTINCT x / 100), COUNT(*) FROM t;
+----
+100 10000

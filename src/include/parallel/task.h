@@ -54,4 +54,21 @@ class PipelineTask : public Task {
   ThreadContext thread_;
 };
 
+/** @brief One share of a sink's Finalize, for a sink that asked for several (FinalizeTaskCount). */
+class FinalizeTask : public Task {
+ public:
+  FinalizeTask(Executor &executor, Pipeline &pipeline, idx_t task_idx, idx_t task_count)
+      : executor_(executor), pipeline_(pipeline), task_idx_(task_idx), task_count_(task_count) {
+    owner_ = &executor;
+  }
+
+  void Execute() override;
+
+ private:
+  Executor &executor_;
+  Pipeline &pipeline_;
+  idx_t task_idx_;
+  idx_t task_count_;
+};
+
 }  // namespace bumblebee

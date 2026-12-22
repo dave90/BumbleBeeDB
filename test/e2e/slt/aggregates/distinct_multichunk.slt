@@ -1,0 +1,39 @@
+# COUNT(DISTINCT x) over enough rows to span many chunks, pages and tasks: duplicates are removed
+# first inside each scan task and then across them. Cross-checked against SELECT DISTINCT.
+# config: threads=4 morsel_pages=1
+
+statement ok
+CREATE TABLE d (v INT);
+
+statement ok
+INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+
+# 10000 rows: x takes 1000 values, y 100, z is the string form of x.
+statement ok
+CREATE TABLE t (g INT, x INT, y INT, z VARCHAR);
+
+statement ok
+INSERT INTO t SELECT a.v, a.v * 100 + b.v * 10 + c.v, b.v * 10 + e.v, CAST(a.v * 100 + b.v * 10 + c.v AS VARCHAR) FROM d a, d b, d c, d e;
+
+query
+SELECT COUNT(*), COUNT(DISTINCT x), COUNT(DISTINCT y), COUNT(DISTINCT z), COUNT(DISTINCT g), SUM(DISTINCT x) FROM t;
+----
+10000 1000 100 1000 10 499500
+
+query
+SELECT g, COUNT(DISTINCT x), COUNT(*), COUNT(DISTINCT y), COUNT(DISTINCT z), SUM(DISTINCT y) FROM t GROUP BY g ORDER BY g LIMIT 3;
+----
+0 100 1000 100 100 4950
+1 100 1000 100 100 4950
+2 100 1000 100 100 4950
+
+# As many groups as values.
+query
+SELECT COUNT(*), MIN(c), MAX(c), SUM(c) FROM (SELECT z, COUNT(DISTINCT y) AS c FROM t GROUP BY z) q;
+----
+1000 10 10 10000
+
+query
+SELECT COUNT(*) FROM (SELECT DISTINCT g, z FROM t) q;
+----
+1000

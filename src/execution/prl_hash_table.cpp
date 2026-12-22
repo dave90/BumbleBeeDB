@@ -99,6 +99,7 @@ auto PRLHashTable::AllocateRow(idx_t size) -> data_ptr_t {
     block_capacity_ = std::max<idx_t>(BLOCK_SIZE, size);
     // Not zero-filled: Scatter writes every column slot and the validity prefix of each row.
     blocks_.push_back(std::unique_ptr<data_t[]>(new data_t[block_capacity_]));
+    block_bytes_ += block_capacity_;
     block_used_ = 0;
   }
   auto row = blocks_.back().get() + block_used_;
@@ -129,6 +130,7 @@ auto PRLHashTable::AllocatePartitionRow(idx_t size, idx_t partition) -> data_ptr
     const idx_t grown = cur.capacity_ == 0 ? FIRST_PARTITION_BLOCK : std::min<idx_t>(BLOCK_SIZE, cur.capacity_ * 2);
     cur.capacity_ = std::max<idx_t>(grown, size);
     blocks_.push_back(std::unique_ptr<data_t[]>(new data_t[cur.capacity_]));
+    block_bytes_ += cur.capacity_;
     cur.block_ = blocks_.back().get();
     cur.used_ = 0;
   }
@@ -349,6 +351,7 @@ void PRLHashTable::Merge(PRLHashTable &other) {
   row_addrs_.insert(row_addrs_.end(), other.row_addrs_.begin(), other.row_addrs_.end());
   row_hashes_.insert(row_hashes_.end(), other.row_hashes_.begin(), other.row_hashes_.end());
   count_ += other.count_;
+  block_bytes_ += other.block_bytes_;
   directory_stale_ = true;
   // The bump cursor described OUR old last block, but the last block is now one of `other`'s (with
   // its own fill level) — force the next AllocateRow to open a fresh block instead of clobbering it.
@@ -359,6 +362,7 @@ void PRLHashTable::Merge(PRLHashTable &other) {
   other.row_addrs_.clear();
   other.row_hashes_.clear();
   other.count_ = 0;
+  other.block_bytes_ = 0;
   other.block_used_ = 0;
   other.block_capacity_ = 0;
 }

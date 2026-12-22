@@ -33,7 +33,7 @@ class TaskScheduler {
  public:
   TaskScheduler() = default;
 
-  /** @brief Publish tasks under one lock and wake every worker. */
+  /** @brief Publish tasks under one lock and wake every worker. If it throws, it published none. */
   void EnqueueAll(std::vector<TaskRef> tasks);
 
   /**

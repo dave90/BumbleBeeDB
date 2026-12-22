@@ -87,13 +87,18 @@ class AggregationPlanNode : public AbstractPlanNode {
    * @param group_bys The group-by expressions. Empty for a whole-table aggregate.
    * @param aggregates The expressions being aggregated, one per aggregate.
    * @param agg_types The aggregate function for each of `aggregates`.
+   * @param distinct Which of `aggregates` are DISTINCT. Empty means none.
    */
   AggregationPlanNode(SchemaRef output_schema, AbstractPlanNodeRef child, std::vector<AbstractExpressionRef> group_bys,
-                      std::vector<AbstractExpressionRef> aggregates, std::vector<AggregationType> agg_types)
+                      std::vector<AbstractExpressionRef> aggregates, std::vector<AggregationType> agg_types,
+                      std::vector<bool> distinct = {})
       : AbstractPlanNode(std::move(output_schema), {std::move(child)}),
         group_bys_(std::move(group_bys)),
         aggregates_(std::move(aggregates)),
-        agg_types_(std::move(agg_types)) {}
+        agg_types_(std::move(agg_types)),
+        distinct_(std::move(distinct)) {
+    distinct_.resize(agg_types_.size(), false);
+  }
 
   auto GetType() const -> PlanType override { return PlanType::Aggregation; }
 
@@ -114,6 +119,9 @@ class AggregationPlanNode : public AbstractPlanNode {
 
   /** @return The aggregate function of each aggregated expression. */
   auto GetAggregateTypes() const -> const std::vector<AggregationType> & { return agg_types_; }
+
+  /** @return Which aggregated expressions are DISTINCT, parallel to GetAggregateTypes(). */
+  auto GetDistinct() const -> const std::vector<bool> & { return distinct_; }
 
   /**
    * @brief The schema of an aggregation: the group-by columns, then the aggregate columns.
@@ -149,6 +157,8 @@ class AggregationPlanNode : public AbstractPlanNode {
   std::vector<AbstractExpressionRef> aggregates_;
   /** The aggregate function of each of `aggregates_`. */
   std::vector<AggregationType> agg_types_;
+  /** Which of `aggregates_` see each argument value once per group. Never set for MIN/MAX. */
+  std::vector<bool> distinct_;
 
  protected:
   auto PlanNodeToString() const -> std::string override;

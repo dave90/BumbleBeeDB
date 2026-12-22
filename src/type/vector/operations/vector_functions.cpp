@@ -10,10 +10,15 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
+#include <string_view>
+
 #include "common/exception.h"
 #include "common/macros.h"
 #include "fmt/format.h"
 #include "type/date_part.h"
+#include "type/null_value.h"
+#include "type/regexp_replacer.h"
 #include "type/vector/operations/unary_execution.h"
 #include "type/vector/operations/vector_operations.h"
 
@@ -119,6 +124,52 @@ void VectorOperations::TruncateToDatePart(DatePart part, Vector &input, Vector &
     }
     return truncated;
   });
+}
+
+void VectorOperations::RegexpReplace(RegexpReplacer &replacer, Vector &input, Vector &pattern, Vector &replacement,
+                                     Vector &result, idx_t count) {
+  const bool constant = input.GetVectorType() == VectorType::CONSTANT_VECTOR &&
+                        pattern.GetVectorType() == VectorType::CONSTANT_VECTOR &&
+                        replacement.GetVectorType() == VectorType::CONSTANT_VECTOR;
+  VectorData inputs;
+  VectorData patterns;
+  VectorData replacements;
+  input.Orrify(count, inputs);
+  pattern.Orrify(count, patterns);
+  replacement.Orrify(count, replacements);
+  const auto *input_data = reinterpret_cast<const string_t *>(inputs.data_);
+  const auto *pattern_data = reinterpret_cast<const string_t *>(patterns.data_);
+  const auto *replacement_data = reinterpret_cast<const string_t *>(replacements.data_);
+  const auto view = [](const string_t &str) { return std::string_view(str.GetDataUnsafe(), str.Size()); };
+
+  result.SetVectorType(constant ? VectorType::CONSTANT_VECTOR : VectorType::FLAT_VECTOR);
+  auto *result_data = reinterpret_cast<string_t *>(result.GetData());
+  // The rows of the pattern and replacement in use: a constant one is set up once per call.
+  constexpr auto NO_ROW = static_cast<idx_t>(-1);
+  idx_t current_pattern = NO_ROW;
+  idx_t current_replacement = NO_ROW;
+  const idx_t rows = constant ? std::min<idx_t>(count, 1) : count;
+  for (idx_t i = 0; i < rows; i++) {
+    const auto input_row = inputs.sel_->GetIndex(i);
+    const auto pattern_row = patterns.sel_->GetIndex(i);
+    const auto replacement_row = replacements.sel_->GetIndex(i);
+    if (!inputs.validity_->RowIsValid(input_row) || !patterns.validity_->RowIsValid(pattern_row) ||
+        !replacements.validity_->RowIsValid(replacement_row)) {
+      result_data[i] = NullValue<string_t>();
+      result.SetInvalid(i);
+      continue;
+    }
+    if (pattern_row != current_pattern) {
+      replacer.SetPattern(view(pattern_data[pattern_row]));
+      current_pattern = pattern_row;
+    }
+    if (replacement_row != current_replacement) {
+      replacer.SetReplacement(view(replacement_data[replacement_row]));
+      current_replacement = replacement_row;
+    }
+    const auto replaced = replacer.Replace(view(input_data[input_row]));
+    result_data[i] = StringVector::AddString(result, replaced.data(), replaced.size());
+  }
 }
 
 }  // namespace bumblebee

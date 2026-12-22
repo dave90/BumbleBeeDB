@@ -22,8 +22,17 @@ void TaskScheduler::EnqueueAll(std::vector<TaskRef> tasks) {
   }
   {
     std::lock_guard lock(mutex_);
-    for (auto &t : tasks) {
-      queue_.push_back(std::move(t));
+    size_t pushed = 0;
+    try {
+      for (auto &t : tasks) {
+        queue_.push_back(std::move(t));
+        pushed++;
+      }
+    } catch (...) {
+      for (; pushed > 0; pushed--) {
+        queue_.pop_back();  // still under the lock: no worker has seen any of them
+      }
+      throw;
     }
   }
   cv_.notify_all();

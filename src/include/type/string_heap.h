@@ -24,9 +24,9 @@ namespace bumblebee {
 /**
  * The owner of the bytes a set of BumbleStrings points at.
  *
- * Strings are bump-allocated into fixed-size chunks of MINIMUM_HEAP_SIZE bytes. A chunk is
- * never freed while the heap lives, and a string is never split across chunks, so the
- * largest string the heap can store is MINIMUM_HEAP_SIZE bytes.
+ * Strings are bump-allocated into chunks of MINIMUM_HEAP_SIZE bytes. A chunk is never freed while
+ * the heap lives, and a string is never split across chunks: one that does not fit a standard chunk
+ * gets a chunk of its own size.
  */
 class StringHeap {
  public:
@@ -62,7 +62,7 @@ class StringHeap {
    * the `len` bytes.
    *
    * @param data The bytes to copy.
-   * @param len The number of bytes. At most MINIMUM_HEAP_SIZE.
+   * @param len The number of bytes.
    * @return string_t A string over the heap-owned copy.
    */
   auto AddBlob(const char *data, idx_t len) -> string_t;
@@ -70,7 +70,7 @@ class StringHeap {
   /**
    * @brief Reserve room for a string of `len` bytes, whose content is written by the caller.
    *
-   * @param len The number of bytes. At most MINIMUM_HEAP_SIZE.
+   * @param len The number of bytes.
    * @return string_t A string over the reserved (uninitialized) bytes.
    */
   auto AddEmptyString(idx_t len) -> string_t;

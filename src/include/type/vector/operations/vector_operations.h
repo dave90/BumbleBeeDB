@@ -19,6 +19,8 @@
 
 namespace bumblebee {
 
+class RegexpReplacer;
+
 /**
  * The kernels: the operations that read and write whole Vectors.
  *
@@ -177,6 +179,16 @@ class VectorOperations {
    * @param count The number of rows.
    */
   static void TruncateToDatePart(DatePart part, Vector &input, Vector &result, idx_t count);
+
+  /**
+   * @brief `result = regexp_replace(input, pattern, replacement)`, all STRING vectors.
+   *
+   * Throws on an invalid pattern, unless every row that uses it has a NULL argument.
+   *
+   * @param replacer Holds the options, and keeps the pattern compiled from one call to the next.
+   */
+  static void RegexpReplace(RegexpReplacer &replacer, Vector &input, Vector &pattern, Vector &replacement,
+                            Vector &result, idx_t count);
 
   // -- Hashing --------------------------------------------------------------
 

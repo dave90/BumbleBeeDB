@@ -57,6 +57,10 @@ TEST(SumRewriteTest, LeavesOtherTypesAndShapesAlone) {
   EXPECT_EQ(OptimizedAggregates("SELECT SUM(i + 5000000000), SUM(i + 5000000001), SUM(i + 5000000002) FROM w").size(),
             3U);
   EXPECT_EQ(OptimizedAggregates("SELECT SUM(1 - i), SUM(2 - i), SUM(i * 2), SUM(i * 3) FROM w").size(), 4U);
+  EXPECT_EQ(OptimizedAggregates(
+                "SELECT SUM(DISTINCT i), SUM(DISTINCT i + 1), SUM(DISTINCT i + 2), SUM(DISTINCT i + 3) FROM w")
+                .size(),
+            4U);
   EXPECT_EQ(OptimizedAggregates("SELECT MIN(i), MIN(i + 1), MIN(i + 2), MIN(i + 3) FROM w").size(), 4U);
 }
 
