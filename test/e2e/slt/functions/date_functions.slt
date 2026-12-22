@@ -1,0 +1,151 @@
+# extract / date_part, date_trunc and to_timestamp. Expected values are DuckDB's (in UTC).
+
+statement ok
+CREATE TABLE e(k INT, secs BIGINT, ts TIMESTAMP, d DATE);
+
+statement ok
+INSERT INTO e VALUES
+  (1, 1373796672, '2013-07-14 10:11:12', '2013-07-14'),
+  (2, 1373796719, '2013-07-14 10:11:59', '2013-07-14'),
+  (3, 1373796720, '2013-07-14 10:12:00', '2013-07-14'),
+  (4, NULL, NULL, NULL),
+  (5, 0, '1970-01-01 00:00:00', '1970-01-01'),
+  (6, -1, '1969-12-31 23:59:59', '1969-12-31'),
+  (7, 1609459200, '2021-01-01 00:00:00', '2021-01-01'),
+  (8, 1709210096, '2024-02-29 12:34:56', '2024-02-29'),
+  (9, NULL, NULL, NULL);
+
+# to_timestamp: Unix seconds, UTC.
+query
+SELECT k, to_timestamp(secs) FROM e ORDER BY k;
+----
+1 2013-07-14 10:11:12
+2 2013-07-14 10:11:59
+3 2013-07-14 10:12:00
+4 NULL
+5 1970-01-01 00:00:00
+6 1969-12-31 23:59:59
+7 2021-01-01 00:00:00
+8 2024-02-29 12:34:56
+9 NULL
+
+query
+SELECT COUNT(*) FROM e WHERE to_timestamp(secs) = ts;
+----
+7
+
+# Any integer type is accepted (k is an INT).
+query
+SELECT to_timestamp(k) FROM e WHERE k = 7;
+----
+1970-01-01 00:00:07
+
+query
+SELECT k, extract(year FROM ts), extract(month FROM ts), extract(day FROM ts), extract(hour FROM ts), extract(minute FROM ts), extract(second FROM ts) FROM e ORDER BY k;
+----
+1 2013 7 14 10 11 12
+2 2013 7 14 10 11 59
+3 2013 7 14 10 12 0
+4 NULL NULL NULL NULL NULL NULL
+5 1970 1 1 0 0 0
+6 1969 12 31 23 59 59
+7 2021 1 1 0 0 0
+8 2024 2 29 12 34 56
+9 NULL NULL NULL NULL NULL NULL
+
+# 2021-01-01 belongs to ISO week 53 of 2020.
+query
+SELECT k, extract(quarter FROM d), extract(week FROM d), extract(isoyear FROM d), extract(dow FROM d), extract(isodow FROM d), extract(doy FROM d) FROM e WHERE k >= 5 AND k <= 8 ORDER BY k;
+----
+5 1 1 1970 4 4 1
+6 4 1 1970 3 3 365
+7 1 53 2020 5 5 1
+8 1 9 2024 4 4 60
+
+query
+SELECT extract(decade FROM ts), extract(century FROM ts), extract(millennium FROM ts), extract(epoch FROM ts), extract(epoch FROM d) FROM e WHERE k = 1;
+----
+201 21 3 1373796672 1373760000
+
+# The sub-second parts include the seconds.
+query
+SELECT extract(millisecond FROM TIMESTAMP '2013-07-14 10:11:12.345678'), extract(microsecond FROM TIMESTAMP '2013-07-14 10:11:12.345678');
+----
+12345 12345678
+
+# date_part is the function form; the unit is case-insensitive and may be plural.
+query
+SELECT date_part('MINUTES', ts), extract('minute' FROM ts), extract(hour FROM d) FROM e WHERE k = 1;
+----
+11 11 0
+
+query
+SELECT k, date_trunc('minute', ts), date_trunc('hour', ts), date_trunc('day', ts) FROM e ORDER BY k;
+----
+1 2013-07-14 10:11:00 2013-07-14 10:00:00 2013-07-14 00:00:00
+2 2013-07-14 10:11:00 2013-07-14 10:00:00 2013-07-14 00:00:00
+3 2013-07-14 10:12:00 2013-07-14 10:00:00 2013-07-14 00:00:00
+4 NULL NULL NULL
+5 1970-01-01 00:00:00 1970-01-01 00:00:00 1970-01-01 00:00:00
+6 1969-12-31 23:59:00 1969-12-31 23:00:00 1969-12-31 00:00:00
+7 2021-01-01 00:00:00 2021-01-01 00:00:00 2021-01-01 00:00:00
+8 2024-02-29 12:34:00 2024-02-29 12:00:00 2024-02-29 00:00:00
+9 NULL NULL NULL
+
+# A DATE stays a DATE for a unit of a day or longer, and becomes a TIMESTAMP for a shorter one.
+query
+SELECT date_trunc('week', d), date_trunc('month', d), date_trunc('quarter', d), date_trunc('year', d), date_trunc('century', d), date_trunc('hour', d) FROM e WHERE k = 8;
+----
+2024-02-26 2024-02-01 2024-01-01 2024-01-01 2000-01-01 2024-02-29 00:00:00
+
+# The ClickBench q42 shape: the call is the group key, the output and the sort key.
+query
+SELECT DATE_TRUNC('minute', to_timestamp(secs)) AS m, COUNT(*) FROM e WHERE secs > 0 GROUP BY DATE_TRUNC('minute', to_timestamp(secs)) ORDER BY DATE_TRUNC('minute', to_timestamp(secs)) LIMIT 2 OFFSET 1;
+----
+2013-07-14 10:12:00 1
+2021-01-01 00:00:00 1
+
+# The ClickBench q18 shape: an extract grouped by its alias.
+query
+SELECT extract(minute FROM to_timestamp(secs)) AS m, COUNT(*) FROM e WHERE secs > 0 GROUP BY m ORDER BY COUNT(*) DESC, m;
+----
+11 2
+0 1
+12 1
+34 1
+
+# Two units over one column are two different keys.
+query
+SELECT date_trunc('hour', ts), date_trunc('minute', ts), COUNT(*) FROM e WHERE k <= 3 GROUP BY date_trunc('hour', ts), date_trunc('minute', ts) ORDER BY date_trunc('minute', ts) DESC;
+----
+2013-07-14 10:00:00 2013-07-14 10:12:00 1
+2013-07-14 10:00:00 2013-07-14 10:11:00 2
+
+query
+SELECT to_timestamp(NULL), extract(minute FROM NULL), date_trunc('day', NULL);
+----
+NULL NULL NULL
+
+# Out of the TIMESTAMP range.
+statement error
+SELECT to_timestamp(9223372036854775807);
+
+# The argument types: whole seconds, and a DATE or a TIMESTAMP.
+statement error
+SELECT to_timestamp(1.5);
+
+statement error
+SELECT extract(minute FROM secs) FROM e;
+
+statement error
+SELECT date_trunc('minute', secs) FROM e;
+
+# The unit is a known one, given as a literal; a day of the week is not something to truncate to.
+statement error
+SELECT date_trunc('fortnight', ts) FROM e;
+
+statement error
+SELECT date_trunc('dow', ts) FROM e;
+
+statement error
+SELECT date_trunc(NULL, ts) FROM e;

@@ -1,4 +1,5 @@
-# The only supported scalar functions: upper() and lower(). VARCHAR values render quoted in output.
+# The string functions: upper(), lower() and length(). VARCHAR values render quoted in output.
+# (Date/time functions: functions/date_functions.slt.)
 
 statement ok
 CREATE TABLE t(s VARCHAR(8));
@@ -25,3 +26,65 @@ query
 SELECT lower(s) FROM t WHERE s = 'World';
 ----
 'world'
+
+# length() counts characters, not bytes; an empty string has none and NULL stays NULL. Enough rows
+# for several chunks on the small-vector build, with short (inlined) and long strings.
+statement ok
+CREATE TABLE u(k INT, s VARCHAR);
+
+statement ok
+INSERT INTO u VALUES (1,'hello'),(2,''),(3,'héllo'),(4,'日本語'),(5,NULL),(6,'https://example.com/a/long/path'),(7,'a'),(8,'bb'),(9,NULL),(10,'😀');
+
+query
+SELECT k, length(s) FROM u ORDER BY k;
+----
+1 5
+2 0
+3 5
+4 3
+5 NULL
+6 31
+7 1
+8 2
+9 NULL
+10 1
+
+# In a filter, as a group key, as a sort key and inside an aggregate.
+query
+SELECT k FROM u WHERE length(s) > 4 ORDER BY k;
+----
+1
+3
+6
+
+query
+SELECT l, COUNT(*) FROM (SELECT length(s) AS l FROM u WHERE s <> '') AS q GROUP BY l ORDER BY l;
+----
+1 2
+2 1
+3 1
+5 2
+31 1
+
+query
+SELECT k FROM u WHERE length(s) > 0 ORDER BY length(s) DESC, k LIMIT 3;
+----
+6
+1
+3
+
+query
+SELECT AVG(length(s)), MAX(length(s)) FROM u WHERE k <= 4;
+----
+3.25 5
+
+query
+SELECT length(NULL), length(upper('abc'));
+----
+NULL 3
+
+statement error
+SELECT length(k) FROM u;
+
+statement error
+SELECT length(s, s) FROM u;

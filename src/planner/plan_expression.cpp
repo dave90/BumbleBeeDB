@@ -206,6 +206,19 @@ auto Planner::PlanScalarSubqueryExpression(const BoundSubqueryExpr &subquery_exp
 
 auto Planner::PlanExpression(const BoundExpression &expr, const std::vector<AbstractPlanNodeRef> &children)
     -> std::tuple<std::string, AbstractExpressionRef> {
+  // A constant is left alone even when it is also a key: some operands must stay literals, like the
+  // unit of date_trunc.
+  if (ctx_.group_keys_ != nullptr && expr.type_ != ExpressionType::CONSTANT) {
+    const auto &keys = *ctx_.group_keys_;
+    for (uint32_t i = 0; i < keys.size(); i++) {
+      if (SameExpression(expr, *keys[i])) {
+        // The aggregation emits its keys first, in GROUP BY order.
+        return std::make_tuple(
+            expr.type_ == ExpressionType::COLUMN_REF ? expr.ToString() : std::string(UNNAMED_COLUMN),
+            std::make_shared<ColumnValueExpression>(0, i, children[0]->OutputSchema().GetColumn(i)));
+      }
+    }
+  }
   switch (expr.type_) {
     case ExpressionType::AGG_CALL: {
       // By the time we get here the aggregate has already been planned by

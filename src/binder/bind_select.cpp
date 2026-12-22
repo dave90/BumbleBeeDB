@@ -200,7 +200,7 @@ auto Binder::BindSelect(duckdb_libpgquery::PGSelectStmt *pg_stmt) -> std::unique
   // Bind the GROUP BY clause.
   auto group_by = std::vector<std::unique_ptr<BoundExpression>>{};
   if (pg_stmt->groupClause != nullptr) {
-    group_by = BindGroupBy(pg_stmt->groupClause, select_list);
+    group_by = BindGroupBy(pg_stmt->groupClause, pg_stmt->targetList);
   }
 
   // Bind the HAVING clause.
@@ -559,9 +559,16 @@ auto Binder::BindStar(duckdb_libpgquery::PGAStar *node) -> std::unique_ptr<Bound
 
 auto Binder::BindFuncCall(duckdb_libpgquery::PGFuncCall *root) -> std::unique_ptr<BoundExpression> {
   BUMBLEBEE_ASSERT(root != nullptr, "nullptr");
+  auto name_part = [](duckdb_libpgquery::PGListCell *cell) -> std::string {
+    return StringUtil::Lower(reinterpret_cast<duckdb_libpgquery::PGValue *>(cell->data.ptr_value)->val.str);
+  };
   auto *name = root->funcname;
-  auto function_name =
-      StringUtil::Lower(reinterpret_cast<duckdb_libpgquery::PGValue *>(name->head->data.ptr_value)->val.str);
+  // The parser qualifies the functions it synthesizes from SQL syntax: extract(...) arrives as
+  // main.date_part(...). There are no user schemas, so no other qualifier can name a function.
+  if (name->length > 2 || (name->length == 2 && name_part(name->head) != "main")) {
+    throw BinderException("a function name cannot be qualified with a schema");
+  }
+  auto function_name = name_part(name->tail);
 
   std::vector<std::unique_ptr<BoundExpression>> children;
   if (root->args != nullptr) {
@@ -801,8 +808,7 @@ auto Binder::BindWhere(duckdb_libpgquery::PGNode *root) -> std::unique_ptr<Bound
   return BindExpression(root);
 }
 
-auto Binder::BindGroupBy(duckdb_libpgquery::PGList *list,
-                         const std::vector<std::unique_ptr<BoundExpression>> &select_list)
+auto Binder::BindGroupBy(duckdb_libpgquery::PGList *list, duckdb_libpgquery::PGList *select_targets)
     -> std::vector<std::unique_ptr<BoundExpression>> {
   std::vector<std::unique_ptr<BoundExpression>> exprs;
   for (auto node = list->head; node != nullptr; node = node->next) {
@@ -814,7 +820,7 @@ auto Binder::BindGroupBy(duckdb_libpgquery::PGList *list,
       // resolved through an ENCLOSING query's scope — grouping a subquery on an outer column is
       // never what the alias-shaped query means (the TPC-H q15 view inside its scalar subquery).
       if (bound->type_ == ExpressionType::OUTER_COLUMN_REF) {
-        if (auto resolved = ResolveGroupByAlias(select_list, pg_node); resolved != nullptr) {
+        if (auto resolved = ResolveGroupByAlias(select_targets, pg_node); resolved != nullptr) {
           outer_refs_bound_--;  // the discarded outer ref must not mark the subquery correlated
           exprs.emplace_back(std::move(resolved));
           continue;
@@ -823,10 +829,9 @@ auto Binder::BindGroupBy(duckdb_libpgquery::PGList *list,
       exprs.emplace_back(std::move(bound));
     } catch (const BinderException &) {
       // No column of this or any enclosing query: a bare name may still be a SELECT alias.
-      // GROUP BY runs on the aggregation's INPUT, so the alias resolves to its UNDERLYING column
-      // (not the projection output the way ORDER BY does) — which is also why only an aliased
-      // column qualifies: a general aliased expression has no input column to group on.
-      auto resolved = ResolveGroupByAlias(select_list, pg_node);
+      // GROUP BY runs on the aggregation's INPUT, so the alias resolves to the UNDERLYING expression
+      // (not the projection output the way ORDER BY does).
+      auto resolved = ResolveGroupByAlias(select_targets, pg_node);
       if (resolved == nullptr) {
         throw;
       }
@@ -836,8 +841,8 @@ auto Binder::BindGroupBy(duckdb_libpgquery::PGList *list,
   return exprs;
 }
 
-auto Binder::ResolveGroupByAlias(const std::vector<std::unique_ptr<BoundExpression>> &select_list,
-                                 duckdb_libpgquery::PGNode *node) -> std::unique_ptr<BoundExpression> {
+auto Binder::ResolveGroupByAlias(duckdb_libpgquery::PGList *select_targets, duckdb_libpgquery::PGNode *node)
+    -> std::unique_ptr<BoundExpression> {
   if (node->type != duckdb_libpgquery::T_PGColumnRef) {
     return nullptr;
   }
@@ -847,14 +852,16 @@ auto Binder::ResolveGroupByAlias(const std::vector<std::unique_ptr<BoundExpressi
     return nullptr;  // only a bare, unqualified name can be an alias
   }
   const auto name = StringUtil::Lower(reinterpret_cast<duckdb_libpgquery::PGValue *>(head_node)->val.str);
-  for (const auto &item : select_list) {
-    if (item->type_ != ExpressionType::ALIAS) {
+  for (auto *cell = select_targets->head; cell != nullptr; cell = cell->next) {
+    auto *target = reinterpret_cast<duckdb_libpgquery::PGResTarget *>(cell->data.ptr_value);
+    if (target->name == nullptr || StringUtil::Lower(target->name) != name) {
       continue;
     }
-    const auto &alias = dynamic_cast<const BoundAlias &>(*item);
-    if (StringUtil::Lower(alias.alias_) == name && alias.child_->type_ == ExpressionType::COLUMN_REF) {
-      return std::make_unique<BoundColumnRef>(dynamic_cast<const BoundColumnRef &>(*alias.child_).col_name_);
+    auto bound = BindExpression(target->val);
+    if (bound->HasAggregation()) {
+      throw BinderException(fmt::format("GROUP BY {} names an aggregate, which is computed per group", name));
     }
+    return bound;
   }
   return nullptr;
 }

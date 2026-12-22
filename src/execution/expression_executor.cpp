@@ -25,11 +25,14 @@
 #include "execution/expressions/column_value_expression.h"
 #include "execution/expressions/comparison_expression.h"
 #include "execution/expressions/constant_value_expression.h"
+#include "execution/expressions/date_part_expression.h"
+#include "execution/expressions/date_trunc_expression.h"
 #include "execution/expressions/in_expression.h"
 #include "execution/expressions/is_null_expression.h"
 #include "execution/expressions/like_expression.h"
 #include "execution/expressions/logic_expression.h"
 #include "execution/expressions/string_expression.h"
+#include "execution/expressions/to_timestamp_expression.h"
 #include "type/value.h"
 #include "type/vector/operations/vector_operations.h"
 
@@ -170,6 +173,8 @@ static auto RunString(StringExpressionType t, Vector &arg, idx_t count) -> Vecto
     case StringExpressionType::Lower:
       to_upper = false;
       break;
+    case StringExpressionType::Length:
+      UNREACHABLE("length has its own kernel");
   }
 
   for (idx_t i = 0; i < count; i++) {
@@ -578,10 +583,36 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     return RunIn(in->negated_, tested, items, count);
   }
 
-  // String upper/lower: no vector kernel yet, so a correct per-row fallback through Value.
+  // String functions: length is a kernel; upper/lower have none yet, so they fall back to a correct
+  // per-row pass through Value.
   if (const auto *str = dynamic_cast<const StringExpression *>(&expr)) {
     Vector arg = Evaluate(*str->children_[0], input, count);
+    if (str->expr_type_ == StringExpressionType::Length) {
+      Vector result(str->GetReturnType().GetType());
+      VectorOperations::StringLength(arg, result, count);
+      return result;
+    }
     return RunString(str->expr_type_, arg, count);
+  }
+
+  // Date/time functions: one kernel call each, with the unit already resolved by the planner.
+  if (const auto *part = dynamic_cast<const DatePartExpression *>(&expr)) {
+    Vector arg = Evaluate(*part->children_[0], input, count);
+    Vector result(part->GetReturnType().GetType());
+    VectorOperations::ExtractDatePart(part->part_, arg, result, count);
+    return result;
+  }
+  if (const auto *trunc = dynamic_cast<const DateTruncExpression *>(&expr)) {
+    Vector arg = Evaluate(*trunc->children_[0], input, count);
+    Vector result(trunc->GetReturnType().GetType());
+    VectorOperations::TruncateToDatePart(trunc->unit_, arg, result, count);
+    return result;
+  }
+  if (const auto *to_ts = dynamic_cast<const ToTimestampExpression *>(&expr)) {
+    Vector arg = Evaluate(*to_ts->children_[0], input, count);
+    Vector result(to_ts->GetReturnType().GetType());
+    VectorOperations::EpochSecondsToTimestamp(arg, result, count);
+    return result;
   }
 
   throw NotImplementedException("ExpressionExecutor: unsupported expression type");

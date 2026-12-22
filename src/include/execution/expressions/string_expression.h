@@ -23,7 +23,7 @@
 namespace bumblebee {
 
 /** The supported string functions. */
-enum class StringExpressionType { Lower, Upper };
+enum class StringExpressionType { Lower, Upper, Length };
 
 }  // namespace bumblebee
 
@@ -41,6 +41,9 @@ struct fmt::formatter<bumblebee::StringExpressionType> : fmt::formatter<fmt::str
       case bumblebee::StringExpressionType::Lower:
         name = "lower";
         break;
+      case bumblebee::StringExpressionType::Length:
+        name = "length";
+        break;
       default:
         name = "Unknown";
         break;
@@ -52,7 +55,8 @@ struct fmt::formatter<bumblebee::StringExpressionType> : fmt::formatter<fmt::str
 namespace bumblebee {
 
 /**
- * A string function applied to one argument.
+ * A string function applied to one argument. `length` counts characters (UTF-8 code points) and
+ * returns a BIGINT; the others return a string.
  */
 class StringExpression : public AbstractExpression {
  public:
@@ -63,7 +67,9 @@ class StringExpression : public AbstractExpression {
    * @param expr_type The string function.
    */
   StringExpression(AbstractExpressionRef arg, StringExpressionType expr_type)
-      : AbstractExpression({std::move(arg)}, Column::Make("<val>", LogicalType(LogicalTypeId::STRING))),
+      : AbstractExpression({std::move(arg)}, Column::Make("<val>", LogicalType(expr_type == StringExpressionType::Length
+                                                                         ? LogicalTypeId::BIGINT
+                                                                         : LogicalTypeId::STRING))),
         expr_type_{expr_type} {
     if (GetChildAt(0)->GetReturnType().GetType() != LogicalType(LogicalTypeId::STRING)) {
       throw NotImplementedException("expected the argument to be a string");

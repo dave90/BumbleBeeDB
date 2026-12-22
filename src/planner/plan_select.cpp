@@ -358,13 +358,7 @@ static auto StripAlias(const BoundExpression &item) -> const BoundExpression & {
   return item.type_ == ExpressionType::ALIAS ? *dynamic_cast<const BoundAlias &>(item).child_ : item;
 }
 
-/**
- * @brief Do two bound expressions of the same query compute the same value?
- *
- * Conservative: a node it cannot compare (a subquery) counts as different, which only costs the
- * caller a duplicate computation. ToString() would not do here, it renders 1 and '1' the same.
- */
-static auto SameExpression(const BoundExpression &a, const BoundExpression &b) -> bool {
+auto Planner::SameExpression(const BoundExpression &a, const BoundExpression &b) -> bool {
   if (a.type_ != b.type_) {
     return false;
   }
@@ -430,7 +424,7 @@ static auto NamesOutput(const BoundColumnRef &ref, const BoundExpression &item) 
     // The binder qualifies every column of the FROM clause, so a one-part name is an alias.
     return ref.col_name_.size() == 1 && ref.col_name_[0] == dynamic_cast<const BoundAlias &>(item).alias_;
   }
-  return SameExpression(ref, item);
+  return Planner::SameExpression(ref, item);
 }
 
 /** @brief The SELECT-list item an ORDER BY key names or repeats, if any. */
@@ -438,7 +432,7 @@ static auto FindOutputColumn(const BoundExpression &key,
                              const std::vector<std::unique_ptr<BoundExpression>> &select_list)
     -> std::optional<uint32_t> {
   for (uint32_t i = 0; i < select_list.size(); i++) {
-    if (SameExpression(key, StripAlias(*select_list[i])) ||
+    if (Planner::SameExpression(key, StripAlias(*select_list[i])) ||
         (key.type_ == ExpressionType::COLUMN_REF &&
          NamesOutput(dynamic_cast<const BoundColumnRef &>(key), *select_list[i]))) {
       return i;

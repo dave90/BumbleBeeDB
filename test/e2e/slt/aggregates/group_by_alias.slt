@@ -1,4 +1,4 @@
-# GROUP BY may name a SELECT alias of a plain column (`l_suppkey AS supplier_no ... GROUP BY
+# GROUP BY may name a SELECT alias (of any expression: group_by/group_by_expression.slt), here of a plain column (`l_suppkey AS supplier_no ... GROUP BY
 # supplier_no`, the TPC-H q15 view shape). The alias resolves to the UNDERLYING column — GROUP BY
 # runs on the aggregation's input. A FROM-scope column of the same name wins over the alias.
 
@@ -23,6 +23,9 @@ SELECT supplier_no, total FROM (SELECT sk AS supplier_no, sum(price) AS total FR
 2 300
 3 10
 
-# An alias over an expression still has no input column to group on.
-statement error
-SELECT price / 100 AS bucket, count(*) FROM li GROUP BY bucket;
+query
+SELECT price / 100 AS bucket, count(*) FROM li GROUP BY bucket ORDER BY bucket;
+----
+0 2
+1 1
+3 1
