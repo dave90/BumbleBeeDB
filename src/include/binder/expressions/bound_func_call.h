@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
@@ -37,7 +38,9 @@ class BoundFuncCall : public BoundExpression {
 
   auto ToString() const -> std::string override;
 
-  auto HasAggregation() const -> bool override { return false; }
+  auto HasAggregation() const -> bool override {
+    return std::any_of(args_.begin(), args_.end(), [](const auto &arg) { return arg->HasAggregation(); });
+  }
 
   /** The function name. */
   std::string func_name_;

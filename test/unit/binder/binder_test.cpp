@@ -79,6 +79,19 @@ TEST(BinderTest, ScalarFunctionRefusesAggregateModifiers) {
   }
 }
 
+// A scalar function over an aggregate is an aggregate expression, which is what makes a query without a
+// GROUP BY aggregate (issue #22).
+TEST(BinderTest, FunctionOverAggregateHasAggregation) {
+  const auto has_aggregation = [](const std::string &expr) {
+    auto statements = Bind("select " + expr + " from y");
+    return dynamic_cast<SelectStatement &>(*statements[0]).select_list_[0]->HasAggregation();
+  };
+  EXPECT_TRUE(has_aggregation("upper(max(x))"));
+  EXPECT_TRUE(has_aggregation("length(lower(max(x))) + 1"));
+  EXPECT_TRUE(has_aggregation("regexp_replace('a', 'b', min(x))"));
+  EXPECT_FALSE(has_aggregation("upper(x)"));
+}
+
 TEST(BinderTest, BindSelectFromWhere) {
   auto out = BindOne("select x from y where z = 1", StatementType::SELECT_STATEMENT);
   EXPECT_TRUE(Contains(out, "columns=[y.x]"));
