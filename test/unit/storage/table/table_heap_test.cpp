@@ -89,7 +89,7 @@ TEST(TableHeapTest, EstimatedRowCountCountsAppendedRows) {
 
   EXPECT_EQ(heap.EstimatedRowCount(), 0U);  // empty heap
 
-  // Append enough rows to span several pages (so the estimate must walk the page directory).
+  // Append enough rows to span several pages (so the count covers more than one page).
   constexpr int kRows = 5000;
   int written = 0;
   while (written < kRows) {
@@ -103,8 +103,34 @@ TEST(TableHeapTest, EstimatedRowCountCountsAppendedRows) {
     heap.Append(*chunk, rids);
     written += n;
   }
-  // The estimate counts slotted-page tuples: exact here (no deletes), spanning many pages.
+  // Every appended row is counted: exact here (no deletes), spanning many pages.
   EXPECT_EQ(heap.EstimatedRowCount(), static_cast<idx_t>(kRows));
+}
+
+// A reopened heap trusts a saved page list only when it runs from the first to the last page;
+// anything else is rebuilt from the page chain.
+TEST(TableHeapTest, ReopenFallsBackToThePageChain) {
+  MemoryDiskManager dm(256);
+  BufferPoolManager bpm(64, &dm);
+  auto schema = MakeSchema();
+  TableHeap heap(&bpm, schema);
+  for (int batch = 0; batch < 4; batch++) {
+    auto chunk = MakeChunk(*schema, std::vector<Person>(500, {batch, "person", 1.0}));
+    Vector rids{LogicalType{LogicalTypeId::BIGINT}};
+    heap.Append(*chunk, rids);
+  }
+  const auto expected = heap.GetDirectory();
+  ASSERT_GT(expected.pages_.size(), 2U);
+
+  auto no_tail = expected;
+  no_tail.pages_.pop_back();
+  auto no_head = expected;
+  no_head.pages_.erase(no_head.pages_.begin());
+  for (const auto &saved : {expected, HeapDirectory{}, no_tail, no_head}) {
+    TableHeap reopened(&bpm, schema, heap.GetFirstPageId(), heap.GetLastPageId(), saved);
+    EXPECT_EQ(reopened.GetDirectory().pages_, expected.pages_);
+    EXPECT_EQ(reopened.EstimatedRowCount(), 2000U);
+  }
 }
 
 TEST(TableHeapTest, EmptyTableScanEndsImmediately) {

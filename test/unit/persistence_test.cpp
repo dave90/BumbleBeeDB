@@ -13,6 +13,7 @@
 #include "database.h"
 
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -270,6 +271,118 @@ TEST(PersistenceTest, MultiPageTableSurvivesRestart) {
       EXPECT_EQ(rows[i].first, i);
       EXPECT_EQ(rows[i].second, "r" + std::to_string(i));
     }
+  }
+  std::filesystem::remove(path);
+}
+
+// Opening takes each table's page list and row count from the catalog: no table page is read until a
+// statement needs it, however large the table is.
+TEST(PersistenceTest, OpenReadsNoTablePage) {
+  auto path = TempDbPath("bbdb_persist_page_list.db");
+  std::filesystem::remove(path);
+  constexpr int kRows = 600;
+  HeapDirectory saved;
+  {
+    Database db(path, 32);
+    auto a = db.GetCatalog().CreateTable("a", TwoColSchema());
+    auto b = db.GetCatalog().CreateTable("b", TwoColSchema());
+    for (int i = 0; i < kRows; i += 50) {  // alternate, so neither table's pages are contiguous
+      std::vector<std::pair<int32_t, std::string>> rows;
+      for (int j = i; j < i + 50; j++) {
+        rows.emplace_back(j, std::string(60, 'x'));
+      }
+      AppendRows(*a->storage_, a->schema_, rows);
+      AppendRows(*b->storage_, b->schema_, rows);
+    }
+    saved = static_cast<TableHeap *>(a->storage_.get())->GetDirectory();
+    ASSERT_GT(saved.pages_.size(), 2U);
+    ASSERT_EQ(saved.row_count_, static_cast<idx_t>(kRows));
+    db.Close();
+  }
+  {
+    Database db(path, 32);
+    auto *heap = static_cast<TableHeap *>(db.GetCatalog().GetTable("a")->storage_.get());
+    const auto directory = heap->GetDirectory();
+    EXPECT_EQ(directory.pages_, saved.pages_);
+    EXPECT_EQ(heap->EstimatedRowCount(), static_cast<idx_t>(kRows));
+    for (const auto page_id : directory.pages_) {
+      EXPECT_FALSE(db.GetBufferPool().GetPinCount(page_id).has_value()) << "page " << page_id << " was read at open";
+    }
+
+    // The heap keeps growing from its saved last page, and the longer list survives the next close.
+    AppendRows(*heap, TwoColSchema(), std::vector<std::pair<int32_t, std::string>>(500, {7, std::string(60, 'y')}));
+    EXPECT_EQ(ScanAll(*heap, TwoColSchema()).size(), static_cast<size_t>(kRows + 500));
+    db.Close();
+  }
+  {
+    Database db(path, 32);
+    auto &heap = *db.GetCatalog().GetTable("a")->storage_;
+    EXPECT_EQ(heap.EstimatedRowCount(), static_cast<idx_t>(kRows + 500));
+    EXPECT_EQ(ScanAll(heap, TwoColSchema()).size(), static_cast<size_t>(kRows + 500));
+    EXPECT_EQ(ScanAll(*db.GetCatalog().GetTable("b")->storage_, TwoColSchema()).size(), static_cast<size_t>(kRows));
+  }
+  std::filesystem::remove(path);
+}
+
+// A page list naming a page that was never allocated is refused rather than read.
+TEST(PersistenceTest, RejectsCorruptPageList) {
+  auto path = TempDbPath("bbdb_persist_bad_list.db");
+  std::filesystem::remove(path);
+  page_id_t page = INVALID_PAGE_ID;
+  {
+    Database db(path, 32);
+    auto t = db.GetCatalog().CreateTable("t", TwoColSchema());
+    AppendRows(*t->storage_, t->schema_, std::vector<std::pair<int32_t, std::string>>(100, {1, "x"}));
+    page = static_cast<TableHeap *>(t->storage_.get())->GetFirstPageId();
+    ASSERT_LT(page, 63);
+    db.Close();
+  }
+  std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+  std::string root(PAGE_SIZE, '\0');
+  file.read(root.data(), PAGE_SIZE);
+  // Empty location (length 0), 100 rows, 1 page, then the page's id in zigzag form.
+  const std::string list{'\0', '\0', '\0', '\0', 100, 1, static_cast<char>(page * 2)};
+  const auto at = root.find(list);
+  ASSERT_NE(at, std::string::npos);
+  file.seekp(static_cast<std::streamoff>(at + list.size() - 1));
+  file.put(static_cast<char>(63 * 2));
+  file.close();
+  EXPECT_THROW(Database(path, 32), Exception);
+  std::filesystem::remove(path);
+}
+
+// A file from before page lists were saved (catalog v4) still opens, by walking the page chain, and
+// has its lists after the next close. The fixture holds t(k INT, s VARCHAR) with rows (0..299, 'row<k>').
+TEST(PersistenceTest, OpensFileWithoutPageLists) {
+  auto path = TempDbPath("bbdb_persist_v4.db");
+  std::filesystem::copy_file(std::filesystem::path(__FILE__).parent_path() / "data" / "catalog_v4.bin", path,
+                             std::filesystem::copy_options::overwrite_existing);
+  std::vector<page_id_t> walked;
+  for (int open = 0; open < 2; open++) {
+    Database db(path, 32);
+    auto info = db.GetCatalog().GetTable("t");
+    ASSERT_NE(info, nullptr);
+    auto &heap = static_cast<TableHeap &>(*info->storage_);
+    const auto directory = heap.GetDirectory();
+    ASSERT_GT(directory.pages_.size(), 1U);
+    EXPECT_EQ(directory.row_count_, 300U);
+    if (open == 0) {
+      walked = directory.pages_;
+    }
+    EXPECT_EQ(directory.pages_, walked);
+    EXPECT_EQ(db.GetBufferPool().GetPinCount(directory.pages_[0]).has_value(), open == 0);
+
+    auto scan = heap.MakeScan({1});
+    DataChunk out;
+    out.Initialize({info->schema_.GetColumn(1).GetType()});
+    int64_t sum = 0;
+    while (scan->Next(out)) {
+      for (idx_t i = 0; i < out.GetSize(); i++) {
+        sum += out.GetValue(0, i).GetAs<int32_t>();
+      }
+    }
+    EXPECT_EQ(sum, 299 * 300 / 2);
+    db.Close();
   }
   std::filesystem::remove(path);
 }

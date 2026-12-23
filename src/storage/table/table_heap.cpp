@@ -189,19 +189,28 @@ TableHeap::TableHeap(BufferPoolManager *bpm, SchemaRef schema)
   page_directory_.push_back(first_page_id_);
 }
 
-TableHeap::TableHeap(BufferPoolManager *bpm, SchemaRef schema, page_id_t first_page_id, page_id_t last_page_id)
+TableHeap::TableHeap(BufferPoolManager *bpm, SchemaRef schema, page_id_t first_page_id, page_id_t last_page_id,
+                     HeapDirectory directory)
     : bpm_(bpm),
       schema_(std::move(schema)),
       layout_(LayoutFromSchema(*schema_)),
       first_page_id_(first_page_id),
       last_page_id_(last_page_id) {
   // Recovery path: the pages already exist on disk with their contents and next-page chain intact —
-  // do NOT NewPage()/Init(), which would allocate a fresh page and wipe the table. Rebuild the page
-  // directory by walking the on-disk chain once (the chain is the source of truth on open).
+  // do NOT NewPage()/Init(), which would allocate a fresh page and wipe the table.
+  if (!directory.pages_.empty() && directory.pages_.front() == first_page_id_ &&
+      directory.pages_.back() == last_page_id_) {
+    page_directory_ = std::move(directory.pages_);
+    row_count_ = directory.row_count_;
+    return;
+  }
+  // No usable saved list: rebuild it by walking the on-disk chain once.
   for (page_id_t pid = first_page_id_; pid != INVALID_PAGE_ID;) {
     page_directory_.push_back(pid);
     auto guard = bpm_->ReadPage(pid);
-    pid = guard.As<TablePage>()->GetNextPageId();
+    const auto *page = guard.As<TablePage>();
+    row_count_ += page->GetNumTuples();
+    pid = page->GetNextPageId();
   }
 }
 
@@ -247,19 +256,14 @@ auto TableHeap::MakeScan(const std::vector<idx_t> &projection) -> std::unique_pt
 }
 
 auto TableHeap::EstimatedRowCount() const -> idx_t {
-  // Snapshot the page list under the latch, then sum each page's slot count. This over-counts
-  // logically-deleted rows (an estimate is all the planner needs) and is O(pages) — infrequent
-  // (statistics / planning time), never on the row path.
-  std::vector<page_id_t> pages;
-  {
-    std::lock_guard lock(latch_);
-    pages = page_directory_;
-  }
-  idx_t total = 0;
-  for (const auto pid : pages) {
-    total += bpm_->ReadPage(pid).As<TablePage>()->GetNumTuples();
-  }
-  return total;
+  // Over-counts logically-deleted rows; an estimate is all the planner needs.
+  std::lock_guard lock(latch_);
+  return row_count_;
+}
+
+auto TableHeap::GetDirectory() const -> HeapDirectory {
+  std::lock_guard lock(latch_);
+  return HeapDirectory{page_directory_, row_count_};
 }
 
 auto TableHeap::MakeMvccScan(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, ScanPredicate predicate,
@@ -303,6 +307,7 @@ auto TableHeap::AppendRowLocked(WritePageGuard &guard, const TupleMeta &meta, co
     auto *page = guard.AsMut<TablePage>();
     auto slot = page->InsertRow(meta, row_data, row_size);
     if (slot.has_value()) {
+      row_count_++;
       return RID(last_page_id_, *slot);
     }
     // The row did not fit. If the page is empty it never will — the row is larger than a page.
@@ -434,6 +439,7 @@ void TableHeap::FreeAllPages() {
     bpm_->DeletePage(pid);
   }
   page_directory_.clear();
+  row_count_ = 0;
   first_page_id_ = INVALID_PAGE_ID;
   last_page_id_ = INVALID_PAGE_ID;
 }

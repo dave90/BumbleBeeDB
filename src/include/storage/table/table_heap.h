@@ -70,6 +70,14 @@ struct ParallelScanState {
   auto NumPages() const -> idx_t { return pages_.size(); }
 };
 
+/** @brief What a closed heap saves so that opening it does not have to read its pages. */
+struct HeapDirectory {
+  /** Every page of the heap in link order; empty when nothing was saved. */
+  std::vector<page_id_t> pages_;
+  /** The number of row slots on those pages, deleted rows included. */
+  idx_t row_count_{0};
+};
+
 /**
  * @brief A row-format table: a singly linked list of slotted pages in the buffer pool.
  *
@@ -86,12 +94,17 @@ class TableHeap : public TableStorage {
   /**
    * @brief Open an EXISTING heap over pages already on disk (recovery): adopt `first_page_id` /
    * `last_page_id` without allocating or re-initializing any page.
+   *
+   * `directory` is the page list saved at the last close. With one, opening reads no page. Without one
+   * (a file from before it was saved), or when it does not run from first to last page, the on-disk
+   * chain is walked instead, which reads the whole table.
    */
-  TableHeap(BufferPoolManager *bpm, SchemaRef schema, page_id_t first_page_id, page_id_t last_page_id);
+  TableHeap(BufferPoolManager *bpm, SchemaRef schema, page_id_t first_page_id, page_id_t last_page_id,
+            HeapDirectory directory = {});
 
   auto GetFormat() const -> StorageFormat override { return StorageFormat::ROW; }
 
-  /** @brief Approximate row count: sum the slotted-page tuple counts across the page directory. */
+  /** @brief Approximate row count: every row ever appended, including deleted ones. Reads no page. */
   auto EstimatedRowCount() const -> idx_t override;
 
   auto MakeScan(const std::vector<idx_t> &projection = {}) -> std::unique_ptr<TableScan> override;
@@ -139,6 +152,8 @@ class TableHeap : public TableStorage {
 
   auto GetFirstPageId() const -> page_id_t { return first_page_id_; }
   auto GetLastPageId() const -> page_id_t { return last_page_id_; }
+  /** @return A consistent copy of the page list and row count, for the catalog to save. */
+  auto GetDirectory() const -> HeapDirectory;
   auto GetLayout() const -> const RowLayout & { return layout_; }
   auto GetSchema() const -> const SchemaRef & { return schema_; }
 
@@ -186,6 +201,8 @@ class TableHeap : public TableStorage {
    * list cannot). Appended under `latch_` whenever a new page is linked; the substrate for `ParallelScanState`.
    */
   std::vector<page_id_t> page_directory_;
+  /** Row slots across `page_directory_`. A slot is never given back, so appends are the only change. */
+  idx_t row_count_{0};
 };
 
 }  // namespace bumblebee
