@@ -127,6 +127,14 @@ class TransactionManager {
 
   // --- Version side-table ---------------------------------------------------------------------
 
+  /**
+   * @brief The version table of page `page_id`, for a caller that reads or writes several of its links at once.
+   *
+   * Lock its `mutex_` after latching the page and hold no other transaction lock when doing so.
+   * @param create Make an empty table when the page has none; otherwise nullptr is returned.
+   */
+  auto GetPageVersions(page_id_t page_id, bool create) -> std::shared_ptr<PageVersionInfo>;
+
   /** @brief Get the head UndoLink for `rid`, or nullopt if it has no version chain. */
   auto GetUndoLink(RID rid) -> std::optional<UndoLink>;
 

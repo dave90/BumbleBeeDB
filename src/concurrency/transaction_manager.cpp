@@ -152,11 +152,8 @@ auto TransactionManager::Commit(Transaction *txn) -> bool {
   // per-page write latch, before last_commit_ts_ is published. Empty write set → a no-op (read-only).
   for (const auto &[oid, rids] : txn->GetWriteSets()) {
     auto *heap = GetTableHeap(catalog_, oid);
-    if (heap == nullptr) {
-      continue;
-    }
-    for (const auto &rid : rids) {
-      MvccStampCommit(*heap, rid, commit_ts);
+    if (heap != nullptr) {
+      MvccStampCommit(*heap, rids, commit_ts);
     }
   }
 
@@ -190,11 +187,8 @@ void TransactionManager::Abort(Transaction *txn) {
   // aborted insert's fresh tuple is tombstoned and a revived slot returns to deleted — no index undo.
   for (const auto &[oid, rids] : txn->SnapshotWriteSets()) {
     auto *heap = GetTableHeap(catalog_, oid);
-    if (heap == nullptr) {
-      continue;
-    }
-    for (const auto &rid : rids) {
-      MvccRollback(this, txn, *heap, rid);
+    if (heap != nullptr) {
+      MvccRollback(this, txn, *heap, rids);
     }
   }
 
@@ -336,15 +330,29 @@ auto TransactionManager::VerifyTxn(Transaction *txn) -> bool {
   return true;
 }
 
-auto TransactionManager::GetUndoLink(RID rid) -> std::optional<UndoLink> {
-  std::shared_ptr<PageVersionInfo> page_info;
+auto TransactionManager::GetPageVersions(page_id_t page_id, bool create) -> std::shared_ptr<PageVersionInfo> {
   {
     std::shared_lock lock(version_info_mutex_);
-    auto it = version_info_.find(rid.GetPageId());
-    if (it == version_info_.end()) {
-      return std::nullopt;
+    auto it = version_info_.find(page_id);
+    if (it != version_info_.end()) {
+      return it->second;
     }
-    page_info = it->second;
+  }
+  if (!create) {
+    return nullptr;
+  }
+  std::unique_lock lock(version_info_mutex_);
+  auto &page_info = version_info_[page_id];  // another thread may have added it since
+  if (page_info == nullptr) {
+    page_info = std::make_shared<PageVersionInfo>();
+  }
+  return page_info;
+}
+
+auto TransactionManager::GetUndoLink(RID rid) -> std::optional<UndoLink> {
+  auto page_info = GetPageVersions(rid.GetPageId(), /*create=*/false);
+  if (page_info == nullptr) {
+    return std::nullopt;
   }
   std::shared_lock page_lock(page_info->mutex_);
   auto it = page_info->prev_links_.find(rid.GetSlotNum());
@@ -356,18 +364,7 @@ auto TransactionManager::GetUndoLink(RID rid) -> std::optional<UndoLink> {
 
 auto TransactionManager::UpdateUndoLink(RID rid, std::optional<UndoLink> prev_link,
                                         std::function<bool(std::optional<UndoLink>)> &&check) -> bool {
-  std::shared_ptr<PageVersionInfo> page_info;
-  {
-    std::unique_lock lock(version_info_mutex_);
-    auto it = version_info_.find(rid.GetPageId());
-    if (it == version_info_.end()) {
-      page_info = std::make_shared<PageVersionInfo>();
-      version_info_.emplace(rid.GetPageId(), page_info);
-    } else {
-      page_info = it->second;
-    }
-  }
-
+  auto page_info = GetPageVersions(rid.GetPageId(), /*create=*/true);
   std::unique_lock page_lock(page_info->mutex_);
   if (check != nullptr) {
     std::optional<UndoLink> current;

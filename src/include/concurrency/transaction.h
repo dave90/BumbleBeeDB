@@ -19,7 +19,6 @@
 #include <mutex>  // NOLINT
 #include <span>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -161,22 +160,22 @@ class Transaction {
     return undo_logs_[log_id];
   }
 
-  /** @brief Record that this txn wrote `rid` in table `oid`. */
-  void AppendWriteSet(table_oid_t oid, RID rid) {
-    std::scoped_lock lock(latch_);
-    write_set_[oid].insert(rid);
-  }
-
-  /** @brief Record that this txn wrote every one of `rids` in table `oid`. */
+  /**
+   * @brief Record that this txn wrote every one of `rids` in table `oid`.
+   *
+   * Name each row only for its FIRST write by this txn (when its base gets the temp stamp): rolling a row
+   * back twice would undo the restored version as well.
+   */
   void AppendWriteSet(table_oid_t oid, std::span<const RID> rids) {
     std::scoped_lock lock(latch_);
-    write_set_[oid].insert(rids.begin(), rids.end());
+    auto &written = write_set_[oid];
+    written.insert(written.end(), rids.begin(), rids.end());
   }
 
-  auto GetWriteSets() -> const std::unordered_map<table_oid_t, std::unordered_set<RID>> & { return write_set_; }
+  auto GetWriteSets() -> const std::unordered_map<table_oid_t, std::vector<RID>> & { return write_set_; }
 
   /** @brief A latch-safe copy of the write set — safe to read from another thread (e.g. the GC reaper). */
-  auto SnapshotWriteSets() -> std::unordered_map<table_oid_t, std::unordered_set<RID>> {
+  auto SnapshotWriteSets() -> std::unordered_map<table_oid_t, std::vector<RID>> {
     std::scoped_lock lock(latch_);
     return write_set_;
   }
@@ -223,7 +222,8 @@ class Transaction {
 
   std::mutex latch_;  // protects undo_logs_, write_set_, scan_predicates_
   std::vector<UndoLog> undo_logs_;
-  std::unordered_map<table_oid_t, std::unordered_set<RID>> write_set_;
+  /** The rows written per table, each once, in the order of their first write. */
+  std::unordered_map<table_oid_t, std::vector<RID>> write_set_;
   std::unordered_map<table_oid_t, std::vector<ScanPredicate>> scan_predicates_;
 
   const IsolationLevel isolation_level_;

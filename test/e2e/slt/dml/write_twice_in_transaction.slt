@@ -1,0 +1,75 @@
+# Rows that one transaction writes several times, over many pages: a commit keeps the last values, and a
+# rollback restores the first ones, each exactly once.
+
+statement ok
+CREATE TABLE seed(v INT);
+
+statement ok
+INSERT INTO seed VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
+
+statement ok
+CREATE TABLE t(id INT, s VARCHAR);
+
+statement ok
+INSERT INTO t SELECT a.v * 100 + b.v * 10 + c.v, 'some text to fill the pages a little' FROM seed a, seed b, seed c;
+
+statement ok
+BEGIN;
+
+query
+UPDATE t SET id = id + 10000 WHERE id < 500;
+----
+500
+
+query
+UPDATE t SET s = 'short' WHERE id >= 10000;
+----
+500
+
+query
+DELETE FROM t WHERE id >= 10400 OR id >= 900 AND id < 1000;
+----
+200
+
+statement ok
+INSERT INTO t VALUES (7777, 'new');
+
+query
+UPDATE t SET id = 7778 WHERE id = 7777;
+----
+1
+
+query
+SELECT COUNT(*), SUM(id) FROM t WHERE s = 'short';
+----
+400 4079800
+
+statement ok
+ROLLBACK;
+
+query
+SELECT COUNT(*), SUM(id), MIN(s), MAX(s) FROM t;
+----
+1000 499500 'some text to fill the pages a little' 'some text to fill the pages a little'
+
+# The same writes again, committed.
+statement ok
+BEGIN;
+
+statement ok
+UPDATE t SET id = id + 10000 WHERE id < 500;
+
+statement ok
+UPDATE t SET s = 'short' WHERE id >= 10000;
+
+statement ok
+DELETE FROM t WHERE id >= 10400 OR id >= 900 AND id < 1000;
+
+statement ok
+COMMIT;
+
+query
+SELECT s, COUNT(*), SUM(id) FROM t GROUP BY s ORDER BY s;
+----
+'short' 400 4079800
+'some text to fill the pages a little' 400 279800
