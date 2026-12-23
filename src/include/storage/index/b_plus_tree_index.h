@@ -12,7 +12,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -60,6 +62,28 @@ class BPlusTreeIndex : public Index {
     return tree_->Insert(index_key, rid);
   }
 
+  [[nodiscard]] auto InsertEntries(const IndexKeys &keys, std::span<const idx_t> rows,
+                                   std::span<const RID> rids) -> bool override {
+    std::vector<std::pair<KeyType, RID>> entries(rows.size());
+    for (idx_t i = 0; i < entries.size(); i++) {
+      entries[i].first.SetFromKey(keys.At(rows[i]), keys.width_);
+      entries[i].second = rids[i];
+    }
+    SortByKey(entries);
+    return tree_->InsertSorted(entries);
+  }
+
+  void ScanKeys(const IndexKeys &keys, std::span<RID> rids) override {
+    std::vector<std::pair<KeyType, idx_t>> wanted(rids.size());
+    for (idx_t i = 0; i < wanted.size(); i++) {
+      wanted[i].first.SetFromKey(keys.At(i), keys.width_);
+      wanted[i].second = i;
+      rids[i] = RID{};
+    }
+    SortByKey(wanted);
+    tree_->FindSorted(wanted, rids);
+  }
+
   void DeleteEntry(const_data_ptr_t key, uint32_t key_len, RID /*rid*/) override {
     KeyType index_key;
     index_key.SetFromKey(key, key_len);
@@ -73,6 +97,15 @@ class BPlusTreeIndex : public Index {
   }
 
  private:
+  /** @brief Order by key. Keys mostly arrive ascending (every generated `_id` does), so check that first. */
+  template <class T>
+  void SortByKey(std::vector<std::pair<KeyType, T>> &entries) const {
+    const auto less = [this](const auto &a, const auto &b) { return comparator_(a.first, b.first) < 0; };
+    if (!std::is_sorted(entries.begin(), entries.end(), less)) {
+      std::sort(entries.begin(), entries.end(), less);
+    }
+  }
+
   ComparatorType comparator_;
   std::unique_ptr<TreeType> tree_;
 };

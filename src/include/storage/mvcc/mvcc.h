@@ -13,12 +13,14 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "common/config.h"
 #include "concurrency/transaction.h"
 #include "concurrency/transaction_manager.h"
 #include "storage/table/rid.h"
+#include "storage/table/table_heap.h"
 #include "storage/table/tuple_meta.h"
 
 namespace bumblebee {
@@ -41,6 +43,14 @@ void MvccInsert(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, 
                 Vector &out_rids);
 
 /**
+ * @brief Append the `rows` picked by `picked` as `txn`'s uncommitted versions and return their RIDs, in that order.
+ *
+ * The rows are in the write set even when this throws halfway, so that the rollback finds them.
+ */
+auto MvccAppendRows(Transaction *txn, table_oid_t oid, TableHeap &heap, const TableHeap::ScatteredRows &rows,
+                    std::span<const idx_t> picked) -> std::vector<RID>;
+
+/**
  * @brief The shared write path for a same-RID update (`is_delete=false`) or delete (`is_delete=true`),
  * running the 3-branch write-write conflict logic under one page write latch. Also used to *revive* a
  * tombstoned slot in place (write a new, undeleted version over a deleted base).
@@ -60,6 +70,14 @@ void MvccUpdate(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, 
 /** @brief Tombstone the `count` rows named by `rids`, versioning the pre-image; conflicts throw. */
 void MvccDelete(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, TableHeap &heap, Vector &rids,
                 idx_t count);
+
+/**
+ * @brief Whether the base tuple stamped `meta` is itself the version `txn` sees: its own uncommitted write,
+ * or one committed at/before its read timestamp. Otherwise the undo chain decides (`ReconstructVisible`).
+ */
+inline auto IsBaseVisible(const Transaction *txn, const TupleMeta &meta) -> bool {
+  return meta.ts_ == txn->GetTransactionTempTs() || meta.ts_ <= txn->GetReadTs();
+}
 
 /**
  * @brief Reconstruct the version visible to `txn` from a base tuple already read under a page latch.

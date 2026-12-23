@@ -13,6 +13,7 @@
 #include "storage/index/b_plus_tree.h"
 
 #include <thread>  // NOLINT
+#include <type_traits>
 #include <utility>
 
 #include "common/macros.h"
@@ -87,6 +88,58 @@ auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result
   }
   result->push_back(leaf->ValueAt(idx));
   return true;
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+template <class LeafGuard>
+auto BPLUSTREE_TYPE::LatchLeaf(const KeyType &key, std::optional<KeyType> &upper) -> std::optional<LeafGuard> {
+  upper.reset();
+  // `parent` stays latched until the child is, so the child can neither split nor go away in between.
+  ReadPageGuard parent = bpm_->ReadPage(header_page_id_);
+  auto page_id = parent.As<BPlusTreeHeaderPage>()->root_page_id_;
+  if (page_id == INVALID_PAGE_ID) {
+    return std::nullopt;
+  }
+  while (true) {
+    ReadPageGuard child = bpm_->ReadPage(page_id);
+    if (child.As<BPlusTreePage>()->IsLeafPage()) {
+      if constexpr (std::is_same_v<LeafGuard, ReadPageGuard>) {
+        return child;
+      } else {
+        child.Drop();
+        return bpm_->WritePage(page_id);
+      }
+    }
+    const auto *internal = child.As<InternalPage>();
+    const int idx = BPlusTreePage::BisectRight(*internal, key, comparator_, 1) - 1;
+    if (idx + 1 < internal->GetSize()) {
+      upper = internal->KeyAt(idx + 1);  // tighter than any ancestor's: a subtree lies within its parent's range
+    }
+    page_id = internal->ValueAt(idx);
+    parent = std::move(child);
+  }
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+void BPLUSTREE_TYPE::FindSorted(std::span<const std::pair<KeyType, idx_t>> wanted, std::span<ValueType> result) {
+  size_t next = 0;
+  while (next < wanted.size()) {
+    std::optional<KeyType> upper;
+    auto guard = LatchLeaf<ReadPageGuard>(wanted[next].first, upper);
+    if (!guard.has_value()) {
+      return;
+    }
+    const auto *leaf = guard->template As<LeafPage>();
+    int from = 0;  // keys ascend, so each search starts where the last one ended
+    do {
+      const auto &[key, position] = wanted[next];
+      from = BPlusTreePage::BisectRight(*leaf, key, comparator_, from);
+      if (from > 0 && comparator_(leaf->KeyAt(from - 1), key) == 0) {
+        result[position] = leaf->ValueAt(from - 1);
+      }
+      next++;
+    } while (next < wanted.size() && (!upper.has_value() || comparator_(wanted[next].first, *upper) < 0));
+  }
 }
 
 /*****************************************************************************
@@ -232,7 +285,11 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value) -> bool 
   if (TryOptimisticInsert(key, value, opt_result)) {
     return opt_result;
   }
+  return InsertPessimistic(key, value);
+}
 
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::InsertPessimistic(const KeyType &key, const ValueType &value) -> bool {
   auto header_guard = bpm_->WritePage(header_page_id_);
   auto root_page_id = header_guard.template As<BPlusTreeHeaderPage>()->root_page_id_;
   if (root_page_id == INVALID_PAGE_ID) {
@@ -261,6 +318,46 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value) -> bool 
   new_page->Insert(1, result.new_key_.value(), result.new_page_id_.value());
   new_page->ChangeSizeBy(1);
   guard.AsMut<BPlusTreeHeaderPage>()->root_page_id_ = new_wguard.GetPageId();
+  return true;
+}
+
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::InsertSorted(std::span<const std::pair<KeyType, ValueType>> entries) -> bool {
+  size_t next = 0;
+  while (next < entries.size()) {
+    {
+      std::optional<KeyType> upper;
+      auto guard = LatchLeaf<WritePageGuard>(entries[next].first, upper);
+      if (guard.has_value()) {
+        auto *leaf = guard->template AsMut<LeafPage>();
+        int from = 0;  // keys ascend, so each search starts where the last one ended
+        while (next < entries.size() && leaf->GetSize() < leaf->GetMaxSize() &&
+               (!upper.has_value() || comparator_(entries[next].first, *upper) < 0)) {
+          const auto &[key, value] = entries[next];
+          const int size = leaf->GetSize();
+          // Appending at the end is the common case: test it before searching.
+          from = size == 0 || comparator_(leaf->KeyAt(size - 1), key) < 0
+                     ? size
+                     : BPlusTreePage::BisectRight(*leaf, key, comparator_, from);
+          if (from > 0 && comparator_(leaf->KeyAt(from - 1), key) == 0) {
+            return false;
+          }
+          leaf->Insert(from, key, value);
+          from++;
+          next++;
+        }
+        if (next == entries.size()) {
+          return true;
+        }
+      }
+    }
+    // The next key's leaf is full, or belongs to another one, or there is no tree yet. One insert
+    // that may split or create pages does what it has to, and the descent after it finds room.
+    if (!InsertPessimistic(entries[next].first, entries[next].second)) {
+      return false;
+    }
+    next++;
+  }
   return true;
 }
 

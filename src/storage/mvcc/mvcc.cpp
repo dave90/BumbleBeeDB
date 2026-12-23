@@ -12,6 +12,7 @@
 
 #include "storage/mvcc/mvcc.h"
 
+#include <numeric>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -85,6 +86,20 @@ void ApplyMvccModify(TransactionManager *txn_mgr, Transaction *txn, table_oid_t 
 /** @brief A flat Vector of `data_ptr_t` pointing at each row buffer, for the row→column decode. */
 static auto MakePointerVector() -> Vector { return Vector{LogicalType{LogicalTypeId::UBIGINT}}; }
 
+auto MvccAppendRows(Transaction *txn, table_oid_t oid, TableHeap &heap, const TableHeap::ScatteredRows &rows,
+                    std::span<const idx_t> picked) -> std::vector<RID> {
+  // A fresh insert has no prior version, so no undo log and no head undo-link.
+  std::vector<RID> rids;
+  try {
+    heap.AppendRows(TupleMeta{txn->GetTransactionTempTs(), false}, rows, picked, rids);
+  } catch (...) {
+    txn->AppendWriteSet(oid, rids);
+    throw;
+  }
+  txn->AppendWriteSet(oid, rids);
+  return rids;
+}
+
 void MvccInsert(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, TableHeap &heap, DataChunk &chunk,
                 Vector &out_rids) {
   (void)txn_mgr;
@@ -93,14 +108,12 @@ void MvccInsert(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, 
     return;
   }
   auto scattered = heap.ScatterChunk(chunk);
-  auto temp_ts = txn->GetTransactionTempTs();
+  std::vector<idx_t> picked(count);
+  std::iota(picked.begin(), picked.end(), 0);
+  const auto rids = MvccAppendRows(txn, oid, heap, scattered, picked);
   auto rid_out = FlatVector::GetData<int64_t>(out_rids);
   for (idx_t i = 0; i < count; i++) {
-    // A fresh insert has no prior version, so no undo log and no head undo-link.
-    auto rid =
-        heap.AppendRowBytes(TupleMeta{temp_ts, false}, scattered.RowAt(i), static_cast<uint16_t>(scattered.sizes[i]));
-    txn->AppendWriteSet(oid, rid);
-    rid_out[i] = rid.Get();
+    rid_out[i] = rids[i].Get();
   }
 }
 
@@ -129,10 +142,8 @@ void MvccDelete(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, 
 auto ReconstructVisible(TransactionManager *txn_mgr, Transaction *txn, const TupleMeta &meta, const_data_ptr_t base_row,
                         uint16_t base_size, std::optional<UndoLink> head_link) -> std::optional<std::vector<char>> {
   auto read_ts = txn->GetReadTs();
-  auto temp_ts = txn->GetTransactionTempTs();
 
-  // The base is visible if it is my own uncommitted write, or a version committed at/before my read.
-  if (meta.ts_ == temp_ts || meta.ts_ <= read_ts) {
+  if (IsBaseVisible(txn, meta)) {
     if (meta.is_deleted_) {
       return std::nullopt;
     }

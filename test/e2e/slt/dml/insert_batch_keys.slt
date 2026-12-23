@@ -1,0 +1,94 @@
+# INSERT looks up, appends and indexes a whole chunk at a time. Chunks whose keys are unsorted, partly
+# deleted before, or duplicated must behave as if the rows went in one by one.
+
+statement ok
+CREATE TABLE seed(v INT);
+
+statement ok
+INSERT INTO seed VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
+
+statement ok
+CREATE TABLE t(id INT PRIMARY KEY, v INT);
+
+# 1,000 distinct keys with their digits reversed, so they arrive scrambled and split index pages all over.
+statement ok
+INSERT INTO t SELECT c.v * 100 + b.v * 10 + a.v, a.v FROM seed a, seed b, seed c;
+
+query
+SELECT COUNT(*), COUNT(DISTINCT id), MIN(id), SUM(v) FROM t;
+----
+1000 1000 0 4500
+
+# Delete some keys, then insert a mix of deleted keys (revived) and new ones, unsorted.
+statement ok
+DELETE FROM t WHERE id < 20;
+
+query
+SELECT COUNT(*) FROM t WHERE id < 20;
+----
+0
+
+statement ok
+INSERT INTO t VALUES (2003, 1), (5, 2), (2001, 3), (0, 4), (2002, 5), (3, 6), (2000, 7);
+
+query
+SELECT id, v FROM t WHERE id < 20 OR id >= 2000 ORDER BY id;
+----
+0 4
+3 6
+5 2
+2000 7
+2001 3
+2002 5
+2003 1
+
+# The same new key twice in one statement: the statement fails and none of its rows stay.
+statement error
+INSERT INTO t VALUES (3000, 1), (3001, 1), (3002, 1), (3000, 2), (3003, 1);
+
+# The same deleted key twice.
+statement error
+INSERT INTO t VALUES (3000, 1), (7, 1), (3001, 1), (7, 2);
+
+# New and deleted keys in front of one that exists.
+statement error
+INSERT INTO t VALUES (3000, 1), (8, 1), (2001, 9);
+
+query
+SELECT COUNT(*) FROM t WHERE id >= 3000 OR id = 7 OR id = 8;
+----
+0
+
+# The keys of the failed statements are still free, and a rolled back insert frees its keys too.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO t VALUES (3001, 8), (3000, 8), (7, 8), (4000, 8);
+
+query
+SELECT COUNT(*) FROM t WHERE v = 8 AND (id >= 3000 OR id = 7);
+----
+4
+
+statement ok
+ROLLBACK;
+
+statement ok
+INSERT INTO t VALUES (4000, 9), (7, 9), (3000, 9), (3001, 9), (4001, 9);
+
+query
+SELECT id, v FROM t WHERE id >= 3000 OR id = 7 ORDER BY id;
+----
+7 9
+3000 9
+3001 9
+4000 9
+4001 9
+
+# Every key is enforced afterwards, whichever way it got there.
+statement error
+INSERT INTO t VALUES (4001, 0);
+
+statement error
+INSERT INTO t SELECT id, v FROM t;

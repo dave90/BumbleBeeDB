@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>  // NOLINT
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -164,6 +165,12 @@ class Transaction {
   void AppendWriteSet(table_oid_t oid, RID rid) {
     std::scoped_lock lock(latch_);
     write_set_[oid].insert(rid);
+  }
+
+  /** @brief Record that this txn wrote every one of `rids` in table `oid`. */
+  void AppendWriteSet(table_oid_t oid, std::span<const RID> rids) {
+    std::scoped_lock lock(latch_);
+    write_set_[oid].insert(rids.begin(), rids.end());
   }
 
   auto GetWriteSets() -> const std::unordered_map<table_oid_t, std::unordered_set<RID>> & { return write_set_; }

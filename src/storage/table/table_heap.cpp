@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <mutex>  // NOLINT
+#include <numeric>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -94,7 +95,6 @@ class HeapScan : public TableScan {
       const auto *page = guard_->As<TablePage>();
       auto ptrs = FlatVector::GetData<data_ptr_t>(row_ptrs_);
       recon_buffers_.clear();
-      recon_buffers_.reserve(std::min<idx_t>(STANDARD_VECTOR_SIZE, cur_num_slots_));
       idx_t count = 0;
       int64_t rids[STANDARD_VECTOR_SIZE];
       // Gather up to a full vector of visible rows, resuming where the previous chunk left off.
@@ -102,20 +102,34 @@ class HeapScan : public TableScan {
         const uint16_t slot = slot_cursor_;
         auto [meta, row_ptr, size] = page->GetRow(slot);
         if (mvcc) {
-          // Reconstruct the version visible to the snapshot from the base tuple we hold latched.
-          // Not-visible rows (deleted-in-snapshot, created-after, or a still-uncommitted other txn)
-          // are dropped. We must NOT re-latch this page, so reconstruct in place from the base.
-          auto head_link = txn_mgr->GetUndoLink(RID(current_page, slot));
-          auto visible = ReconstructVisible(txn_mgr, txn, meta, row_ptr, size, head_link);
-          if (!visible.has_value()) {
+          const_data_ptr_t visible_row = nullptr;
+          const bool base_visible = IsBaseVisible(txn, meta);
+          if (base_visible) {
+            // Nearly every row: the base is the visible version. Read it in place, latched and pinned by
+            // `guard_`. Its undo link is not needed, and looking it up takes a latch all scans share.
+            if (meta.is_deleted_) {
+              continue;
+            }
+            visible_row = reinterpret_cast<const_data_ptr_t>(row_ptr);
+          } else {
+            // Reconstruct the version visible to the snapshot from the base tuple we hold latched.
+            // Not-visible rows (deleted-in-snapshot, created-after, or a still-uncommitted other txn)
+            // are dropped. We must NOT re-latch this page, so reconstruct in place from the base.
+            auto head_link = txn_mgr->GetUndoLink(RID(current_page, slot));
+            auto visible = ReconstructVisible(txn_mgr, txn, meta, row_ptr, size, head_link);
+            if (!visible.has_value()) {
+              continue;
+            }
+            recon_buffers_.push_back(std::move(*visible));
+            visible_row = reinterpret_cast<const_data_ptr_t>(recon_buffers_.back().data());
+          }
+          if (predicate && !predicate(heap.layout_, visible_row)) {
+            if (!base_visible) {
+              recon_buffers_.pop_back();  // filtered out — reclaim the buffer we just staged
+            }
             continue;
           }
-          recon_buffers_.push_back(std::move(*visible));
-          if (predicate && !predicate(heap.layout_, reinterpret_cast<const_data_ptr_t>(recon_buffers_.back().data()))) {
-            recon_buffers_.pop_back();  // filtered out — reclaim the buffer we just staged
-            continue;
-          }
-          ptrs[count] = reinterpret_cast<data_ptr_t>(recon_buffers_.back().data());
+          ptrs[count] = const_cast<data_ptr_t>(visible_row);
         } else {
           if (meta.is_deleted_) {
             continue;  // scans skip logically deleted rows
@@ -136,7 +150,7 @@ class HeapScan : public TableScan {
         continue;
       }
 
-      // MVCC rows live in `recon_buffers_` (freed next call), so copy their strings into `out`.
+      // Older MVCC versions live in `recon_buffers_` (freed next call), so copy their strings into `out`.
       for (idx_t k = 0; k < projection_.size(); k++) {
         RowOperations::FullScanColumn(heap.layout_, row_ptrs_, out.data_[k], count, projection_[k],
                                       /*copy_strings=*/mvcc);
@@ -230,7 +244,7 @@ auto TableHeap::BeginParallelScan(TransactionManager *txn_mgr, Transaction *txn,
   state->predicate_ = predicate;
   {
     // Snapshot the page directory + the tail page's live-slot count atomically: rows appended after
-    // this point (the Halloween problem) are not part of the scan. Same lock order as AppendRowBytes
+    // this point (the Halloween problem) are not part of the scan. Same lock order as AppendRows
     // (latch_ then a page guard), so the two never deadlock.
     std::lock_guard lock(latch_);
     state->pages_ = page_directory_;
@@ -295,10 +309,17 @@ auto TableHeap::ComputeRowSizes(DataChunk &chunk) const -> std::vector<uint32_t>
   return sizes;
 }
 
-auto TableHeap::AppendRowBytes(const TupleMeta &meta, const_data_ptr_t row_data, uint16_t row_size) -> RID {
+void TableHeap::AppendRows(const TupleMeta &meta, const ScatteredRows &rows, std::span<const idx_t> picked,
+                           std::vector<RID> &out_rids) {
+  out_rids.reserve(out_rids.size() + picked.size());
+  if (picked.empty()) {
+    return;
+  }
   std::lock_guard lock(latch_);
   auto guard = bpm_->WritePage(last_page_id_);
-  return AppendRowLocked(guard, meta, row_data, row_size);
+  for (const auto row : picked) {
+    out_rids.push_back(AppendRowLocked(guard, meta, rows.RowAt(row), static_cast<uint16_t>(rows.sizes[row])));
+  }
 }
 
 auto TableHeap::AppendRowLocked(WritePageGuard &guard, const TupleMeta &meta, const_data_ptr_t row_data,
@@ -361,15 +382,13 @@ void TableHeap::Append(DataChunk &chunk, Vector &out_rids) {
     return;
   }
   auto scattered = ScatterChunk(chunk);
+  std::vector<idx_t> picked(count);
+  std::iota(picked.begin(), picked.end(), 0);
+  std::vector<RID> rids;
+  AppendRows(TupleMeta{0, false}, scattered, picked, rids);
   auto rid_out = FlatVector::GetData<int64_t>(out_rids);
-  // One latch and one page guard for the whole batch: taken per row, they are what parallel appenders
-  // (the grace join's partitioning tasks) spend their time on.
-  std::lock_guard lock(latch_);
-  auto guard = bpm_->WritePage(last_page_id_);
   for (idx_t i = 0; i < count; i++) {
-    auto rid =
-        AppendRowLocked(guard, TupleMeta{0, false}, scattered.RowAt(i), static_cast<uint16_t>(scattered.sizes[i]));
-    rid_out[i] = rid.Get();
+    rid_out[i] = rids[i].Get();
   }
 }
 

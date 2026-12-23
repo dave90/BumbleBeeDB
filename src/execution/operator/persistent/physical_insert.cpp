@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>  // NOLINT
 #include <vector>
 
 #include "catalog/catalog.h"
@@ -27,8 +28,9 @@
 
 namespace bumblebee {
 
-/** @brief The running count of inserted rows (a per-task atomic add). */
+/** @brief The running count of inserted rows, and the latch that lets one task write at a time. */
 struct InsertGlobalSinkState : GlobalSinkState {
+  std::mutex write_latch_;
   std::atomic<idx_t> count_{0};
 };
 
@@ -72,13 +74,18 @@ void PhysicalInsert::Combine(ExecutionContext &context, GlobalSinkState &gstate,
     throw ExecutionException("Insert: table disappeared during execution");
   }
 
+  // Every row goes to the table's last page and every generated key to the index's last leaf, so tasks
+  // writing at once only queue for the same few latches, page by page. Queueing once per task is faster,
+  // and the tasks still reading their input are not held up.
+  auto &gs = static_cast<InsertGlobalSinkState &>(gstate);
+  std::lock_guard lock(gs.write_latch_);
   idx_t total = 0;
   for (auto &batch : ls.batches_) {
     total += InsertTableChunk(context.client_.catalog_, &context.client_.txn_mgr_, context.client_.txn_, *info,
                               *batch);
   }
 
-  static_cast<InsertGlobalSinkState &>(gstate).count_.fetch_add(total, std::memory_order_relaxed);
+  gs.count_.fetch_add(total, std::memory_order_relaxed);
 }
 
 auto PhysicalInsert::GetGlobalSourceState(ClientContext & /*context*/, GlobalSinkState *own_sink_state) const

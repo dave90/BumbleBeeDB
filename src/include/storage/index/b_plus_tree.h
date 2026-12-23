@@ -14,6 +14,7 @@
 
 #include <deque>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -77,8 +78,17 @@ class BPlusTree {
 
   auto IsEmpty() const -> bool;
   auto Insert(const KeyType &key, const ValueType &value) -> bool;
+  /**
+   * @brief Insert entries sorted by key, descending once per leaf they fall on instead of once per entry.
+   *
+   * Holds one leaf's write latch at a time and waits for no other page under it.
+   * @return False at the first key that already exists. The entries before it stay inserted.
+   */
+  auto InsertSorted(std::span<const std::pair<KeyType, ValueType>> entries) -> bool;
   void Remove(const KeyType &key);
   auto GetValue(const KeyType &key, std::vector<ValueType> *result) -> bool;
+  /** @brief Look up keys sorted ascending: `result[wanted[i].second]` is set for each key that exists. */
+  void FindSorted(std::span<const std::pair<KeyType, idx_t>> wanted, std::span<ValueType> result);
   auto GetRootPageId() -> page_id_t;
   auto GetHeaderPageId() const -> page_id_t { return header_page_id_; }
 
@@ -98,7 +108,19 @@ class BPlusTree {
   /** @brief Post-order delete the subtree rooted at `page_id`, freeing every page in it. */
   void FreeSubtree(page_id_t page_id);
 
+  /**
+   * @brief Read-crab to the leaf `key` belongs to and latch it with `LeafGuard` (read or write).
+   *
+   * `upper` becomes the smallest separator to the right of the path taken: the leaf covers exactly the
+   * keys from its own lower bound up to `upper` (no bound on the right edge), for as long as it stays latched.
+   * @return nullopt when the tree is empty.
+   */
+  template <class LeafGuard>
+  auto LatchLeaf(const KeyType &key, std::optional<KeyType> &upper) -> std::optional<LeafGuard>;
+
   auto RecursiveInsert(Context &ctx, const KeyType &key, const ValueType &value) -> InsertInternalResult;
+  /** @brief Insert holding every write latch a split could need, from the header page down. */
+  auto InsertPessimistic(const KeyType &key, const ValueType &value) -> bool;
   auto InitBPlusTree(const KeyType &key, const ValueType &value) -> page_id_t;
   auto RecursiveInsertLeaf(Context &ctx, const KeyType &key, const ValueType &value) -> InsertInternalResult;
   /** @brief Fast path: read-crab to the leaf, take one write latch; false ⇒ retry pessimistically. */
