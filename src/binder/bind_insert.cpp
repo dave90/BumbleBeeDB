@@ -32,11 +32,31 @@
 
 namespace bumblebee {
 
+/** @brief Refuse the clauses all three write statements share and nothing implements. */
+template <class STATEMENT>
+static void RejectUnsupportedClauses(const STATEMENT &stmt, const char *name) {
+  if (stmt.returningList != nullptr) {
+    throw NotImplementedException(fmt::format("{} ... RETURNING is not supported", name));
+  }
+  if (stmt.withClause != nullptr) {
+    throw NotImplementedException(fmt::format("a WITH clause on {} is not supported", name));
+  }
+}
+
 auto Binder::BindInsert(duckdb_libpgquery::PGInsertStmt *pg_stmt) -> std::unique_ptr<InsertStatement> {
   if (pg_stmt->cols != nullptr) {
     throw NotImplementedException("insert only supports all columns, don't specify columns");
   }
 
+  if (pg_stmt->onConflictClause != nullptr) {
+    throw NotImplementedException("INSERT ... ON CONFLICT is not supported");
+  }
+  RejectUnsupportedClauses(*pg_stmt, "INSERT");
+  if (pg_stmt->selectStmt == nullptr) {
+    throw NotImplementedException("INSERT ... DEFAULT VALUES is not supported");
+  }
+
+  CheckTableName(*pg_stmt->relation);
   auto table = BindBaseTableRef(pg_stmt->relation->relname, std::nullopt);
 
   if (StringUtil::StartsWith(table->table_, "__")) {
@@ -49,6 +69,11 @@ auto Binder::BindInsert(duckdb_libpgquery::PGInsertStmt *pg_stmt) -> std::unique
 }
 
 auto Binder::BindDelete(duckdb_libpgquery::PGDeleteStmt *stmt) -> std::unique_ptr<DeleteStatement> {
+  if (stmt->usingClause != nullptr) {
+    throw NotImplementedException("DELETE ... USING is not supported");
+  }
+  RejectUnsupportedClauses(*stmt, "DELETE");
+  CheckTableName(*stmt->relation);
   auto table = BindBaseTableRef(stmt->relation->relname, std::nullopt);
   auto ctx_guard = NewContext();
   scope_ = table.get();
@@ -64,14 +89,12 @@ auto Binder::BindDelete(duckdb_libpgquery::PGDeleteStmt *stmt) -> std::unique_pt
 }
 
 auto Binder::BindUpdate(duckdb_libpgquery::PGUpdateStmt *stmt) -> std::unique_ptr<UpdateStatement> {
-  if (stmt->withClause != nullptr) {
-    throw NotImplementedException("update with clause not supported yet");
-  }
-
+  RejectUnsupportedClauses(*stmt, "UPDATE");
   if (stmt->fromClause != nullptr) {
     throw NotImplementedException("update from clause not supported yet");
   }
 
+  CheckTableName(*stmt->relation);
   auto table = BindBaseTableRef(stmt->relation->relname, std::nullopt);
   auto ctx_guard = NewContext();
   scope_ = table.get();

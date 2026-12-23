@@ -132,10 +132,31 @@ auto Planner::PlanCrossProductRef(const BoundCrossProductRef &table_ref) -> Abst
 auto Planner::PlanJoinRef(const BoundJoinRef &table_ref) -> AbstractPlanNodeRef {
   auto left = PlanTableRef(*table_ref.left_);
   auto right = PlanTableRef(*table_ref.right_);
+  if (table_ref.join_type_ == JoinType::RIGHT) {
+    return PlanRightJoin(*table_ref.condition_, std::move(left), std::move(right));
+  }
   auto [_, join_condition] = PlanExpression(*table_ref.condition_, {left, right});
   return std::make_shared<NestedLoopJoinPlanNode>(
       std::make_shared<Schema>(NestedLoopJoinPlanNode::InferJoinSchema(*left, *right)), std::move(left),
       std::move(right), std::move(join_condition), table_ref.join_type_);
+}
+
+auto Planner::PlanRightJoin(const BoundExpression &condition, AbstractPlanNodeRef left, AbstractPlanNodeRef right)
+    -> AbstractPlanNodeRef {
+  // The LEFT join of the swapped sides, under a projection that puts their columns back in order.
+  auto [_, join_condition] = PlanExpression(condition, {right, left});
+  auto output_schema = std::make_shared<Schema>(NestedLoopJoinPlanNode::InferJoinSchema(*left, *right));
+  auto join_schema = std::make_shared<Schema>(NestedLoopJoinPlanNode::InferJoinSchema(*right, *left));
+  const auto left_count = static_cast<uint32_t>(left->OutputSchema().GetColumnCount());
+  const auto right_count = static_cast<uint32_t>(right->OutputSchema().GetColumnCount());
+  std::vector<AbstractExpressionRef> columns;
+  for (uint32_t i = 0; i < left_count + right_count; i++) {
+    const auto source = i < left_count ? right_count + i : i - left_count;
+    columns.push_back(std::make_shared<ColumnValueExpression>(0, source, join_schema->GetColumn(source)));
+  }
+  auto join = std::make_shared<NestedLoopJoinPlanNode>(std::move(join_schema), std::move(right), std::move(left),
+                                                       std::move(join_condition), JoinType::LEFT);
+  return std::make_shared<ProjectionPlanNode>(std::move(output_schema), std::move(columns), std::move(join));
 }
 
 auto Planner::PlanExpressionListRef(const BoundExpressionListRef &table_ref) -> AbstractPlanNodeRef {

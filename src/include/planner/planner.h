@@ -146,6 +146,10 @@ class Planner {
 
   auto PlanJoinRef(const BoundJoinRef &table_ref) -> AbstractPlanNodeRef;
 
+  /** @brief Plan `left RIGHT JOIN right ON condition`, for which there is no operator, as a LEFT join. */
+  auto PlanRightJoin(const BoundExpression &condition, AbstractPlanNodeRef left, AbstractPlanNodeRef right)
+      -> AbstractPlanNodeRef;
+
   auto PlanCTERef(const BoundCTERef &table_ref) -> AbstractPlanNodeRef;
 
   auto PlanExpressionListRef(const BoundExpressionListRef &table_ref) -> AbstractPlanNodeRef;

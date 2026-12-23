@@ -269,17 +269,22 @@ TEST(OptimizerTest, FilterPushDownPushesBothSidesThroughInnerJoinOn) {
   EXPECT_EQ(right_scan.filter_predicate_->ToString(), "(#0.1<5)");
 }
 
-TEST(OptimizerTest, FilterPushDownLeavesRightJoinWhereFilterAlone) {
+TEST(OptimizerTest, RightJoinIsASwappedLeftHashJoin) {
   auto catalog = MakeTestCatalog();
-  // RIGHT join is likewise non-preserving on the left; folding a WHERE filter in
-  // would change the answer, so the Filter must survive above the join.
+  // The preserved side becomes the left one, and a projection restores the column order. The WHERE filter
+  // runs after null-padding, so it must survive above the join, as for a LEFT join.
   auto plan = TryOptimize(*catalog, "SELECT * FROM a RIGHT JOIN b ON a.x = b.x WHERE b.y > 10");
 
   EXPECT_EQ(CountPlanNodes(plan, PlanType::Filter), 1U);
-  auto join = FindPlanNode(plan, PlanType::HashJoin);
-  ASSERT_NE(join, nullptr);
-  EXPECT_EQ(dynamic_cast<const SeqScanPlanNode &>(*join->GetChildAt(0)).filter_predicate_, nullptr);
-  EXPECT_EQ(dynamic_cast<const SeqScanPlanNode &>(*join->GetChildAt(1)).filter_predicate_, nullptr);
+  auto node = FindPlanNode(plan, PlanType::HashJoin);
+  ASSERT_NE(node, nullptr);
+  const auto &join = dynamic_cast<const HashJoinPlanNode &>(*node);
+  EXPECT_EQ(join.GetJoinType(), JoinType::LEFT);
+  const auto &preserved = dynamic_cast<const SeqScanPlanNode &>(*join.GetLeftPlan());
+  EXPECT_EQ(preserved.table_name_, "b");
+  EXPECT_EQ(preserved.filter_predicate_, nullptr);
+  EXPECT_EQ(dynamic_cast<const SeqScanPlanNode &>(*join.GetRightPlan()).filter_predicate_, nullptr);
+  EXPECT_EQ(plan->OutputSchema().GetColumn(0).GetName(), "a.x");
 }
 
 TEST(OptimizerTest, FilterPushDownLeavesOuterJoinWhereFilterAlone) {

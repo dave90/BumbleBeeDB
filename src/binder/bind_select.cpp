@@ -113,14 +113,34 @@ auto Binder::BindSubquery(duckdb_libpgquery::PGSelectStmt *node, const std::stri
   return std::make_unique<BoundSubqueryRef>(std::move(subquery), std::move(select_list_name), alias);
 }
 
+/** @brief Rename the first columns of `subquery` to `names`, as `AS q(a, b)` and `WITH q(a, b)` do. */
+static void ApplyColumnAliases(BoundSubqueryRef &subquery, duckdb_libpgquery::PGList *names) {
+  if (names == nullptr) {
+    return;
+  }
+  if (static_cast<size_t>(names->length) > subquery.select_list_name_.size()) {
+    throw BinderException(fmt::format("{} has {} columns but {} column aliases", subquery.alias_,
+                                      subquery.select_list_name_.size(), names->length));
+  }
+  size_t i = 0;
+  for (auto cell = names->head; cell != nullptr; cell = cell->next) {
+    subquery.select_list_name_[i++] = {reinterpret_cast<duckdb_libpgquery::PGValue *>(cell->data.ptr_value)->val.str};
+  }
+}
+
 auto Binder::BindRangeSubselect(duckdb_libpgquery::PGRangeSubselect *root) -> std::unique_ptr<BoundTableRef> {
   if (root->lateral) {
     throw NotImplementedException("LATERAL in subquery is not supported");
   }
+  if (root->sample != nullptr) {
+    throw NotImplementedException("TABLESAMPLE is not supported");
+  }
 
   if (root->alias != nullptr) {
-    return BindSubquery(reinterpret_cast<duckdb_libpgquery::PGSelectStmt *>(root->subquery),
-                        std::string(root->alias->aliasname));
+    auto subquery = BindSubquery(reinterpret_cast<duckdb_libpgquery::PGSelectStmt *>(root->subquery),
+                                 std::string(root->alias->aliasname));
+    ApplyColumnAliases(*subquery, root->alias->colnames);
+    return subquery;
   }
   return BindSubquery(reinterpret_cast<duckdb_libpgquery::PGSelectStmt *>(root->subquery),
                       fmt::format("__subquery#{}", universal_id_++));
@@ -140,12 +160,31 @@ auto Binder::BindCTE(duckdb_libpgquery::PGWithClause *node) -> std::vector<std::
     }
 
     ctes.emplace_back(BindSubquery(reinterpret_cast<duckdb_libpgquery::PGSelectStmt *>(cte->ctequery), cte->ctename));
+    ApplyColumnAliases(*ctes.back(), cte->aliascolnames);
   }
 
   return ctes;
 }
 
+/** @brief Refuse the clauses of a SELECT that change its result and are not implemented. */
+static void RejectUnsupportedClauses(const duckdb_libpgquery::PGSelectStmt &stmt) {
+  const auto reject = [](bool present, const char *clause) {
+    if (present) {
+      throw NotImplementedException(fmt::format("{} is not supported", clause));
+    }
+  };
+  reject(stmt.intoClause != nullptr, "SELECT INTO");
+  reject(stmt.windowClause != nullptr, "the WINDOW clause");
+  reject(stmt.qualifyClause != nullptr, "QUALIFY");
+  reject(stmt.sampleOptions != nullptr, "USING SAMPLE");
+  reject(stmt.lockingClause != nullptr, "SELECT ... FOR UPDATE / FOR SHARE");
+  reject(stmt.valuesLists != nullptr && (stmt.sortClause != nullptr || stmt.limitCount != nullptr ||
+                                         stmt.limitOffset != nullptr || stmt.withClause != nullptr),
+         "WITH, ORDER BY, LIMIT or OFFSET on a VALUES list (select from it instead)");
+}
+
 auto Binder::BindSelect(duckdb_libpgquery::PGSelectStmt *pg_stmt) -> std::unique_ptr<SelectStatement> {
+  RejectUnsupportedClauses(*pg_stmt);
   auto ctx_guard = NewContext();
 
   // Bind the VALUES clause. `VALUES (1, 2)` binds to a SELECT over an expression list.
@@ -277,8 +316,7 @@ auto Binder::BindJoin(duckdb_libpgquery::PGJoinExpr *root) -> std::unique_ptr<Bo
       join_type = JoinType::LEFT;
       break;
     case duckdb_libpgquery::PG_JOIN_FULL:
-      join_type = JoinType::OUTER;
-      break;
+      throw NotImplementedException("FULL OUTER JOIN is not supported");
     case duckdb_libpgquery::PG_JOIN_RIGHT:
       join_type = JoinType::RIGHT;
       break;
@@ -309,7 +347,20 @@ auto Binder::BindBaseTableRef(std::string table_name, std::optional<std::string>
                                              table_info->schema_);
 }
 
+void Binder::CheckTableName(const duckdb_libpgquery::PGRangeVar &name) {
+  if (name.catalogname != nullptr || (name.schemaname != nullptr && StringUtil::Lower(name.schemaname) != "main")) {
+    throw BinderException(fmt::format("unknown schema {}: every table is in main", name.schemaname));
+  }
+  if (name.sample != nullptr) {
+    throw NotImplementedException("TABLESAMPLE is not supported");
+  }
+  if (name.alias != nullptr && name.alias->colnames != nullptr) {
+    throw NotImplementedException("column aliases are only supported on a subquery or in the WITH clause");
+  }
+}
+
 auto Binder::BindRangeVar(duckdb_libpgquery::PGRangeVar *table_ref) -> std::unique_ptr<BoundTableRef> {
+  CheckTableName(*table_ref);
   if (cte_scope_ != nullptr) {
     // A CTE shadows a catalog table of the same name.
     for (const auto &cte : *cte_scope_) {
@@ -549,6 +600,9 @@ auto Binder::BindResTarget(duckdb_libpgquery::PGResTarget *root) -> std::unique_
 }
 
 auto Binder::BindStar(duckdb_libpgquery::PGAStar *node) -> std::unique_ptr<BoundExpression> {
+  if (node->except_list != nullptr || node->replace_list != nullptr) {
+    throw NotImplementedException("SELECT * EXCLUDE / REPLACE is not supported");
+  }
   BUMBLEBEE_ASSERT(node != nullptr, "nullptr");
   return std::make_unique<BoundStar>();
 }
