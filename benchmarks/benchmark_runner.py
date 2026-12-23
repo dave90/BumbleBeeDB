@@ -18,12 +18,14 @@ timed by wall-clock. Results land in a timestamped CSV under ``results/`` with t
 average/min/max, the delta vs a *comparison* engine (DuckDB for OLAP, SQLite for
 DML) and the delta vs this config's previous run (regression tracking).
 
-Two BumbleBeeDB-specific adaptations vs the datalog original:
+Three BumbleBeeDB-specific adaptations vs the datalog original:
 
 * The shell has no ``-i <file>`` flag and no ``COPY ... TO``. Single-statement
   tests are driven with ``-c "$(cat <file>)"``; multi-statement scripts (setup,
   transaction workloads) are piped to stdin. Correctness is checked by comparing
   *normalized stdout* against the comparison engine, not exported CSV files.
+* A process per query makes opening the database part of every time. Configs whose databases are
+  slow to open use the ``session`` driver instead: one process for all queries (see ``Session``).
 * Some SQL features are not implemented yet (AVG, IN, LIKE, scalar subqueries,
   ...). Tests that need them carry an ``"xfail": "<reason>"`` marker: the harness
   still runs and times them, but an error is expected, not a regression. If an
@@ -35,7 +37,9 @@ import csv
 import json
 import os
 import re
+import selectors
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -75,6 +79,74 @@ def run_capture(command: str, timeout: int) -> tuple[float, str, int]:
     except subprocess.TimeoutExpired as exc:
         partial = (exc.stdout or "") + (exc.stderr or "") if isinstance(exc.stdout, str) else ""
         return float(timeout), partial + "\n[ERROR] timed out\n", 124
+
+
+class Session:
+    """One engine process kept open across queries: the ``session`` driver.
+
+    The ``run`` and ``stdin`` drivers time a whole process, so opening the database is part of every
+    query. Here the database is opened once, before the clock starts, and a query is timed from
+    sending it to reading back the sentinel the shell prints after it (``session_echo``). The process
+    is started on first use, and again after a timeout killed it.
+    """
+
+    SENTINEL = "__BENCH_DONE__"
+    # SQLite's shell reports a failed statement as one of these lines and carries on.
+    ERROR_LINE = re.compile(r"^(Parse error|Runtime error|Error:)", re.MULTILINE)
+
+    def __init__(self, command: str, echo: str):
+        self.command = command
+        self.echo = echo
+        self.proc = None
+
+    def run(self, sql: str, timeout: int) -> tuple[float, str, int]:
+        """Run one statement; same result as :func:`run_capture`, without start-up in the time."""
+        if self.proc is None:
+            self._start()
+        start = time.perf_counter()
+        out, done = self._exchange(sql.strip().rstrip(";") + ";\n", timeout)
+        elapsed = time.perf_counter() - start
+        if done:
+            return elapsed, out, 1 if self.ERROR_LINE.search(out) else 0
+        crashed = self.proc.poll() is not None
+        self.close()
+        if crashed:
+            return elapsed, out + "\n[ERROR] the engine exited\n", 1
+        return float(timeout), out + "\n[ERROR] timed out\n", 124
+
+    def close(self) -> None:
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                os.killpg(self.proc.pid, signal.SIGKILL)  # the shell and the engine under it
+            self.proc.wait()
+            self.proc = None
+
+    def _start(self) -> None:
+        self.proc = subprocess.Popen(self.command, shell=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+        self._exchange("", TIMEOUT)  # wait until the database is open
+
+    def _exchange(self, text: str, timeout: int) -> tuple[str, bool]:
+        """Send ``text`` and read up to the sentinel. Returns the output and whether it was seen."""
+        marker = self.SENTINEL.encode()
+        deadline = time.perf_counter() + timeout
+        out = bytearray()
+        try:
+            self.proc.stdin.write(f"{text}{self.echo} {self.SENTINEL}\n".encode())
+            self.proc.stdin.flush()
+        except BrokenPipeError:
+            return "", False
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.proc.stdout, selectors.EVENT_READ)
+            while marker not in out[-2 * len(marker):]:
+                if not selector.select(max(0.0, deadline - time.perf_counter())):
+                    return out.decode(errors="replace"), False
+                data = os.read(self.proc.stdout.fileno(), 1 << 16)
+                if not data:
+                    self.proc.wait()
+                    return out.decode(errors="replace"), False
+                out += data
+        return out[:out.rfind(marker)].decode(errors="replace"), True
 
 
 FLOAT_SIGFIGS = 10  # cross-engine float comparison tolerance, in significant figures
@@ -175,26 +247,32 @@ def run_setup(config: dict) -> None:
         script_path = HERE / script
         cmd = _expand(config["setup_cmd"], DB=db, FILE=script_path)
         print(f"[setup] {cmd}")
-        elapsed, out, rc = run_capture(cmd, TIMEOUT)
+        elapsed, out, rc = run_capture(cmd, config.get("setup_timeout", TIMEOUT))
         if is_error(out, rc):
             print(f"  [WARN] setup reported an error:\n{out[-800:]}")
         else:
             print(f"  [ok] {elapsed:.2f}s")
 
 
-def run_test(test: dict, config: dict, expected_dir: Path, save_expected: bool):
+def run_test(test: dict, config: dict, expected_dir: Path, save_expected: bool, session: Session | None):
     """Run one test ``NUM_TRIES`` times; return a result row dict plus its normalized output."""
     name = test["test"]
     query_file = HERE / config["query_dir"] / test["file"]
     driver = test.get("driver", config.get("driver", "run"))
-    cmd_template = config["stdin_cmd"] if driver == "stdin" else config["run_cmd"]
-    cmd = _expand(cmd_template, DB=config.get("db", ""), FILE=query_file)
+    if driver != "session":
+        cmd_template = config["stdin_cmd"] if driver == "stdin" else config["run_cmd"]
+        cmd = _expand(cmd_template, DB=config.get("db", ""), FILE=query_file)
     timeout = test.get("timeout", TIMEOUT)
 
     times, last_out, last_rc = [], "", 0
     for _ in range(test.get("num_tries", NUM_TRIES)):
-        elapsed, last_out, last_rc = run_capture(cmd, timeout)
+        if driver == "session":
+            elapsed, last_out, last_rc = session.run(query_file.read_text(), timeout)
+        else:
+            elapsed, last_out, last_rc = run_capture(cmd, timeout)
         times.append(elapsed)
+        if elapsed >= timeout:
+            break  # another try would only wait for the same timeout again
 
     errored = is_error(last_out, last_rc)
     rows = normalize(last_out)
@@ -291,13 +369,18 @@ def main() -> None:
     print(f"\n{'test':<22}{'avg(s)':>9}{'min':>9}{'vs cmp':>10}{'vs prev':>10}  match")
     print("-" * 78)
 
+    session = None
+    if "session_cmd" in config:
+        session = Session(_expand(config["session_cmd"], DB=config.get("db", "")), config["session_echo"])
+
     results = []
     for test in config["tests"]:
         if only and test["test"] not in only:
             continue
         if test.get("skip"):
             continue
-        row, _ = run_test(test, config, cmp_expected if not save_expected else my_expected, save_expected)
+        row, _ = run_test(test, config, cmp_expected if not save_expected else my_expected, save_expected,
+                          session)
 
         cmp_avg = cmp_times.get(row["name"])
         prev_avg = prev_times.get(row["name"])
@@ -316,6 +399,8 @@ def main() -> None:
         print(f"{row['name']:<22}{row['avg']:>9.3f}{row['min']:>9.3f}"
               f"{d_cmp:>10}{d_prev:>10}  {row['match']}{flag}")
 
+    if session is not None:
+        session.close()
     print("-" * 78)
     csv_file = write_csv(config_name, results)
     print(f"\nSaved -> {csv_file.relative_to(HERE)}")
