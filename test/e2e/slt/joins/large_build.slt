@@ -1,0 +1,52 @@
+# Joins whose build side is big enough (over 256K rows) for its directory to be built by several tasks.
+
+statement ok
+CREATE TABLE d (v INT);
+
+statement ok
+INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+
+statement ok
+CREATE TABLE big (k INT, v INT);
+
+statement ok
+INSERT INTO big SELECT a.v * 100000 + b.v * 10000 + c.v * 1000 + e.v * 100 + f.v * 10 + g.v, g.v FROM d a, d b, d c, d e, d f, d g WHERE a.v < 3;
+
+# Few distinct keys: 30,000 build rows each.
+query
+SELECT count(*), count(s.v), sum(s.k) FROM d LEFT JOIN (SELECT k, v FROM big WHERE v < 9) s ON d.v = s.v AND s.k > d.v;
+----
+269992 269991 40499729964
+
+# Unique keys.
+query
+SELECT count(*), sum(x.k), sum(y.v) FROM (SELECT k + 1 AS k FROM big) x JOIN big y ON x.k = y.k;
+----
+299999 44999850000 1350000
+
+# SEMI and ANTI joins stop at a row's first match.
+query
+SELECT count(*), sum(v) FROM d WHERE EXISTS (SELECT * FROM big WHERE big.v = d.v AND big.k > 100 AND big.v < 4);
+----
+4 6
+
+query
+SELECT count(*), sum(v) FROM d WHERE NOT EXISTS (SELECT * FROM big WHERE big.v = d.v AND big.v < 4);
+----
+6 39
+
+query
+SELECT count(*) FROM d WHERE v + 5 NOT IN (SELECT v FROM big);
+----
+5
+
+# SEMI and ANTI joins that hash a big left side, against a right side several times bigger.
+query
+SELECT count(*), sum(k), sum(v) FROM big WHERE EXISTS (SELECT * FROM (SELECT b.k * 2 AS k FROM big b, d WHERE d.v >= 5) t WHERE t.k = big.k);
+----
+150000 22499850000 600000
+
+query
+SELECT count(*), sum(k), sum(v) FROM big WHERE NOT EXISTS (SELECT * FROM (SELECT b.k * 2 AS k FROM big b, d WHERE d.v >= 5) t WHERE t.k = big.k);
+----
+150000 22500000000 750000

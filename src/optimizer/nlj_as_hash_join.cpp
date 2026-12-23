@@ -26,31 +26,18 @@
 namespace bumblebee {
 
 /**
- * @brief Pull the equi-join keys out of a join predicate.
+ * @brief Add `conjunct` to the join keys if it is one.
  *
- * Accepts a conjunction of `<column> = <column>` comparisons where the two sides
- * come from different inputs, and appends each side to the matching key list. Any
- * other shape (a comparison against a constant, a non-equality, an OR) makes the
- * whole predicate unusable as hash keys.
+ * A key is a `<column> = <column>` comparison whose two sides come from different inputs.
  *
- * @param left_keys Filled with the left-hand key expressions.
- * @param right_keys Filled with the right-hand key expressions, positionally matched.
- * @param predicate The join predicate.
- * @return bool True if the entire predicate reduced to equi-join keys.
+ * @param left_keys Gets the left-hand key expression.
+ * @param right_keys Gets the right-hand key expression, positionally matched.
+ * @param conjunct One AND-ed term of the join predicate.
+ * @return bool True if `conjunct` was a key.
  */
-static auto ExtractKeys(std::vector<AbstractExpressionRef> &left_keys, std::vector<AbstractExpressionRef> &right_keys,
-                        const AbstractExpressionRef &predicate) -> bool {
-  if (const auto *logic = dynamic_cast<const LogicExpression *>(predicate.get()); logic != nullptr) {
-    // The caller has already rejected predicates containing an OR.
-    BUMBLEBEE_ASSERT(logic->logic_type_ == LogicType::And, "OR in a join predicate reached ExtractKeys");
-    auto result = true;
-    for (const auto &child : logic->children_) {
-      result &= ExtractKeys(left_keys, right_keys, child);
-    }
-    return result;
-  }
-
-  const auto *cmp = dynamic_cast<const ComparisonExpression *>(predicate.get());
+static auto ExtractKey(std::vector<AbstractExpressionRef> &left_keys, std::vector<AbstractExpressionRef> &right_keys,
+                       const AbstractExpressionRef &conjunct) -> bool {
+  const auto *cmp = dynamic_cast<const ComparisonExpression *>(conjunct.get());
   if (cmp == nullptr || cmp->comp_type_ != ComparisonType::Equal) {
     return false;
   }
@@ -77,12 +64,29 @@ static auto ExtractKeys(std::vector<AbstractExpressionRef> &left_keys, std::vect
 }
 
 /**
- * @brief Turn a NestedLoopJoin whose predicate is a conjunction of equalities into a HashJoin.
+ * @brief Split an AND tree into the join keys and `residual`, the AND of everything else.
  *
- * A nested loop join is quadratic; a hash join is linear in the size of the probe
- * side. Any number of AND-ed equi-conditions is supported. A disjunction is not:
- * `a.x = b.x OR a.y = b.y` cannot be answered from a single hash table, so such a
- * join is left alone.
+ * @param residual Null as long as every term so far was a key.
+ */
+static void SplitPredicate(const AbstractExpressionRef &predicate, std::vector<AbstractExpressionRef> &left_keys,
+                           std::vector<AbstractExpressionRef> &right_keys, AbstractExpressionRef &residual) {
+  if (const auto *logic = dynamic_cast<const LogicExpression *>(predicate.get());
+      logic != nullptr && logic->logic_type_ == LogicType::And) {
+    SplitPredicate(logic->GetChildAt(0), left_keys, right_keys, residual);
+    SplitPredicate(logic->GetChildAt(1), left_keys, right_keys, residual);
+    return;
+  }
+  if (!ExtractKey(left_keys, right_keys, predicate)) {
+    residual = residual == nullptr ? predicate : std::make_shared<LogicExpression>(residual, predicate, LogicType::And);
+  }
+}
+
+/**
+ * @brief Turn a NestedLoopJoin with at least one AND-ed key equality into a HashJoin.
+ *
+ * A nested loop join is quadratic; a hash join is linear in the size of the probe side. The other
+ * terms of the predicate become the join's residual, tested on the rows whose keys match. A join
+ * without a key stays as it is: `a.x = b.x OR a.y = b.y` cannot be answered from a single hash table.
  */
 auto Optimizer::OptimizeNLJAsHashJoin(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef {
   std::vector<AbstractPlanNodeRef> children;
@@ -99,18 +103,24 @@ auto Optimizer::OptimizeNLJAsHashJoin(const AbstractPlanNodeRef &plan) -> Abstra
   const auto &nlj_plan = dynamic_cast<const NestedLoopJoinPlanNode &>(*optimized_plan);
   BUMBLEBEE_ENSURE(nlj_plan.children_.size() == 2, "NestedLoopJoin should have exactly two children.");
 
-  if (nlj_plan.predicate_ == nullptr || LogicExpression::HasOrPredicate(nlj_plan.predicate_)) {
+  const auto join_type = nlj_plan.GetJoinType();
+  if (nlj_plan.predicate_ == nullptr) {
     return optimized_plan;
   }
 
   std::vector<AbstractExpressionRef> left_keys;
   std::vector<AbstractExpressionRef> right_keys;
-  if (!ExtractKeys(left_keys, right_keys, nlj_plan.predicate_) || left_keys.empty()) {
+  AbstractExpressionRef residual;
+  SplitPredicate(nlj_plan.predicate_, left_keys, right_keys, residual);
+  if (left_keys.empty() || (residual != nullptr && join_type != JoinType::INNER && join_type != JoinType::LEFT)) {
     return optimized_plan;
   }
 
-  return std::make_shared<HashJoinPlanNode>(std::make_shared<Schema>(nlj_plan.OutputSchema()), nlj_plan.children_[0],
-                                            nlj_plan.children_[1], left_keys, right_keys, nlj_plan.GetJoinType());
+  auto join =
+      std::make_shared<HashJoinPlanNode>(std::make_shared<Schema>(nlj_plan.OutputSchema()), nlj_plan.children_[0],
+                                         nlj_plan.children_[1], std::move(left_keys), std::move(right_keys), join_type);
+  join->residual_ = std::move(residual);
+  return join;
 }
 
 }  // namespace bumblebee

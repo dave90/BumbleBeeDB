@@ -21,6 +21,7 @@
 
 #include "common/helper.h"
 #include "execution/expression_executor.h"
+#include "execution/join/join_residual.h"
 #include "execution/prl_hash_table.h"
 #include "execution/spill/spill_collection.h"
 #include "parallel/pipeline.h"
@@ -224,12 +225,10 @@ static void SliceLiveColumns(DataChunk &from, idx_t key_count, const SelectionVe
  * append deep-copies, so nothing staged outlives its source.
  */
 static void StageMatches(const OutputLayout &out, DataChunk &probe_chunk, const SelectionVector &probe_sel,
-                         const PRLHashTable &ht, const std::vector<data_ptr_t> &addrs, idx_t offset, idx_t n,
-                         ChunkCollection &staging) {
+                         const PRLHashTable &ht, std::vector<data_ptr_t> &addrs, idx_t n, ChunkCollection &staging) {
   DataChunk stage;
   stage.Initialize(out.types_);
-  Vector addr_vec{LogicalType{LogicalTypeId::UBIGINT},
-                  reinterpret_cast<data_ptr_t>(const_cast<data_ptr_t *>(addrs.data() + offset))};
+  Vector addr_vec{LogicalType{LogicalTypeId::UBIGINT}, reinterpret_cast<data_ptr_t>(addrs.data())};
   SelectionVector identity;
   for (idx_t c = 0; c < out.build_cols_; c++) {
     RowOperations::Gather(ht.GetLayout(), addr_vec, identity, stage.data_[c], identity, n, out.key_count_ + c);
@@ -502,6 +501,26 @@ struct GraceLocalSourceState : LocalSourceState {
   // LEFT: set on the one task that claimed the NULL-keyed preserved rows.
   std::unique_ptr<TableScan> null_scan_;
 
+  std::unique_ptr<JoinResidual> residual_;  // null without a residual condition
+
+  // The probe chunk being joined. Every step stages at most a vector of its pairs, so memory does not
+  // depend on how many rows share a key.
+  bool probing_{false};
+  std::unique_ptr<DataChunk> probe_chunk_;
+  std::unique_ptr<DataChunk> probe_keys_;
+  std::vector<uint8_t> matched_;  // LEFT: which of its rows matched anything
+  PRLHashTable::ProbeState probe_state_;
+  std::vector<data_ptr_t> pair_addrs_ = std::vector<data_ptr_t>(STANDARD_VECTOR_SIZE);
+  std::vector<sel_t> pair_rows_ = std::vector<sel_t>(STANDARD_VECTOR_SIZE);
+
+  // NLJ mode: the table over that probe chunk, and the build chunk being streamed through it.
+  std::unique_ptr<PRLHashTable> nlj_ht_;
+  std::unique_ptr<TableScan> nlj_scan_;
+  bool nlj_probing_{false};
+  std::unique_ptr<DataChunk> nlj_chunk_;
+  std::unique_ptr<DataChunk> nlj_keys_;
+  std::vector<sel_t> nlj_probe_rows_ = std::vector<sel_t>(STANDARD_VECTOR_SIZE);
+
   // The staged output of the current step, emitted one chunk per GetData call.
   ChunkCollection staging_;
   idx_t staging_cursor_{0};
@@ -529,102 +548,123 @@ static auto LoadBuildTable(const GraceGlobalSourceState &src, SpillCollection *s
   return ht;
 }
 
-/** @brief HT mode: join one probe chunk against the resident build table and stage the output. */
-static void JoinProbeChunkHashed(const GraceGlobalSourceState &src, GraceLocalSourceState &ls, DataChunk &probe_chunk,
-                                 const OutputLayout &out) {
-  const idx_t count = probe_chunk.GetSize();
-  auto keys = KeysOf(probe_chunk, src.probe_key_types_);
-  Vector hashes{LogicalType{LogicalTypeId::UBIGINT}, count};
-  keys.Hash(hashes);
-
-  std::vector<uint8_t> matched(out.left_ ? count : 0, 0);
-  std::vector<data_ptr_t> addrs;
-  std::vector<sel_t> rows;
-  SelectionVector identity;
-  ls.ht_->Probe(hashes, keys, identity, count, addrs, rows, out.left_ ? &matched : nullptr);
-
-  for (idx_t off = 0; off < rows.size(); off += STANDARD_VECTOR_SIZE) {
-    const idx_t n = std::min<idx_t>(STANDARD_VECTOR_SIZE, rows.size() - off);
-    SelectionVector probe_sel(rows.data() + off);
-    StageMatches(out, probe_chunk, probe_sel, *ls.ht_, addrs, off, n, ls.staging_);
-  }
-  if (out.left_) {
-    StageNullPadded(out, probe_chunk, &matched, ls.staging_);
+/** @brief LEFT: note which probe rows matched. */
+static void MarkRows(const OutputLayout &out, const std::vector<sel_t> &rows, idx_t n, std::vector<uint8_t> &matched) {
+  for (idx_t i = 0; out.left_ && i < n; i++) {
+    matched[rows[i]] = 1;
   }
 }
 
 /**
- * @brief NLJ mode (hot key): join one probe chunk by flipping the roles.
+ * @brief HT mode: look the claimed probe chunk up in the resident build table.
  *
- * Index this chunk's probe rows (keyed on the probe keys, payload = the probe row number), then
- * stream the oversized build partition one chunk at a time, probing each build row into that table —
- * memory stays bounded by one chunk plus the tiny table.
+ * NLJ mode (hot key): flip the roles. Index this chunk's probe rows (keyed on the probe keys, payload =
+ * the probe row number), for the oversized build partition to be streamed through — memory stays bounded
+ * by one chunk plus the tiny table.
  */
-static void JoinProbeChunkNestedLoop(const GraceGlobalSourceState &src, GraceLocalSourceState &ls,
-                                     DataChunk &probe_chunk, const OutputLayout &out) {
-  const idx_t count = probe_chunk.GetSize();
-  auto keys = KeysOf(probe_chunk, src.probe_key_types_);
+static void StartProbeChunk(const GraceGlobalSourceState &src, GraceLocalSourceState &ls, const OutputLayout &out) {
+  const idx_t count = ls.probe_chunk_->GetSize();
+  ls.probing_ = true;
+  ls.matched_.assign(out.left_ ? count : 0, 0);
+  ls.probe_keys_ = std::make_unique<DataChunk>(KeysOf(*ls.probe_chunk_, src.probe_key_types_));
+  auto &keys = *ls.probe_keys_;
   Vector hashes{LogicalType{LogicalTypeId::UBIGINT}, count};
   keys.Hash(hashes);
-  std::vector<uint8_t> matched(out.left_ ? count : 0, 0);
   SelectionVector identity;
+  if (!ls.pair_is_nlj_) {
+    ls.ht_->BeginProbe(ls.probe_state_, hashes, keys, identity, count);
+    return;
+  }
 
   auto probe_types = src.probe_key_types_;
   probe_types.emplace_back(LogicalTypeId::BIGINT);  // the probe row number
-  PRLHashTable probe_ht(probe_types, src.probe_key_types_.size(), /*null_equal_keys=*/false, count * 2);
-  const idx_t row_no_offset = probe_ht.GetLayout().GetOffsets().back();
-  {
-    DataChunk full;
-    full.InitializeEmpty(probe_types);
-    for (idx_t c = 0; c < src.probe_key_types_.size(); c++) {
-      full.data_[c].Reference(keys.data_[c]);
-    }
-    Vector row_numbers{LogicalType{LogicalTypeId::BIGINT}, count};
-    auto rn = FlatVector::GetData<int64_t>(row_numbers);
-    for (idx_t i = 0; i < count; i++) {
-      rn[i] = static_cast<int64_t>(i);
-    }
-    full.data_[src.probe_key_types_.size()].Reference(row_numbers);
-    full.SetCardinality(count);
-    probe_ht.Append(hashes, full, identity, count);
+  ls.nlj_ht_ =
+      std::make_unique<PRLHashTable>(probe_types, src.probe_key_types_.size(), /*null_equal_keys=*/false, count * 2);
+  DataChunk full;
+  full.InitializeEmpty(probe_types);
+  for (idx_t c = 0; c < src.probe_key_types_.size(); c++) {
+    full.data_[c].Reference(keys.data_[c]);
   }
+  Vector row_numbers{LogicalType{LogicalTypeId::BIGINT}, count};
+  auto rn = FlatVector::GetData<int64_t>(row_numbers);
+  for (idx_t i = 0; i < count; i++) {
+    rn[i] = static_cast<int64_t>(i);
+  }
+  full.data_[src.probe_key_types_.size()].Reference(row_numbers);
+  full.SetCardinality(count);
+  ls.nlj_ht_->Append(hashes, full, identity, count);
 
-  auto scan = ls.nlj_build_->MakeScan();
-  DataChunk chunk;
-  chunk.Initialize(src.build_types_);
-  while (scan->Next(chunk)) {
-    auto kc = KeysOf(chunk, src.build_key_types_);
-    Vector h{LogicalType{LogicalTypeId::UBIGINT}, chunk.GetSize()};
-    kc.Hash(h);
-    std::vector<data_ptr_t> addrs;  // probe-table rows: hold the probe row number
-    std::vector<sel_t> build_rows;  // the matching build row within this streamed chunk
-    probe_ht.Probe(h, kc, identity, chunk.GetSize(), addrs, build_rows);
+  ls.nlj_scan_ = ls.nlj_build_->MakeScan();
+  ls.nlj_chunk_ = std::make_unique<DataChunk>();
+  ls.nlj_chunk_->Initialize(src.build_types_);
+  ls.nlj_probing_ = false;
+}
 
-    for (idx_t off = 0; off < build_rows.size(); off += STANDARD_VECTOR_SIZE) {
-      const idx_t n = std::min<idx_t>(STANDARD_VECTOR_SIZE, build_rows.size() - off);
-      // Build columns are sliced from the streamed chunk, probe columns from the probe chunk through
-      // the row numbers recovered from the probe table.
-      std::vector<sel_t> probe_rows(n);
-      for (idx_t j = 0; j < n; j++) {
-        probe_rows[j] = static_cast<sel_t>(Load<int64_t>(addrs[off + j] + row_no_offset));
-        if (out.left_) {
-          matched[probe_rows[j]] = 1;
-        }
-      }
-      DataChunk stage;
-      stage.InitializeEmpty(out.types_);
-      SelectionVector build_sel(build_rows.data() + off);
-      SelectionVector probe_sel(probe_rows.data());
-      SliceLiveColumns(chunk, out.key_count_, build_sel, n, stage, 0, out.build_cols_);
-      SliceLiveColumns(probe_chunk, out.key_count_, probe_sel, n, stage, out.build_cols_, out.probe_cols_);
-      stage.SetCardinality(n);
-      ls.staging_.Append(stage);
-    }
+/** @brief HT mode: stage the next batch of pairs of the current probe chunk; false if there is none left. */
+static auto StageNextHashed(GraceLocalSourceState &ls, const OutputLayout &out) -> bool {
+  idx_t n = ls.ht_->NextMatches(ls.probe_state_, *ls.probe_keys_, ls.pair_addrs_.data(), ls.pair_rows_.data());
+  if (n == 0) {
+    return false;
+  }
+  if (ls.residual_ != nullptr) {
+    n = ls.residual_->FilterPairs(ls.ht_->GetLayout(), *ls.probe_chunk_, ls.pair_addrs_.data(), ls.pair_rows_.data(),
+                                  n);
+  }
+  MarkRows(out, ls.pair_rows_, n, ls.matched_);
+  if (n > 0) {
+    SelectionVector probe_sel(ls.pair_rows_.data());
+    StageMatches(out, *ls.probe_chunk_, probe_sel, *ls.ht_, ls.pair_addrs_, n, ls.staging_);
+  }
+  return true;
+}
+
+/** @brief NLJ mode: the same, moving on to the next build chunk when the current one is done. */
+static auto StageNextNestedLoop(const GraceGlobalSourceState &src, GraceLocalSourceState &ls, const OutputLayout &out)
+    -> bool {
+  auto &chunk = *ls.nlj_chunk_;
+  if (!ls.nlj_probing_) {
     chunk.Reset();
+    if (!ls.nlj_scan_->Next(chunk)) {
+      ls.nlj_keys_.reset();
+      ls.nlj_chunk_.reset();
+      ls.nlj_scan_.reset();
+      return false;
+    }
+    ls.nlj_keys_ = std::make_unique<DataChunk>(KeysOf(chunk, src.build_key_types_));
+    Vector hashes{LogicalType{LogicalTypeId::UBIGINT}, chunk.GetSize()};
+    ls.nlj_keys_->Hash(hashes);
+    SelectionVector identity;
+    ls.nlj_ht_->BeginProbe(ls.probe_state_, hashes, *ls.nlj_keys_, identity, chunk.GetSize());
+    ls.nlj_probing_ = true;
   }
-  if (out.left_) {
-    StageNullPadded(out, probe_chunk, &matched, ls.staging_);
+
+  // The matching build row within the streamed chunk, and the table row holding the probe row number.
+  auto &build_rows = ls.pair_rows_;
+  auto &probe_rows = ls.nlj_probe_rows_;
+  idx_t n = ls.nlj_ht_->NextMatches(ls.probe_state_, *ls.nlj_keys_, ls.pair_addrs_.data(), build_rows.data());
+  if (n == 0) {
+    ls.nlj_probing_ = false;
+    return true;
   }
+  const idx_t row_no_offset = ls.nlj_ht_->GetLayout().GetOffsets().back();
+  for (idx_t j = 0; j < n; j++) {
+    probe_rows[j] = static_cast<sel_t>(Load<int64_t>(ls.pair_addrs_[j] + row_no_offset));
+  }
+  if (ls.residual_ != nullptr) {
+    n = ls.residual_->FilterPairs(chunk, *ls.probe_chunk_, build_rows.data(), probe_rows.data(), n);
+  }
+  MarkRows(out, probe_rows, n, ls.matched_);
+  if (n > 0) {
+    DataChunk stage;
+    stage.InitializeEmpty(out.types_);
+    SelectionVector build_sel(build_rows.data());
+    SelectionVector probe_sel(probe_rows.data());
+    SliceLiveColumns(chunk, out.key_count_, build_sel, n, stage, 0, out.build_cols_);
+    SliceLiveColumns(*ls.probe_chunk_, out.key_count_, probe_sel, n, stage, out.build_cols_, out.probe_cols_);
+    stage.SetCardinality(n);
+    ls.staging_.Append(stage);
+  }
+  return true;
 }
 
 /**
@@ -744,21 +784,29 @@ static auto DrainNullRows(GraceGlobalSinkState &gs, GraceGlobalSourceState &src,
   return true;
 }
 
-/** @brief Advance the claimed pair by one probe chunk; close it (and free its spills) when drained. */
+/** @brief Advance the claimed pair by one batch of output; close it (and free its spills) when drained. */
 static auto AdvancePair(const GraceGlobalSourceState &src, GraceLocalSourceState &ls, const OutputLayout &out) -> bool {
   if (!ls.pair_open_) {
     return false;
   }
-  DataChunk chunk;
-  chunk.Initialize(src.probe_types_);
-  if (ls.probe_scan_->Next(chunk)) {
-    if (ls.pair_is_nlj_) {
-      JoinProbeChunkNestedLoop(src, ls, chunk, out);
-    } else {
-      JoinProbeChunkHashed(src, ls, chunk, out);
+  if (ls.probing_) {
+    if (!(ls.pair_is_nlj_ ? StageNextNestedLoop(src, ls, out) : StageNextHashed(ls, out))) {
+      if (out.left_) {
+        StageNullPadded(out, *ls.probe_chunk_, &ls.matched_, ls.staging_);
+      }
+      ls.probing_ = false;
     }
     return true;
   }
+  ls.probe_chunk_ = std::make_unique<DataChunk>();
+  ls.probe_chunk_->Initialize(src.probe_types_);
+  if (ls.probe_scan_->Next(*ls.probe_chunk_)) {
+    StartProbeChunk(src, ls, out);
+    return true;
+  }
+  ls.probe_keys_.reset();
+  ls.probe_chunk_.reset();
+  ls.nlj_ht_.reset();
   // This pair is drained: its spills are dead — return their pages to the pool right now.
   ls.pair_open_ = false;
   ls.ht_.reset();
@@ -859,7 +907,20 @@ auto PhysicalGraceHashJoin::GetGlobalSourceState(ClientContext &context, GlobalS
 
 auto PhysicalGraceHashJoin::GetLocalSourceState(ExecutionContext & /*context*/, GlobalSourceState & /*gstate*/) const
     -> std::unique_ptr<LocalSourceState> {
-  return std::make_unique<GraceLocalSourceState>();
+  auto ls = std::make_unique<GraceLocalSourceState>();
+  if (residual_ != nullptr) {
+    // Both sides are spilled as their keys, then their live columns.
+    const auto slot_in = [this](const std::vector<idx_t> &live) {
+      return [this, &live](idx_t col) {
+        const auto it = std::find(live.begin(), live.end(), col);
+        BUMBLEBEE_ENSURE(it != live.end(), "a join's residual condition reads a column it dropped");
+        return BuildKeys().size() + static_cast<idx_t>(it - live.begin());
+      };
+    };
+    ls->residual_ = std::make_unique<JoinResidual>(*residual_, /*build_is_left=*/BuildChildIdx() == 0,
+                                                   slot_in(live_build_columns_), slot_in(live_probe_columns_));
+  }
+  return ls;
 }
 
 auto PhysicalGraceHashJoin::GetData(ExecutionContext &context, DataChunk &output, GlobalSourceState &gstate,

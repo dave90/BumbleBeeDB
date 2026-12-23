@@ -12,12 +12,16 @@
 
 #include "execution/prl_hash_table.h"
 
+#include <algorithm>
+#include <functional>
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>  // NOLINT
 #include <utility>
 #include <vector>
 
+#include "common/hash.h"
 #include "common/helper.h"
 #include "gtest/gtest.h"
 #include "storage/row/row_layout.h"
@@ -423,8 +427,6 @@ TEST(PRLHashTableTest, AppendKeepsDuplicatesAndProbeCrossProduct) {
   ASSERT_EQ(rows.size(), 3U);
   EXPECT_EQ(PairsOf(ht, addrs, rows, 1), (std::multiset<std::pair<sel_t, int32_t>>{{0, 10}, {0, 11}, {2, 20}}));
   EXPECT_EQ(matched, (std::vector<uint8_t>{1, 0, 1}));
-  // Probe-row order: all of row 0's matches precede row 2's.
-  EXPECT_TRUE(rows[0] == 0 && rows[1] == 0 && rows[2] == 2);
 }
 
 // Join semantics never match NULL keys: a NULL-keyed build row is unreachable even by a NULL-keyed
@@ -602,6 +604,172 @@ TEST(PRLHashTableTest, AppendResizeThenProbeFindsEverything) {
     total_matches += rows.size();
   }
   EXPECT_EQ(total_matches, 2 * kKeys);
+}
+
+/** @brief Append rows (key(i), i) for i in [0, n) without building the directory. */
+static void AppendNumbered(PRLHashTable &ht, idx_t n, const std::function<int32_t(idx_t)> &key) {
+  SelectionVector identity;
+  for (idx_t base = 0; base < n; base += STANDARD_VECTOR_SIZE) {
+    const idx_t count = std::min<idx_t>(STANDARD_VECTOR_SIZE, n - base);
+    DataChunk rows;
+    rows.Initialize(ht.GetTypes());
+    auto *k = FlatVector::GetData<int32_t>(rows.data_[0]);
+    auto *v = FlatVector::GetData<int32_t>(rows.data_[1]);
+    for (idx_t i = 0; i < count; i++) {
+      k[i] = key(base + i);
+      v[i] = static_cast<int32_t>(base + i);
+    }
+    rows.SetCardinality(count);
+    DataChunk keys;
+    keys.InitializeEmpty({ht.GetTypes()[0]});
+    keys.data_[0].Reference(rows.data_[0]);
+    keys.SetCardinality(count);
+    auto hashes = HashOf(keys);
+    ht.AppendUnbuilt(hashes, rows, identity, count);
+  }
+}
+
+/** @brief The payloads matching each key of [0, keys), found by probing them a vector at a time. */
+static auto MatchesPerKey(PRLHashTable &ht, idx_t keys) -> std::vector<std::multiset<int32_t>> {
+  std::vector<std::multiset<int32_t>> found(keys);
+  SelectionVector identity;
+  for (idx_t base = 0; base < keys; base += STANDARD_VECTOR_SIZE) {
+    const idx_t count = std::min<idx_t>(STANDARD_VECTOR_SIZE, keys - base);
+    DataChunk probe;
+    probe.Initialize({ht.GetTypes()[0]});
+    auto *k = FlatVector::GetData<int32_t>(probe.data_[0]);
+    for (idx_t i = 0; i < count; i++) {
+      k[i] = static_cast<int32_t>(base + i);
+    }
+    probe.SetCardinality(count);
+    auto hashes = HashOf(probe);
+    std::vector<data_ptr_t> addrs;
+    std::vector<sel_t> rows;
+    ht.Probe(hashes, probe, identity, count, addrs, rows);
+    for (const auto &[row, payload] : PairsOf(ht, addrs, rows, 1)) {
+      found[base + row].insert(payload);
+    }
+  }
+  return found;
+}
+
+// The tasks of a directory build run on threads of their own and give the table a serial build gives.
+// The ranges of a directory this small are full enough for some rows to run over the end of theirs.
+TEST(PRLHashTableTest, ParallelDirectoryBuildMatchesSerial) {
+  const std::vector<LogicalType> types{LogicalTypeId::INTEGER, LogicalTypeId::INTEGER};
+  constexpr idx_t ROWS = 30000;
+  for (const idx_t keys : {idx_t{3}, idx_t{6000}, ROWS}) {
+    const auto key = [keys](idx_t i) { return static_cast<int32_t>(i % keys); };
+    PRLHashTable serial(types, 1, /*null_equal_keys=*/false);
+    AppendNumbered(serial, ROWS, key);
+    serial.BuildDirectory();
+    const auto expected = MatchesPerKey(serial, keys + 5);
+    EXPECT_EQ(expected[1].size(), ROWS / keys);
+    EXPECT_TRUE(expected[keys + 1].empty());
+
+    PRLHashTable parallel(types, 1, /*null_equal_keys=*/false);
+    AppendNumbered(parallel, ROWS, key);
+    // Twice: the second build must not trip over the lists the first one linked.
+    for (const idx_t parts : {idx_t{4}, idx_t{12}}) {
+      parallel.BeginDirectoryBuild();
+      std::vector<std::thread> threads;
+      for (idx_t p = 0; p < parts; p++) {
+        threads.emplace_back([&parallel] { parallel.BuildDirectoryPartitions(); });
+      }
+      for (auto &thread : threads) {
+        thread.join();
+      }
+      EXPECT_FALSE(parallel.IsBuildingDirectory());
+      EXPECT_EQ(MatchesPerKey(parallel, keys + 5), expected) << keys << " keys, " << parts << " tasks";
+    }
+  }
+}
+
+// However many rows share a key, a probe hands out at most a vector of pairs at a time, and each once.
+TEST(PRLHashTableTest, NextMatchesIsBoundedAndResumes) {
+  const std::vector<LogicalType> types{LogicalTypeId::INTEGER, LogicalTypeId::INTEGER};
+  constexpr idx_t ROWS = 5000;
+  PRLHashTable ht(types, 1, /*null_equal_keys=*/false);
+  AppendNumbered(ht, ROWS, [](idx_t i) { return i < 4000 ? 0 : static_cast<int32_t>(i); });
+  ht.BuildDirectory();
+
+  DataChunk probe;
+  probe.Initialize({types[0]});
+  SetIntCol(probe, 0, {0, 4500, -1, 0});
+  probe.SetCardinality(4);
+  auto hashes = HashOf(probe);
+  SelectionVector identity;
+  PRLHashTable::ProbeState state;
+  std::vector<data_ptr_t> addrs(STANDARD_VECTOR_SIZE);
+  std::vector<sel_t> rows(STANDARD_VECTOR_SIZE);
+  std::set<std::pair<sel_t, data_ptr_t>> pairs;
+  ht.BeginProbe(state, hashes, probe, identity, 4);
+  idx_t total = 0;
+  while (const idx_t n = ht.NextMatches(state, probe, addrs.data(), rows.data())) {
+    ASSERT_LE(n, static_cast<idx_t>(STANDARD_VECTOR_SIZE));
+    for (idx_t i = 0; i < n; i++) {
+      pairs.emplace(rows[i], addrs[i]);
+    }
+    total += n;
+  }
+  EXPECT_EQ(total, 8001U);
+  EXPECT_EQ(pairs.size(), total);
+  EXPECT_EQ(ht.NextMatches(state, probe, addrs.data(), rows.data()), 0U);
+
+  std::vector<uint8_t> matched(4, 0);
+  ht.BeginProbe(state, hashes, probe, identity, 4);
+  ht.MarkMatched(state, probe, matched);
+  EXPECT_EQ(matched, (std::vector<uint8_t>{1, 1, 0, 1}));
+}
+
+// Rows of different keys can share a hash, and then a list: the keys still tell them apart.
+TEST(PRLHashTableTest, CollidingHashesShareAListButNotMatches) {
+  const std::vector<LogicalType> types{LogicalTypeId::INTEGER, LogicalTypeId::INTEGER};
+  PRLHashTable ht(types, 1, /*null_equal_keys=*/false);
+  SelectionVector identity;
+  DataChunk build;
+  build.Initialize(types);
+  SetIntCol(build, 0, {1, 2, 1, 3});
+  SetIntCol(build, 1, {10, 20, 11, 30});
+  build.SetCardinality(4);
+  Vector hashes{LogicalType{LogicalTypeId::UBIGINT}, 4};
+  std::fill_n(FlatVector::GetData<hash_t>(hashes), 4, hash_t{42});
+  ht.AppendUnbuilt(hashes, build, identity, 4);
+  ht.BuildDirectory();
+
+  DataChunk probe;
+  probe.Initialize({types[0]});
+  SetIntCol(probe, 0, {1, 2, 9, 3});
+  probe.SetCardinality(4);
+  std::vector<data_ptr_t> addrs;
+  std::vector<sel_t> rows;
+  ht.Probe(hashes, probe, identity, 4, addrs, rows);
+  EXPECT_EQ(PairsOf(ht, addrs, rows, 1),
+            (std::multiset<std::pair<sel_t, int32_t>>{{0, 10}, {0, 11}, {1, 20}, {3, 30}}));
+  PRLHashTable::ProbeState state;
+  std::vector<uint8_t> matched(4, 0);
+  ht.BeginProbe(state, hashes, probe, identity, 4);
+  ht.MarkMatched(state, probe, matched);
+  EXPECT_EQ(matched, (std::vector<uint8_t>{1, 1, 0, 1}));
+}
+
+// Keys that follow a pattern must still spread over the partitions of the directory: one that gets more than
+// its share overflows, and placing the overflow is quadratic. TPC-H's order keys are the first pattern.
+TEST(PRLHashTableTest, PatternedKeysSpreadOverThePartitions) {
+  constexpr int64_t KEYS = 64000;
+  const std::vector<std::pair<std::string, std::function<int64_t(int64_t)>>> patterns{
+      {"8 of every 32", [](int64_t i) { return i / 8 * 32 + i % 8; }},
+      {"dense", [](int64_t i) { return i; }},
+      {"multiples of 64", [](int64_t i) { return i * 64; }},
+      {"multiples of 2^32", [](int64_t i) { return i << 32; }},
+      {"days in microseconds", [](int64_t i) { return i * 86400000000; }}};
+  for (const auto &[name, key] : patterns) {
+    std::vector<idx_t> rows(64, 0);
+    for (int64_t i = 0; i < KEYS; i++) {
+      rows[PRLHashTable::JoinPartition(Hash<int64_t>(key(i)))]++;
+    }
+    EXPECT_LT(*std::max_element(rows.begin(), rows.end()), 1500U) << name << ": 1000 each would be even";
+  }
 }
 
 }  // namespace bumblebee

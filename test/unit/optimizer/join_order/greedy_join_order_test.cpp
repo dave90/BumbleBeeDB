@@ -139,6 +139,28 @@ TEST(GreedyJoinOrderTest, AvoidsLowCardinalityKeyJoinWithNdv) {
       << "GOO joined customer and supplier directly on the low-cardinality nationkey";
 }
 
+// TPC-H lineitem ⋈ partsupp on (partkey, suppkey): only as many key pairs exist as partsupp has rows.
+TEST(CardinalityEstimatorTest, ATwoColumnKeyIsBoundedByTheSmallerTable) {
+  JoinRelation lineitem;
+  lineitem.id_ = 0;
+  lineitem.unfiltered_rows_ = 30e6;
+  JoinRelation partsupp;
+  partsupp.id_ = 1;
+  partsupp.unfiltered_rows_ = 4e6;
+  const std::vector<JoinRelation> relations{lineitem, partsupp};
+  const auto both = RelationSet::Singleton(0).Union(RelationSet::Singleton(1));
+  const JoinEdge part_key{both, nullptr, true, /*ndv_=*/1e6, /*key_class_=*/0};
+  const JoinEdge supp_key{both, nullptr, true, /*ndv_=*/50e3, /*key_class_=*/1};
+  const CardinalityEstimator est;
+  EXPECT_DOUBLE_EQ(est.EstimateJoin(30e6, 4e6, {&part_key, &supp_key}, relations), 30e6);
+  // Two edges of one class are one condition.
+  const JoinEdge same_key{RelationSet::Singleton(0).Union(RelationSet::Singleton(2)), nullptr, true, 1e6, 0};
+  EXPECT_DOUBLE_EQ(est.EstimateJoin(30e6, 1e6, {&part_key, &same_key}, relations), 30e6);
+  // Keys that lead to different tables are independent.
+  const JoinEdge other_table{RelationSet::Singleton(0).Union(RelationSet::Singleton(2)), nullptr, true, 50e3, 1};
+  EXPECT_DOUBLE_EQ(est.EstimateJoin(30e6, 5e10, {&part_key, &other_table}, relations), 30e6);
+}
+
 // A single relation returns a bare leaf; an empty graph returns null.
 TEST(GreedyJoinOrderTest, DegenerateGraphs) {
   CardinalityEstimator est;

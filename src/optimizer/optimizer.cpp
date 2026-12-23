@@ -52,6 +52,12 @@ auto Optimizer::Optimize(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef
     p = OptimizeMergeProjection(p);
   }
   if (joins_or_filters) {
+    // First: what it pulls out of an OR can be a join key or a filter for everything below.
+    p = OptimizeFactorOr(p);
+    // Before the join ordering, which then sees the smaller table.
+    if (has(PlanType::HashJoin) && has(PlanType::NestedLoopJoin)) {
+      p = OptimizeSemiJoinPushDown(p);
+    }
     // Cost-based join reordering, on the raw `Filter over cross-product chain` the planner emits (all
     // predicate refs in one flat frame). It reorders a 3+-table inner region into a bushy tree of
     // inner joins ONLY when the search finds a plan cheaper than the FROM order — using per-key NDV
@@ -71,6 +77,9 @@ auto Optimizer::Optimize(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef
   }
   if (has(PlanType::Aggregation)) {
     p = OptimizeSumRewrite(p);
+  }
+  if (has(PlanType::HashJoin)) {  // the only SEMI/ANTI joins are the planner's
+    p = OptimizeSemiJoinBuildSide(p);
   }
   if (prunable) {
     p = OptimizeColumnPruning(p);

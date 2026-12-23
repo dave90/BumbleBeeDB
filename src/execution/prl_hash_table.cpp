@@ -14,11 +14,16 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
+#include <new>
+#include <iterator>
 #include <memory>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "common/helper.h"
 #include "common/macros.h"
 #include "type/bumble_string.h"
 
@@ -77,21 +82,32 @@ PRLHashTable::PRLHashTable(std::vector<LogicalType> types, idx_t key_count, bool
 void PRLHashTable::Resize(idx_t new_capacity) {
   BUMBLEBEE_ASSERT((new_capacity & (new_capacity - 1)) == 0 && new_capacity > capacity_,
                    "PRLHashTable::Resize: the capacity must be a growing power of two");
-  std::vector<HTEntry> next(new_capacity);  // value-initialized: every slot empty
-  const hash_t mask = new_capacity - 1;
-  for (const auto &entry : directory_) {
+  const idx_t old_capacity = capacity_;
+  const auto old = std::move(directory_);
+  AllocateDirectory(new_capacity);
+  for (idx_t i = 0; i < old_capacity; i++) {
+    const auto &entry = old[i];
     if (entry.row_ == nullptr) {
       continue;
     }
-    auto bucket = entry.hash_ & mask;
-    while (next[bucket].row_ != nullptr) {
-      bucket = (bucket + 1) & mask;
+    auto bucket = join_mode_ ? JoinSlot(entry.hash_) : entry.hash_ & bitmask_;
+    while (directory_[bucket].row_ != nullptr) {
+      bucket = (bucket + 1) & bitmask_;
     }
-    next[bucket] = entry;
+    directory_[bucket] = entry;
   }
-  directory_ = std::move(next);
-  capacity_ = new_capacity;
-  bitmask_ = mask;
+}
+
+void PRLHashTable::AllocateDirectory(idx_t capacity) {
+  static_assert(std::is_trivially_copyable_v<HTEntry>, "an all-zero HTEntry must be an empty slot");
+  auto *entries = static_cast<HTEntry *>(std::calloc(capacity, sizeof(HTEntry)));
+  if (entries == nullptr) {
+    throw std::bad_alloc();
+  }
+  directory_.reset(entries);
+  capacity_ = capacity;
+  bitmask_ = capacity - 1;
+  slot_shift_ = 64 - static_cast<idx_t>(std::countr_zero(capacity));
 }
 
 auto PRLHashTable::AllocateRow(idx_t size) -> data_ptr_t {
@@ -105,6 +121,45 @@ auto PRLHashTable::AllocateRow(idx_t size) -> data_ptr_t {
   auto row = blocks_.back().get() + block_used_;
   block_used_ += size;
   return row;
+}
+
+auto PRLHashTable::AllocateJoinRow(idx_t size) -> data_ptr_t {
+  auto row = AllocateRow(size + sizeof(data_ptr_t)) + sizeof(data_ptr_t);
+  SetNextRow(row, nullptr);
+  return row;
+}
+
+// Rows are packed, so the pointer in front of one need not be aligned.
+auto PRLHashTable::NextRow(const_data_ptr_t row) -> data_ptr_t { return Load<data_ptr_t>(row - sizeof(data_ptr_t)); }
+
+void PRLHashTable::SetNextRow(data_ptr_t row, data_ptr_t next) { Store<data_ptr_t>(next, row - sizeof(data_ptr_t)); }
+
+auto PRLHashTable::LinkRow(hash_t hash, data_ptr_t row, idx_t bucket, idx_t end, bool &chained) -> bool {
+  for (; bucket < end; bucket++) {
+    auto &entry = directory_[bucket];
+    if (entry.row_ == nullptr) {
+      entry = HTEntry{hash, row};
+      return true;
+    }
+    if (entry.hash_ == hash) {
+      SetNextRow(row, entry.row_);  // to the front: the rest of the list is not touched
+      entry.row_ = row;
+      chained = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+void PRLHashTable::LinkRowAnywhere(hash_t hash, data_ptr_t row) {
+  bool chained = false;
+  if (!LinkRow(hash, row, JoinSlot(hash), capacity_, chained)) {
+    LinkRow(hash, row, 0, capacity_, chained);
+  }
+  if (chained) {
+    has_chains_.store(true, std::memory_order_relaxed);
+    lists_linked_ = true;
+  }
 }
 
 void PRLHashTable::PartitionRows(idx_t partition_count, idx_t shift) {
@@ -184,7 +239,7 @@ void PRLHashTable::FindOrCreateGroups(Vector &hashes, DataChunk &groups, Vector 
     return used + count >= capacity_ || static_cast<float>(used + count) / static_cast<float>(capacity_) > LOAD_FACTOR;
   };
   if (dir_cap_ != 0 && over_load(occupied) && capacity_ * 2 > dir_cap_) {
-    std::fill(directory_.begin(), directory_.end(), HTEntry{});
+    std::fill_n(directory_.get(), capacity_, HTEntry{});
     dir_count_ = 0;
   }
   while (over_load(dir_cap_ != 0 ? dir_count_ : count_)) {
@@ -284,6 +339,7 @@ void PRLHashTable::Append(Vector &hashes, DataChunk &rows, const SelectionVector
   BUMBLEBEE_ASSERT(rows.ColumnCount() == types_.size(),
                    "PRLHashTable::Append: the chunk must carry every layout column");
   BUMBLEBEE_ASSERT(!directory_stale_, "PRLHashTable::Append: call BuildDirectory after Merge/AppendUnbuilt");
+  join_mode_ = true;
   while (count_ + count >= capacity_ ||
          static_cast<float>(count_ + count) / static_cast<float>(capacity_) > LOAD_FACTOR) {
     Resize(capacity_ * 2);
@@ -299,15 +355,10 @@ void PRLHashTable::Append(Vector &hashes, DataChunk &rows, const SelectionVector
   for (idx_t k = 0; k < count; k++) {
     const idx_t idx = sel.GetIndex(k);
     const hash_t h = hash_data[idx];
-    auto bucket = h & bitmask_;
-    while (directory_[bucket].row_ != nullptr) {
-      bucket = (bucket + 1) & bitmask_;
-    }
-    auto row = AllocateRow(sizes[idx]);
-    directory_[bucket] = HTEntry{h, row};
+    auto row = AllocateJoinRow(sizes[idx]);
+    LinkRowAnywhere(h, row);
     addr_data[idx] = row;
-    row_addrs_.push_back(row);
-    row_hashes_.push_back(h);
+    AddJoinRow(h, row);
     count_++;
   }
   RowOperations::Scatter(rows, layout_, addresses, sel, count);
@@ -328,19 +379,20 @@ void PRLHashTable::AppendUnbuilt(Vector &hashes, DataChunk &rows, const Selectio
 
   for (idx_t k = 0; k < count; k++) {
     const idx_t idx = sel.GetIndex(k);
-    auto row = AllocateRow(sizes[idx]);
+    auto row = AllocateJoinRow(sizes[idx]);
     addr_data[idx] = row;
-    row_addrs_.push_back(row);
-    row_hashes_.push_back(hash_data[idx]);
+    AddJoinRow(hash_data[idx], row);
     count_++;
   }
   RowOperations::Scatter(rows, layout_, addresses, sel, count);
   directory_stale_ = true;
+  join_mode_ = true;
 }
 
 void PRLHashTable::Merge(PRLHashTable &other) {
   BUMBLEBEE_ASSERT(types_ == other.types_ && key_count_ == other.key_count_,
                    "PRLHashTable::Merge: the tables must share one layout");
+  BUMBLEBEE_ASSERT(row_addrs_.empty() && other.row_addrs_.empty(), "PRLHashTable::Merge: a join-mode operation");
   if (other.count_ == 0) {
     return;
   }
@@ -348,39 +400,114 @@ void PRLHashTable::Merge(PRLHashTable &other) {
   for (auto &block : other.blocks_) {
     blocks_.push_back(std::move(block));
   }
-  row_addrs_.insert(row_addrs_.end(), other.row_addrs_.begin(), other.row_addrs_.end());
-  row_hashes_.insert(row_hashes_.end(), other.row_hashes_.begin(), other.row_hashes_.end());
+  for (idx_t p = 0; p < JOIN_PARTITIONS; p++) {
+    auto &into = merged_rows_[p];
+    if (!other.join_rows_[p].empty()) {
+      into.push_back(std::move(other.join_rows_[p]));
+    }
+    std::move(other.merged_rows_[p].begin(), other.merged_rows_[p].end(), std::back_inserter(into));
+    other.join_rows_[p].clear();
+    other.merged_rows_[p].clear();
+  }
   count_ += other.count_;
   block_bytes_ += other.block_bytes_;
   directory_stale_ = true;
+  join_mode_ = true;
+  lists_linked_ |= other.lists_linked_;
   // The bump cursor described OUR old last block, but the last block is now one of `other`'s (with
   // its own fill level) — force the next AllocateRow to open a fresh block instead of clobbering it.
   block_used_ = 0;
   block_capacity_ = 0;
 
   other.blocks_.clear();
-  other.row_addrs_.clear();
-  other.row_hashes_.clear();
   other.count_ = 0;
+  other.lists_linked_ = false;
   other.block_bytes_ = 0;
   other.block_used_ = 0;
   other.block_capacity_ = 0;
 }
 
-void PRLHashTable::BuildDirectory() {
-  // Size once from the final count (load <= 0.5), then link every stored (hash, address) pair —
-  // the key bytes are never read.
-  idx_t capacity = std::max<idx_t>(INITIAL_CAPACITY, NextPowerOfTwo(count_ * 2));
-  directory_.assign(capacity, HTEntry{});
-  capacity_ = capacity;
-  bitmask_ = capacity - 1;
-  for (idx_t i = 0; i < count_; i++) {
-    auto bucket = row_hashes_[i] & bitmask_;
-    while (directory_[bucket].row_ != nullptr) {
-      bucket = (bucket + 1) & bitmask_;
+auto PRLHashTable::JoinRows() const -> std::vector<const std::vector<HTEntry> *> {
+  std::vector<const std::vector<HTEntry> *> lists;
+  for (idx_t p = 0; p < JOIN_PARTITIONS; p++) {
+    for (const auto &rows : merged_rows_[p]) {
+      lists.push_back(&rows);
     }
-    directory_[bucket] = HTEntry{row_hashes_[i], row_addrs_[i]};
+    if (!join_rows_[p].empty()) {
+      lists.push_back(&join_rows_[p]);
+    }
   }
+  return lists;
+}
+
+void PRLHashTable::BuildDirectory() {
+  BeginDirectoryBuild();
+  BuildDirectoryPartitions();
+}
+
+void PRLHashTable::BeginDirectoryBuild() {
+  // Sized once from the final count: at most half of the slots are used.
+  directory_.reset();
+  AllocateDirectory(std::max<idx_t>(INITIAL_CAPACITY, NextPowerOfTwo(count_ * 2)));
+  if (lists_linked_) {
+    for (const auto *rows : JoinRows()) {
+      for (const auto &entry : *rows) {
+        SetNextRow(entry.row_, nullptr);
+      }
+    }
+  }
+  has_chains_.store(false, std::memory_order_relaxed);
+  lists_linked_ = true;
+  join_mode_ = true;
+  next_partition_.store(0, std::memory_order_relaxed);
+  partitions_done_.store(0, std::memory_order_relaxed);
+  overflow_rows_.clear();
+  building_directory_ = true;
+}
+
+void PRLHashTable::BuildDirectoryPartitions() {
+  constexpr idx_t PREFETCH_DIST = 16;
+  const idx_t range = capacity_ >> JOIN_PARTITION_BITS;
+  std::vector<HTEntry> overflow;
+  while (true) {
+    const idx_t p = next_partition_.fetch_add(1, std::memory_order_relaxed);
+    if (p >= JOIN_PARTITIONS) {
+      return;
+    }
+    const idx_t end = (p + 1) * range;
+    bool chained = false;
+    const auto link = [&](const std::vector<HTEntry> &rows) {
+      for (idx_t i = 0; i < rows.size(); i++) {
+        if (i + PREFETCH_DIST < rows.size()) {
+          __builtin_prefetch(&directory_[JoinSlot(rows[i + PREFETCH_DIST].hash_)], 1);
+        }
+        if (!LinkRow(rows[i].hash_, rows[i].row_, JoinSlot(rows[i].hash_), end, chained)) {
+          overflow.push_back(rows[i]);
+        }
+      }
+    };
+    for (const auto &rows : merged_rows_[p]) {
+      link(rows);
+    }
+    link(join_rows_[p]);
+    if (chained) {
+      has_chains_.store(true, std::memory_order_relaxed);
+    }
+    if (!overflow.empty()) {
+      std::lock_guard lock(overflow_mutex_);
+      overflow_rows_.insert(overflow_rows_.end(), overflow.begin(), overflow.end());
+      overflow.clear();
+    }
+    if (partitions_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == JOIN_PARTITIONS) {
+      break;
+    }
+  }
+  // The last one done. An overflowing row found every slot from its own to the end of its range taken, and
+  // a slot is never freed: placing it further on now is what linear probing would have done.
+  for (const auto &entry : overflow_rows_) {
+    LinkRowAnywhere(entry.hash_, entry.row_);
+  }
+  building_directory_ = false;
   directory_stale_ = false;
 }
 
@@ -390,89 +517,191 @@ PRLHashTable::ProbeState::ProbeState()
       cand_rows_vec_(LogicalType{LogicalTypeId::UBIGINT}, reinterpret_cast<data_ptr_t>(cand_addr_.data())),
       cand_col_sel_(cand_row_.data()),
       match_sel_(STANDARD_VECTOR_SIZE),
-      no_match_sel_(STANDARD_VECTOR_SIZE) {}
+      no_match_sel_(STANDARD_VECTOR_SIZE),
+      active_row_(STANDARD_VECTOR_SIZE),
+      active_addr_(STANDARD_VECTOR_SIZE),
+      first_addr_(STANDARD_VECTOR_SIZE),
+      first_row_(STANDARD_VECTOR_SIZE) {}
 
 void PRLHashTable::Probe(Vector &hashes, DataChunk &keys, const SelectionVector &sel, idx_t count,
                          std::vector<data_ptr_t> &out_addrs, std::vector<sel_t> &out_rows,
                          std::vector<uint8_t> *matched) {
   ProbeState state;
-  Probe(state, hashes, keys, sel, count, out_addrs, out_rows, matched);
+  std::vector<data_ptr_t> addrs(STANDARD_VECTOR_SIZE);
+  std::vector<sel_t> rows(STANDARD_VECTOR_SIZE);
+  BeginProbe(state, hashes, keys, sel, count);
+  while (const idx_t n = NextMatches(state, keys, addrs.data(), rows.data())) {
+    out_addrs.insert(out_addrs.end(), addrs.begin(), addrs.begin() + static_cast<std::ptrdiff_t>(n));
+    out_rows.insert(out_rows.end(), rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(n));
+    if (matched != nullptr) {
+      for (idx_t i = 0; i < n; i++) {
+        (*matched)[rows[i]] = 1;
+      }
+    }
+  }
 }
 
-void PRLHashTable::Probe(ProbeState &state, Vector &hashes, DataChunk &keys, const SelectionVector &sel, idx_t count,
-                         std::vector<data_ptr_t> &out_addrs, std::vector<sel_t> &out_rows,
-                         std::vector<uint8_t> *matched) {
+void PRLHashTable::BeginProbe(ProbeState &state, Vector &hashes, DataChunk &keys, const SelectionVector &sel,
+                              idx_t count) const {
+  BUMBLEBEE_ASSERT(!directory_stale_, "PRLHashTable::BeginProbe: call BuildDirectory after Merge/AppendUnbuilt");
+  BUMBLEBEE_ASSERT(count <= STANDARD_VECTOR_SIZE, "PRLHashTable::BeginProbe: at most a vector of probe rows");
+  state.active_count_ = 0;
+  state.position_ = 0;
+  state.kept_ = 0;
   if (count == 0 || count_ == 0) {
     return;
   }
-  BUMBLEBEE_ASSERT(!directory_stale_, "PRLHashTable::Probe: call BuildDirectory after Merge/AppendUnbuilt");
   hashes.Normalify(keys.GetSize());
-  auto hash_data = FlatVector::GetData<hash_t>(hashes);
-  auto col_data = keys.Orrify();
-
-  // Candidate batch: hash-equal directory entries awaiting key verification.
-  auto &cand_addr = state.cand_addr_;
-  auto &cand_row = state.cand_row_;
-  idx_t n_cand = 0;
-
-  auto flush = [&]() {
-    if (n_cand == 0) {
-      return;
-    }
-    idx_t failures = 0;
-    const idx_t n = RowOperations::Match(keys, col_data.get(), layout_, key_count_, state.cand_rows_vec_,
-                                         state.identity_, state.cand_col_sel_, n_cand, state.match_sel_,
-                                         state.no_match_sel_, failures, null_equal_keys_);
-    for (idx_t j = 0; j < n; j++) {
-      const idx_t pos = state.match_sel_.GetIndex(j);
-      out_addrs.push_back(cand_addr[pos]);
-      out_rows.push_back(cand_row[pos]);
-      if (matched != nullptr) {
-        (*matched)[cand_row[pos]] = 1;
-      }
-    }
-    n_cand = 0;
-  };
+  const auto *hash_data = FlatVector::GetData<hash_t>(hashes);
+  state.key_data_ = keys.Orrify();
 
   // Two passes over a small block of probe rows: the first computes each row's bucket and issues a
-  // prefetch, the second chases the clusters. Bucket addresses are essentially random, so a
-  // directory that outgrows the cache would otherwise stall on every single row; splitting the
-  // passes lets the loads of a whole block be in flight at once. `dir`/`mask` are hoisted because
-  // nothing in the loop (flush included) can touch the directory.
+  // prefetch, the second looks for the hash. Bucket addresses are essentially random, so a directory
+  // that outgrows the cache would otherwise stall on every single row; splitting the passes lets the
+  // loads of a whole block be in flight at once. The build row found is prefetched too: the caller's
+  // next step is to compare its key.
   static constexpr idx_t PREFETCH_BLOCK = 32;
-  const auto *dir = directory_.data();
+  const auto *dir = directory_.get();
   const hash_t mask = bitmask_;
   const sel_t *sel_data = sel.GetData();
+  auto *active_addr = state.active_addr_.data();
+  auto *active_row = state.active_row_.data();
   std::array<hash_t, PREFETCH_BLOCK> block_hash{};
-  std::array<idx_t, PREFETCH_BLOCK> block_bucket{};
+  std::array<idx_t, PREFETCH_BLOCK> block_slot{};
   std::array<sel_t, PREFETCH_BLOCK> block_row{};
+  idx_t active = 0;
 
   for (idx_t base = 0; base < count; base += PREFETCH_BLOCK) {
     const idx_t n_block = std::min<idx_t>(PREFETCH_BLOCK, count - base);
     for (idx_t j = 0; j < n_block; j++) {
       const idx_t idx = sel_data != nullptr ? sel_data[base + j] : base + j;
-      const hash_t h = hash_data[idx];
       block_row[j] = static_cast<sel_t>(idx);
-      block_hash[j] = h;
-      block_bucket[j] = h & mask;
-      __builtin_prefetch(dir + block_bucket[j]);
+      block_hash[j] = hash_data[idx];
+      block_slot[j] = JoinSlot(block_hash[j]);
+      __builtin_prefetch(dir + block_slot[j]);
     }
     for (idx_t j = 0; j < n_block; j++) {
       const hash_t h = block_hash[j];
-      idx_t bucket = block_bucket[j];
-      while (dir[bucket].row_ != nullptr) {
-        if (dir[bucket].hash_ == h) {
-          cand_addr[n_cand] = dir[bucket].row_;
-          cand_row[n_cand] = block_row[j];
-          if (++n_cand == STANDARD_VECTOR_SIZE) {
-            flush();
-          }
-        }
+      idx_t bucket = block_slot[j];
+      while (dir[bucket].row_ != nullptr && dir[bucket].hash_ != h) {
         bucket = (bucket + 1) & mask;
+      }
+      if (dir[bucket].row_ != nullptr) {
+        __builtin_prefetch(dir[bucket].row_ - sizeof(data_ptr_t));
+        active_addr[active] = dir[bucket].row_;
+        active_row[active] = block_row[j];
+        active++;
       }
     }
   }
-  flush();
+  state.active_count_ = active;
+}
+
+auto PRLHashTable::NextMatches(ProbeState &state, DataChunk &keys, data_ptr_t *out_addrs, sel_t *out_rows) const
+    -> idx_t {
+  const bool has_chains = has_chains_.load(std::memory_order_relaxed);
+  auto *active_addr = state.active_addr_.data();
+  auto *active_row = state.active_row_.data();
+  auto *cand_addr = state.cand_addr_.data();
+  auto *cand_row = state.cand_row_.data();
+  while (true) {
+    // Take the build row every active probe row looks at, and move those rows on to the next one. When
+    // few are left (one probe row with a long list, say) several rounds fill the batch.
+    idx_t n_cand = 0;
+    while (n_cand < STANDARD_VECTOR_SIZE && state.active_count_ > 0) {
+      const idx_t n = std::min<idx_t>(STANDARD_VECTOR_SIZE - n_cand, state.active_count_ - state.position_);
+      for (idx_t i = 0; i < n; i++) {
+        const auto addr = active_addr[state.position_];
+        const auto row = active_row[state.position_];
+        state.position_++;
+        cand_addr[n_cand] = addr;
+        cand_row[n_cand] = row;
+        n_cand++;
+        if (!has_chains) {
+          continue;
+        }
+        if (const auto next = NextRow(addr); next != nullptr) {
+          __builtin_prefetch(next - sizeof(data_ptr_t));
+          active_addr[state.kept_] = next;  // kept_ <= position_: never overwrites an unread one
+          active_row[state.kept_] = row;
+          state.kept_++;
+        }
+      }
+      if (state.position_ == state.active_count_) {
+        state.active_count_ = state.kept_;
+        state.position_ = 0;
+        state.kept_ = 0;
+      }
+    }
+    if (n_cand == 0) {
+      return 0;
+    }
+    idx_t failures = 0;
+    const idx_t n = RowOperations::Match(keys, state.key_data_.get(), layout_, key_count_, state.cand_rows_vec_,
+                                         state.identity_, state.cand_col_sel_, n_cand, state.match_sel_,
+                                         state.no_match_sel_, failures, null_equal_keys_);
+    for (idx_t j = 0; j < n; j++) {
+      const idx_t pos = state.match_sel_.GetIndex(j);
+      out_addrs[j] = cand_addr[pos];
+      out_rows[j] = cand_row[pos];
+    }
+    if (n > 0) {
+      return n;
+    }
+  }
+}
+
+auto PRLHashTable::FirstMatches(ProbeState &state, DataChunk &keys, data_ptr_t *out_addrs, sel_t *out_rows) const
+    -> idx_t {
+  const bool has_chains = has_chains_.load(std::memory_order_relaxed);
+  auto *cand_addr = state.cand_addr_.data();
+  auto *cand_row = state.cand_row_.data();
+  idx_t found = 0;
+  while (state.active_count_ > 0) {
+    const idx_t n_cand = state.active_count_;
+    std::copy_n(state.active_addr_.data(), n_cand, cand_addr);
+    std::copy_n(state.active_row_.data(), n_cand, cand_row);
+    state.active_count_ = 0;
+    idx_t failures = 0;
+    const idx_t n = RowOperations::Match(keys, state.key_data_.get(), layout_, key_count_, state.cand_rows_vec_,
+                                         state.identity_, state.cand_col_sel_, n_cand, state.match_sel_,
+                                         state.no_match_sel_, failures, null_equal_keys_);
+    for (idx_t j = 0; j < n; j++) {
+      const idx_t pos = state.match_sel_.GetIndex(j);
+      out_addrs[found] = cand_addr[pos];
+      out_rows[found] = cand_row[pos];
+      found++;
+    }
+    if (!has_chains) {
+      break;
+    }
+    // Same hash, other key: only these rows look further.
+    for (idx_t j = 0; j < failures; j++) {
+      const idx_t pos = state.no_match_sel_.GetIndex(j);
+      if (const auto next = NextRow(cand_addr[pos]); next != nullptr) {
+        state.active_addr_[state.active_count_] = next;
+        state.active_row_[state.active_count_] = cand_row[pos];
+        state.active_count_++;
+      }
+    }
+  }
+  return found;
+}
+
+void PRLHashTable::ResumeProbe(ProbeState &state, DataChunk &keys, sel_t row, data_ptr_t addr) const {
+  state.key_data_ = keys.Orrify();
+  state.active_addr_[0] = addr;
+  state.active_row_[0] = row;
+  state.active_count_ = 1;
+  state.position_ = 0;
+  state.kept_ = 0;
+}
+
+void PRLHashTable::MarkMatched(ProbeState &state, DataChunk &keys, std::vector<uint8_t> &matched) const {
+  const idx_t n = FirstMatches(state, keys, state.first_addr_.data(), state.first_row_.data());
+  for (idx_t i = 0; i < n; i++) {
+    matched[state.first_row_[i]] = 1;
+  }
 }
 
 auto PRLHashTable::Scan(idx_t offset, DataChunk &result, bool copy_strings) -> idx_t {

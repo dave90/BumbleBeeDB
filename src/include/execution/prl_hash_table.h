@@ -12,7 +12,12 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdlib>
 #include <memory>
+#include <mutex>  // NOLINT
 #include <vector>
 
 #include "common/config.h"
@@ -42,17 +47,22 @@ struct HTEntry {
  *   for all new rows), equal hash → verify with one vectorized `RowOperations::Match` over the key
  *   prefix, mismatch → advance to the next bucket. Two NULL keys compare equal when the table is
  *   built with `null_equal_keys` (IS NOT DISTINCT FROM — SQL GROUP BY semantics).
- * - `Append` (join mode): insert every selected row unconditionally — SQL bag semantics; duplicate
- *   keys each keep their own entry, clustered by linear probing.
- * - `Probe`: collect every directory entry whose hash equals a probe row's hash by walking its
- *   cluster, then verify candidates in `STANDARD_VECTOR_SIZE` batches with `RowOperations::Match`.
- *   Emits (row address, probe row) pairs in probe-row order.
+ * - `Append` (join mode): insert every selected row unconditionally — SQL bag semantics. The directory
+ *   holds one entry per distinct HASH; the rows sharing it form a list, each pointing to the next. (An
+ *   entry per row would make every duplicate step over all the earlier ones: a quadratic build.) The
+ *   pointer sits in the 8 bytes BEFORE the row, so the layout is the one of group mode.
+ * - `BeginProbe` + `NextMatches`: look the probe rows up once, then follow their lists, one step for
+ *   every row at a time, verifying candidates with `RowOperations::Match`. Yields at most a vector of
+ *   (row address, probe row) pairs per call, however many rows share a key.
+ *
+ * A table is used in group mode or in join mode, never both.
  * - `Scan`: read the rows back in insertion order, one vectorized gather per column.
  *
  * The first `key_count` layout columns are the comparison key; any further columns are payload
  * (carried, never compared).
  *
- * Not thread-safe; each task builds its own table and merges under the operator's lock.
+ * Not thread-safe; each task builds its own table and merges under the operator's lock. The exceptions
+ * are `BuildDirectoryPart`, and probing, which only reads the table.
  */
 class PRLHashTable {
  public:
@@ -62,6 +72,9 @@ class PRLHashTable {
   static constexpr idx_t INITIAL_CAPACITY = 1024;
   /** The default payload block size in bytes (a single larger row gets a dedicated block). */
   static constexpr idx_t BLOCK_SIZE = 256 * 1024;
+  /** Join mode: how many partitions the rows are kept in (a power of two). */
+  static constexpr idx_t JOIN_PARTITION_BITS = 6;
+  static constexpr idx_t JOIN_PARTITIONS = idx_t{1} << JOIN_PARTITION_BITS;
 
   /**
    * @param types The layout columns: the `key_count` key columns first, then the payload columns.
@@ -81,7 +94,7 @@ class PRLHashTable {
    * A probe pipeline calls `Probe` once per chunk — tens of thousands of times over a large scan —
    * so the candidate batch and the match selections are allocated (and zeroed) here ONCE and reused,
    * not rebuilt per call. One state per task: the table itself is shared read-only while probing,
-   * this is not.
+   * this is not. Between `BeginProbe` and the last `NextMatches` it also holds how far the probe got.
    */
   struct ProbeState {
     ProbeState();
@@ -98,6 +111,19 @@ class PRLHashTable {
     SelectionVector identity_;
     SelectionVector match_sel_;
     SelectionVector no_match_sel_;
+
+    /** The probe rows not done yet, and the build row each looks at next. */
+    std::vector<sel_t> active_row_;
+    std::vector<data_ptr_t> active_addr_;
+    /** Room for what `MarkMatched` finds. */
+    std::vector<data_ptr_t> first_addr_;
+    std::vector<sel_t> first_row_;
+    idx_t active_count_{0};
+    /** Position of the current step in the active rows, and how many it kept for the next one. */
+    idx_t position_{0};
+    idx_t kept_{0};
+    /** The probe keys, in uniform form. */
+    array_vector_data_t key_data_;
   };
 
   /**
@@ -157,12 +183,32 @@ class PRLHashTable {
    */
   void BuildDirectory();
 
+  /** @brief How many tasks are worth building the directory with. */
+  auto DirectoryBuildTasks() const -> idx_t {
+    return std::clamp<idx_t>(count_ / BUILD_ROWS_PER_TASK, 1, JOIN_PARTITIONS);
+  }
+
+  /** @brief Allocate the directory for `BuildDirectoryPartitions`. Call once, before the first task. */
+  void BeginDirectoryBuild();
+
+  /** @return True between `BeginDirectoryBuild` and the end of the build. */
+  auto IsBuildingDirectory() const -> bool { return building_directory_; }
+
+  /**
+   * @brief Build partitions of the directory until none is left. Any number of tasks may run it at once.
+   *
+   * A partition is a range of the directory and the rows whose slot lies in it, which the appends
+   * already set apart: no task writes, or even reads, what another one works on. The task that builds the
+   * last partition links in the few rows that did not fit in their range; the table can then be probed.
+   */
+  void BuildDirectoryPartitions();
+
   /**
    * @brief Find every verified match of the selected probe rows.
    *
-   * Appends one (row address, probe row) pair per match to `out_addrs`/`out_rows`, in probe-row order
-   * (all matches of one probe row are contiguous). A probe row with a NULL key matches nothing unless
-   * the table was built with `null_equal_keys`.
+   * Appends one (row address, probe row) pair per match to `out_addrs`/`out_rows`, in no particular
+   * order. For one-shot callers (tests): it collects every match, however many there are. A probe row with a NULL key
+   * matches nothing unless the table was built with `null_equal_keys`.
    *
    * @param hashes The key hash of every probe row, indexed by probe row (flat UBIGINT vector).
    * @param keys The probe key chunk — exactly the `key_count` key columns.
@@ -172,18 +218,55 @@ class PRLHashTable {
    * @param out_rows Out: the matching probe row of each address (appended).
    * @param matched Out (optional): flags indexed by probe row, set to 1 when the row matched anything.
    */
-  void Probe(ProbeState &state, Vector &hashes, DataChunk &keys, const SelectionVector &sel, idx_t count,
-             std::vector<data_ptr_t> &out_addrs, std::vector<sel_t> &out_rows,
-             std::vector<uint8_t> *matched = nullptr);
-
-  /** @brief `Probe` with a throwaway scratch state. For one-shot callers (tests); a probe loop
-   * should own a `ProbeState` and use the overload above. */
   void Probe(Vector &hashes, DataChunk &keys, const SelectionVector &sel, idx_t count,
              std::vector<data_ptr_t> &out_addrs, std::vector<sel_t> &out_rows,
              std::vector<uint8_t> *matched = nullptr);
 
   /**
-   * @brief Read rows back in insertion order: fills the first `result.ColumnCount()` layout columns.
+   * @brief Start probing: look up the selected probe rows in the directory.
+   *
+   * @param hashes The key hash of every probe row, indexed by probe row (flat UBIGINT vector).
+   * @param keys The probe key chunk — exactly the `key_count` key columns. Must stay unchanged until
+   *        the probe is over.
+   * @param sel Which probe rows to look up (at most a vector of them).
+   * @param count How many.
+   */
+  void BeginProbe(ProbeState &state, Vector &hashes, DataChunk &keys, const SelectionVector &sel, idx_t count) const;
+
+  /**
+   * @brief Fetch the next matches of the probe `BeginProbe` started.
+   *
+   * @param out_addrs Out: the matched build rows (room for STANDARD_VECTOR_SIZE).
+   * @param out_rows Out: the probe row of each (same).
+   * @return How many pairs; 0 once there are no more.
+   */
+  auto NextMatches(ProbeState &state, DataChunk &keys, data_ptr_t *out_addrs, sel_t *out_rows) const -> idx_t;
+
+  /**
+   * @brief Instead of fetching the matches: fetch only the first of every probe row that has one.
+   *
+   * @param out_addrs Out: the build row (room for as many as were looked up).
+   * @param out_rows Out: the probe row of each (same).
+   * @return How many probe rows have a match.
+   */
+  auto FirstMatches(ProbeState &state, DataChunk &keys, data_ptr_t *out_addrs, sel_t *out_rows) const -> idx_t;
+
+  /** @brief Start a probe of one row that goes on from its match `addr`: `NextMatches` yields it again, then the rest.
+   */
+  void ResumeProbe(ProbeState &state, DataChunk &keys, sel_t row, data_ptr_t addr) const;
+
+  /** @return True if `row` is the last of its list: no row after it can have the same key. */
+  auto IsLastOfList(const_data_ptr_t row) const -> bool { return NextRow(row) == nullptr; }
+
+  /**
+   * @brief Instead of fetching the matches: set `matched[row]` to 1 for every probe row that has one.
+   *
+   * Looks no further than a row's first match, which is all a SEMI or ANTI join asks for.
+   */
+  void MarkMatched(ProbeState &state, DataChunk &keys, std::vector<uint8_t> &matched) const;
+
+  /**
+   * @brief Group mode: read rows back in insertion order: fills the first `result.ColumnCount()` layout columns.
    *
    * @param offset The first row to read.
    * @param result The output chunk (flat, capacity >= STANDARD_VECTOR_SIZE).
@@ -192,6 +275,20 @@ class PRLHashTable {
    * @return The number of rows produced (0 when `offset` is past the end).
    */
   auto Scan(idx_t offset, DataChunk &result, bool copy_strings = false) -> idx_t;
+
+  /**
+   * @brief Spread a hash over the high bits, which a join-mode table takes slots and partitions from.
+   *
+   * An integer's hash is only its product with a constant. Its low bits repeat the pattern of the key's:
+   * TPC-H uses 8 of every 32 order keys, which would leave most partitions empty and overfill the rest.
+   * The high bits of a product depend on all the bits below, and place evenly spaced keys evenly.
+   */
+  static auto SpreadHash(hash_t hash) -> hash_t { return hash * UINT64_C(0x9E3779B97F4A7C15); }
+  /** @return The partition of a join-mode hash. */
+  static auto JoinPartition(hash_t hash) -> idx_t { return SpreadHash(hash) >> (64 - JOIN_PARTITION_BITS); }
+
+  /** @return Join mode: every row with its hash, as a list of lists. */
+  auto JoinRows() const -> std::vector<const std::vector<HTEntry> *>;
 
   /** @return The number of rows in the table. */
   auto Count() const -> idx_t { return count_; }
@@ -210,7 +307,7 @@ class PRLHashTable {
   /** @return The layout column types. */
   auto GetTypes() const -> const std::vector<LogicalType> & { return types_; }
 
-  /** @return Every row's key hash in insertion order — the same order `Scan` walks, so window
+  /** @return (Group mode.) Every row's key hash in insertion order — the same order `Scan` walks, so window
    * [offset, offset+n) of a scan pairs with these entries. Saves re-hashing the keys when the
    * rows leave the table (a high-cardinality aggregate merge re-partitions by this hash). */
   auto RowHashes() const -> const std::vector<hash_t> & { return row_hashes_; }
@@ -254,7 +351,7 @@ class PRLHashTable {
   /** @return True once `PartitionRows` was called. */
   auto IsRowPartitioned() const -> bool { return !part_cursors_.empty(); }
 
-  /** @brief Every row's address, in insertion order (parallel to `RowHashes()`). */
+  /** @brief (Group mode.) Every row's address, in insertion order (parallel to `RowHashes()`). */
   auto RowAddresses() const -> const std::vector<data_ptr_t> & { return row_addrs_; }
 
   /** @brief Grow the directory to `new_capacity` (a power of two, >= the current capacity) and
@@ -262,9 +359,32 @@ class PRLHashTable {
   void Resize(idx_t new_capacity);
 
  private:
+  /** What a build task should at least have to do, to be worth scheduling. */
+  static constexpr idx_t BUILD_ROWS_PER_TASK = 128 * 1024;
 
   /** @brief Bump-allocate `size` bytes for one row. */
   auto AllocateRow(idx_t size) -> data_ptr_t;
+  /** @brief The same for a join-mode row: it ends no list yet, so its next pointer is null. */
+  auto AllocateJoinRow(idx_t size) -> data_ptr_t;
+  /** @return The row after `row` in the list of its hash, or null. */
+  static auto NextRow(const_data_ptr_t row) -> data_ptr_t;
+  static void SetNextRow(data_ptr_t row, data_ptr_t next);
+  /**
+   * @brief Join mode: add a row to the directory, looking for its slot from `bucket` up to `end`.
+   *
+   * @param chained Set to true if the row joined an existing list.
+   * @return False if every slot up to `end` holds another hash.
+   */
+  auto LinkRow(hash_t hash, data_ptr_t row, idx_t bucket, idx_t end, bool &chained) -> bool;
+  /** @return The slot a join-mode hash starts looking from. Each partition covers a range of them, in order. */
+  auto JoinSlot(hash_t hash) const -> idx_t { return SpreadHash(hash) >> slot_shift_; }
+  /** @brief Remember a join-mode row for `BuildDirectory`. */
+  void AddJoinRow(hash_t hash, data_ptr_t row) { join_rows_[JoinPartition(hash)].push_back(HTEntry{hash, row}); }
+
+  /** @brief `LinkRow` over the whole directory, wrapping around its end. Always finds a slot. */
+  void LinkRowAnywhere(hash_t hash, data_ptr_t row);
+  /** @brief Replace the directory by an empty one. */
+  void AllocateDirectory(idx_t capacity);
   auto AllocatePartitionRow(idx_t size, idx_t partition) -> data_ptr_t;
 
   /** @brief The byte size of every row of `chunk`: the fixed width plus its varlen payloads. */
@@ -278,7 +398,12 @@ class PRLHashTable {
   idx_t capacity_{0};
   hash_t bitmask_{0};
   idx_t count_{0};
-  std::vector<HTEntry> directory_;
+  struct FreeDirectory {
+    void operator()(HTEntry *entries) const { std::free(entries); }
+  };
+  /** `capacity_` slots. From calloc: the pages of a big one are zeroed when first touched, so by the
+   * tasks that fill it and not by the one that allocates it. */
+  std::unique_ptr<HTEntry[], FreeDirectory> directory_;
 
   /** Payload blocks (bump-allocated); rows never move once written. */
   std::vector<std::unique_ptr<data_t[]>> blocks_;
@@ -305,6 +430,27 @@ class PRLHashTable {
   idx_t dir_count_{0};
   /** True while rows appended by `AppendUnbuilt`/`Merge` are missing from the directory. */
   bool directory_stale_{false};
+
+  /** Join mode: the rows appended here, by partition. */
+  std::array<std::vector<HTEntry>, JOIN_PARTITIONS> join_rows_;
+  /** Join mode: the lists of the merged tables, taken over as they are. */
+  std::array<std::vector<std::vector<HTEntry>>, JOIN_PARTITIONS> merged_rows_;
+  /** 64 minus the number of bits in a slot number. */
+  idx_t slot_shift_{0};
+  bool join_mode_{false};
+
+  /** Join mode: does any list hold more than one row? If not, a probe never reads a next pointer. */
+  std::atomic<bool> has_chains_{false};
+  /** Join mode: some next pointers are set, so building the directory again must clear them first. */
+  bool lists_linked_{false};
+
+  // The state shared by the tasks of a directory build.
+  bool building_directory_{false};
+  std::atomic<idx_t> next_partition_{0};
+  std::atomic<idx_t> partitions_done_{0};
+  std::mutex overflow_mutex_;
+  /** Rows whose range of the directory was full from their slot to its end. */
+  std::vector<HTEntry> overflow_rows_;
 };
 
 }  // namespace bumblebee

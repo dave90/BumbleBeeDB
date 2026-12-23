@@ -86,14 +86,13 @@ class PhysicalResultCollector : public PhysicalOperator {
 
   auto Sink(ExecutionContext & /*context*/, DataChunk &input, GlobalSinkState & /*gstate*/,
             LocalSinkState &lstate) const -> SinkResultType override {
-    // The pipeline reuses its chunks, so take an owned copy of this batch (the one copy at a breaker).
-    // Clone only *references* the source columns, and a filtered batch arrives as a dictionary over the
-    // filter's reused selection vector; without flattening it here, a later batch that overwrites that
-    // selection would retroactively corrupt this stored batch (it would read the wrong rows). Normalify
-    // materializes every column into owned flat storage so each stored batch is independent.
+    // Take a deep copy of this batch (the one copy at a breaker). The pipeline reuses its chunks and
+    // selections, and the result outlives the whole query: a string a join gathered points into its hash
+    // table, which is freed before the client reads the rows. Append copies string payloads too.
     auto &ls = static_cast<ResultCollectorLocalState &>(lstate);
-    auto owned = input.Clone();
-    owned->Normalify();
+    auto owned = std::make_unique<DataChunk>();
+    owned->Initialize(input.GetTypes());
+    owned->Append(input);
     ls.chunks_.emplace_back(ls.batch_idx_, std::move(owned));
     return SinkResultType::NEED_MORE_INPUT;
   }

@@ -14,6 +14,7 @@
 
 #include "optimizer/optimizer.h"
 
+#include "execution/expressions/logic_expression.h"
 #include "execution/plans/filter_plan.h"
 #include "execution/plans/hash_join_plan.h"
 #include "execution/plans/nested_loop_join_plan.h"
@@ -137,6 +138,39 @@ TEST(OptimizerTest, DisjunctiveJoinStaysNestedLoop) {
   auto plan = TryOptimize(*catalog, "SELECT * FROM a, b WHERE a.x = b.x OR a.y = b.y");
   EXPECT_EQ(CountPlanNodes(plan, PlanType::HashJoin), 0U);
   EXPECT_EQ(CountPlanNodes(plan, PlanType::NestedLoopJoin), 1U);
+}
+
+// One key is enough for a hash join: whatever else the condition says is tested on the key matches.
+TEST(OptimizerTest, HashJoinKeepsTheRestOfTheConditionAsResidual) {
+  auto catalog = MakeTestCatalog();
+  for (const std::string rest : {"a.y < b.y", "(a.y = 1 OR b.y = 2)", "a.y <> b.y AND a.y + b.y > 3"}) {
+    for (const std::string join : {"JOIN", "LEFT JOIN"}) {
+      auto plan = TryOptimize(*catalog, "SELECT * FROM a " + join + " b ON a.x = b.x AND " + rest);
+      EXPECT_EQ(CountPlanNodes(plan, PlanType::NestedLoopJoin), 0U) << join << " " << rest;
+      auto node = FindPlanNode(plan, PlanType::HashJoin);
+      ASSERT_NE(node, nullptr);
+      const auto &hash_join = dynamic_cast<const HashJoinPlanNode &>(*node);
+      EXPECT_EQ(hash_join.LeftJoinKeyExpressions().size(), 1U);
+      EXPECT_NE(hash_join.residual_, nullptr) << join << " " << rest;
+    }
+  }
+}
+
+// ON terms of a LEFT join: one on the right side filters the right input; one on the left side must stay
+// in the join, whose rows are padded and not dropped when it fails.
+TEST(OptimizerTest, LeftJoinPushesOnlyRightSideOnTerms) {
+  auto catalog = MakeTestCatalog();
+  auto plan = TryOptimize(*catalog, "SELECT * FROM a LEFT JOIN b ON a.x = b.x AND b.y > 5 AND a.y > 7");
+  auto node = FindPlanNode(plan, PlanType::HashJoin);
+  ASSERT_NE(node, nullptr);
+  const auto &join = dynamic_cast<const HashJoinPlanNode &>(*node);
+  ASSERT_NE(join.residual_, nullptr);
+  EXPECT_EQ(join.residual_->ToString(), "(#0.1>7)");
+  const auto &left = dynamic_cast<const SeqScanPlanNode &>(*join.GetLeftPlan());
+  const auto &right = dynamic_cast<const SeqScanPlanNode &>(*join.GetRightPlan());
+  EXPECT_EQ(left.filter_predicate_, nullptr);
+  ASSERT_NE(right.filter_predicate_, nullptr);
+  EXPECT_EQ(right.filter_predicate_->ToString(), "(#0.1>5)");
 }
 
 TEST(OptimizerTest, NonEquiJoinStaysNestedLoop) {
@@ -362,8 +396,15 @@ TEST(OptimizerTest, JoinOrderDerivesLeafFiltersFromACrossTableOr) {
   EXPECT_EQ(ScanFilterOf(plan, "a"), "((#0.1=1)or(#0.1=3))");
   EXPECT_EQ(ScanFilterOf(plan, "d"), "((#0.1=2)or(#0.1=4))");
   EXPECT_EQ(ScanFilterOf(plan, "b"), "") << "b appears in no disjunct";
-  // The original OR is kept (the derived filters are implied, not equivalent).
-  EXPECT_EQ(CountPlanNodes(plan, PlanType::HashJoin), 1U);
+  // The original OR is kept (the derived filters are implied, not equivalent): the join of the second of
+  // the two tables tests it on its key matches.
+  EXPECT_EQ(CountPlanNodes(plan, PlanType::HashJoin), 2U);
+  EXPECT_EQ(CountPlanNodes(plan, PlanType::NestedLoopJoin), 0U);
+  const auto top_join = FindPlanNode(plan, PlanType::HashJoin);
+  ASSERT_NE(top_join, nullptr);
+  const auto &residual = dynamic_cast<const HashJoinPlanNode &>(*top_join).residual_;
+  ASSERT_NE(residual, nullptr) << plan->ToString();
+  EXPECT_TRUE(LogicExpression::HasOrPredicate(residual));
 
   // A table that some disjunct leaves unconstrained gets no derived filter: `a.y = 3` alone says
   // nothing about d, so only a is filtered.
@@ -498,6 +539,170 @@ TEST(OptimizerTest, SkippingInapplicablePassesLeavesPlansUnchanged) {
   auto insert_plan = TryOptimize(*catalog, "INSERT INTO a VALUES (1, 2)");
   EXPECT_EQ(CountPlanNodes(insert_plan, PlanType::Insert), 1U);
   EXPECT_EQ(CountPlanNodes(insert_plan, PlanType::Values), 1U);
+}
+
+// ---------------------------------------------------------------------------
+// Join ordering
+// ---------------------------------------------------------------------------
+
+/** @brief The hash join whose two inputs are the scans of `left` and `right`, in either order, or nullptr. */
+static auto FindJoinOfScans(const AbstractPlanNodeRef &plan, const std::string &left, const std::string &right)
+    -> AbstractPlanNodeRef {
+  if (plan->GetType() == PlanType::HashJoin) {
+    const auto *l = dynamic_cast<const SeqScanPlanNode *>(plan->GetChildAt(0).get());
+    const auto *r = dynamic_cast<const SeqScanPlanNode *>(plan->GetChildAt(1).get());
+    if (l != nullptr && r != nullptr &&
+        ((l->table_name_ == left && r->table_name_ == right) || (l->table_name_ == right && r->table_name_ == left))) {
+      return plan;
+    }
+  }
+  for (const auto &child : plan->GetChildren()) {
+    if (auto found = FindJoinOfScans(child, left, right); found != nullptr) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
+// The shape of TPC-H q09. The two big tables share a two-column key: taking its columns for independent
+// makes their join look tiny and puts it first. The filtered part must come first, joined to partsupp by
+// the equality the query only implies.
+TEST(OptimizerTest, JoinOrderDoesNotStartFromTheTwoColumnKey) {
+  Catalog catalog;
+  const auto kInt = LogicalType(LogicalTypeId::INTEGER);
+  catalog.CreateTable("part_10k", Schema(std::vector{Column{"p_pk", kInt}, Column{"p_size", kInt}}));
+  catalog.CreateTable("supplier_1k", Schema(std::vector{Column{"s_sk", kInt}, Column{"s_name", kInt}}));
+  catalog.CreateTable("lineitem_1m", Schema(std::vector{Column{"l_pk", kInt}, Column{"l_sk", kInt}}));
+  catalog.CreateTable("partsupp_50k", Schema(std::vector{Column{"ps_pk", kInt}, Column{"ps_sk", kInt}}));
+  auto plan = TryOptimize(catalog,
+                          "SELECT count(*) FROM part_10k, supplier_1k, lineitem_1m, partsupp_50k WHERE s_sk = l_sk AND "
+                          "ps_sk = l_sk AND ps_pk = l_pk AND p_pk = l_pk AND p_size > 5");
+  EXPECT_EQ(CountPlanNodes(plan, PlanType::HashJoin), 3U);
+  EXPECT_EQ(FindJoinOfScans(plan, "partsupp_50k", "lineitem_1m"), nullptr) << plan->ToString();
+  EXPECT_NE(FindJoinOfScans(plan, "part_10k", "partsupp_50k"), nullptr) << plan->ToString();
+  // Every key is joined on once: the implied and the written equality are the same condition.
+  const std::function<void(const AbstractPlanNodeRef &)> check = [&](const AbstractPlanNodeRef &node) {
+    if (node->GetType() == PlanType::HashJoin) {
+      EXPECT_LE(dynamic_cast<const HashJoinPlanNode &>(*node).LeftJoinKeyExpressions().size(), 2U);
+    }
+    for (const auto &child : node->GetChildren()) {
+      check(child);
+    }
+  };
+  check(plan);
+}
+
+// Two columns of one table equal to the same column: joining on one of them does not check the other.
+TEST(OptimizerTest, JoinOrderKeepsBothKeysOfOneTable) {
+  auto catalog = MakeTestCatalog();
+  auto plan = TryOptimize(*catalog, "SELECT count(*) FROM t2_10k, t1_1k, a WHERE v3 = v1 AND v4 = v1 AND v1 = a.x");
+  idx_t keys = 0;
+  const std::function<void(const AbstractPlanNodeRef &)> count = [&](const AbstractPlanNodeRef &node) {
+    if (node->GetType() == PlanType::HashJoin) {
+      keys += dynamic_cast<const HashJoinPlanNode &>(*node).LeftJoinKeyExpressions().size();
+    }
+    for (const auto &child : node->GetChildren()) {
+      count(child);
+    }
+  };
+  count(plan);
+  EXPECT_EQ(keys, 3U) << plan->ToString();
+}
+
+// A subquery in FROM is sized from its own plan: the join builds on the smaller side (child 0).
+TEST(OptimizerTest, JoinOrderSizesASubqueryFromItsPlan) {
+  auto catalog = MakeTestCatalog();
+  auto plan = TryOptimize(*catalog, "SELECT count(*) FROM (SELECT v3 + 1 AS k FROM t2_10k) s, t1_1k WHERE s.k = v1");
+  auto node = FindPlanNode(plan, PlanType::HashJoin);
+  ASSERT_NE(node, nullptr);
+  EXPECT_EQ(node->GetChildAt(0)->GetType(), PlanType::SeqScan) << plan->ToString();
+
+  // One row, however big the table under it.
+  plan = TryOptimize(*catalog, "SELECT count(*) FROM t1_1k, (SELECT max(v3) AS k FROM t2_10k) s WHERE s.k = v1");
+  node = FindPlanNode(plan, PlanType::HashJoin);
+  ASSERT_NE(node, nullptr);
+  EXPECT_NE(node->GetChildAt(0)->GetType(), PlanType::SeqScan) << plan->ToString();
+}
+
+// ---------------------------------------------------------------------------
+// SEMI joins, shared OR conditions
+// ---------------------------------------------------------------------------
+
+static auto FindJoinOfType(const AbstractPlanNodeRef &plan, JoinType type) -> const HashJoinPlanNode * {
+  if (const auto *join = dynamic_cast<const HashJoinPlanNode *>(plan.get());
+      join != nullptr && join->GetJoinType() == type) {
+    return join;
+  }
+  for (const auto &child : plan->GetChildren()) {
+    if (const auto *found = FindJoinOfType(child, type); found != nullptr) {
+      return found;
+    }
+  }
+  return nullptr;
+}
+
+// `IN` on one table of a join is applied to that table, filters included, not to the joined rows.
+TEST(OptimizerTest, SemiJoinMovesBelowTheJoinsItSitsOn) {
+  auto catalog = MakeTestCatalog();
+  auto plan = TryOptimize(
+      *catalog, "SELECT a.y FROM a, b, d WHERE a.x = b.x AND b.y = d.x AND b.y > 3 AND b.y IN (SELECT x FROM y)");
+  const auto *semi = FindJoinOfType(plan, JoinType::SEMI);
+  ASSERT_NE(semi, nullptr);
+  ASSERT_EQ(semi->GetLeftPlan()->GetType(), PlanType::SeqScan) << plan->ToString();
+  const auto &scan = dynamic_cast<const SeqScanPlanNode &>(*semi->GetLeftPlan());
+  EXPECT_EQ(scan.table_name_, "b");
+  ASSERT_NE(scan.filter_predicate_, nullptr) << "the filter belongs in the scan, below the SEMI join";
+  EXPECT_EQ(semi->LeftJoinKeyExpressions()[0]->ToString(), "#0.1");
+  EXPECT_EQ(CountPlanNodes(plan, PlanType::NestedLoopJoin), 0U);
+
+  // The null-extended side of a LEFT join is not a place for it, and an ANTI join is left alone.
+  plan = TryOptimize(*catalog, "SELECT a.y FROM a LEFT JOIN b ON a.x = b.x WHERE b.y IN (SELECT x FROM y)");
+  semi = FindJoinOfType(plan, JoinType::SEMI);
+  ASSERT_NE(semi, nullptr);
+  EXPECT_EQ(semi->GetLeftPlan()->GetType(), PlanType::HashJoin) << plan->ToString();
+  plan = TryOptimize(*catalog, "SELECT a.y FROM a, b WHERE a.x = b.x AND b.y NOT IN (SELECT x FROM y)");
+  const auto *anti = FindJoinOfType(plan, JoinType::ANTI);
+  ASSERT_NE(anti, nullptr);
+  EXPECT_NE(anti->GetLeftPlan()->GetType(), PlanType::SeqScan) << plan->ToString();
+}
+
+TEST(OptimizerTest, SemiAndAntiJoinsBuildOnAMuchSmallerLeftSide) {
+  auto catalog = MakeTestCatalog();
+  const auto builds_left = [&](const std::string &query, JoinType type) {
+    const auto plan = TryOptimize(*catalog, query);
+    const auto *join = FindJoinOfType(plan, type);
+    EXPECT_NE(join, nullptr) << query;
+    return join != nullptr && join->build_left_;
+  };
+  EXPECT_TRUE(builds_left("SELECT * FROM t1_1k WHERE v1 IN (SELECT v3 FROM t2_10k)", JoinType::SEMI));
+  EXPECT_TRUE(builds_left("SELECT * FROM t1_1k WHERE NOT EXISTS (SELECT * FROM t2_10k WHERE v3 = v1)", JoinType::ANTI));
+  EXPECT_FALSE(builds_left("SELECT * FROM t2_10k WHERE v3 IN (SELECT v1 FROM t1_1k)", JoinType::SEMI));
+  // NOT IN must know whether the right side holds a NULL before it returns anything.
+  EXPECT_FALSE(builds_left("SELECT * FROM t1_1k WHERE v1 NOT IN (SELECT v3 FROM t2_10k)", JoinType::ANTI));
+}
+
+TEST(OptimizerTest, SharedOrConditionsArePulledOut) {
+  auto catalog = MakeTestCatalog();
+  const auto filter = [&](const std::string &where) {
+    return ScanFilterOf(TryOptimize(*catalog, "SELECT * FROM a WHERE " + where), "a");
+  };
+  EXPECT_EQ(filter("(x = 1 AND y = 2) OR (y = 3 AND x = 1)"), "((#0.0=1)and((#0.1=2)or(#0.1=3)))");
+  EXPECT_EQ(filter("x = 1 OR (x = 1 AND y = 3)"), "(#0.0=1)");
+  EXPECT_EQ(filter("(x = 1 AND y = 2) OR (x = 2 AND y = 3)"), "(((#0.0=1)and(#0.1=2))or((#0.0=2)and(#0.1=3)))");
+
+  // A join key repeated in each branch is a join key.
+  const auto plan =
+      TryOptimize(*catalog, "SELECT * FROM a, b WHERE (a.x = b.x AND a.y = 1) OR (a.x = b.x AND b.y = 2)");
+  EXPECT_EQ(CountPlanNodes(plan, PlanType::HashJoin), 1U);
+}
+
+// A month of lineitems is few rows: the two-table build-side choice must not take a range for a wide filter.
+TEST(OptimizerTest, TwoTableJoinBuildsOnARangeOfTheBiggerTable) {
+  auto catalog = MakeTestCatalog();
+  const auto plan = TryOptimize(*catalog, "SELECT * FROM t1_1k, t2_10k WHERE v1 = v3 AND v4 >= 10 AND v4 < 20");
+  const auto node = FindPlanNode(plan, PlanType::HashJoin);
+  ASSERT_NE(node, nullptr);
+  EXPECT_EQ(dynamic_cast<const SeqScanPlanNode &>(*node->GetChildAt(0)).table_name_, "t2_10k") << plan->ToString();
 }
 
 }  // namespace bumblebee

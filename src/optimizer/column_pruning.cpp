@@ -78,6 +78,9 @@ static auto SplitRequirementAtSeam(const std::set<idx_t> &required, idx_t left_c
  * columns, add each side's key columns, and recurse. */
 static auto PruneHashJoin(const HashJoinPlanNode &join, const std::set<idx_t> &required) -> AbstractPlanNodeRef {
   auto [left_req, right_req] = SplitRequirementAtSeam(required, join.GetLeftPlan()->output_schema_->GetColumnCount());
+  // The residual is tested on the stored rows, so (unlike the keys) its columns must be live ones.
+  CollectColumnRefs(join.residual_, 0, left_req);
+  CollectColumnRefs(join.residual_, 1, right_req);
   // The build side's layout only needs the columns some ancestor reads (captured BEFORE the
   // key refs join in: keys live in their own layout slots, so storing their input columns too
   // is only needed when the parent reads them). The build child mirrors the physical

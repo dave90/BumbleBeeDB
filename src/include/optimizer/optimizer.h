@@ -25,6 +25,13 @@
 
 namespace bumblebee {
 
+/** @brief The estimated size of a subplan. */
+struct PlanSize {
+  double rows_;
+  /** Without its filters: a filter does not lower how many values the key it is joined on can take. */
+  double unfiltered_rows_;
+};
+
 /**
  * Rewrites a plan tree into an equivalent, cheaper one.
  *
@@ -59,6 +66,15 @@ class Optimizer {
 
   /** Pull a Filter sitting on a cross-product NestedLoopJoin into the join's predicate. */
   auto OptimizeMergeFilterNLJ(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
+
+  /** Pull the conditions every branch of an OR repeats out of it. */
+  auto OptimizeFactorOr(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
+
+  /** Move a SEMI join below the joins under it, onto the table its key comes from. */
+  auto OptimizeSemiJoinPushDown(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
+
+  /** Let a SEMI/ANTI join build on its left input when that is much the smaller one. */
+  auto OptimizeSemiJoinBuildSide(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
 
   /** Push the single-table conjuncts of a join predicate down below the join. */
   auto OptimizeFilterPushDown(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef;
@@ -135,6 +151,13 @@ class Optimizer {
    * @return std::optional<size_t> The estimated row count, if the name says.
    */
   auto EstimatedCardinality(const std::string &table_name) -> std::optional<size_t>;
+
+  /**
+   * @brief A rough size for any subplan, for join ordering only.
+   *
+   * There are no column statistics, so a table's row count is scaled by fixed guesses on the way up.
+   */
+  auto EstimatePlanSize(const AbstractPlanNode &plan) -> PlanSize;
 
   /** The catalog. It must outlive the optimizer. */
   const Catalog &catalog_;

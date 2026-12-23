@@ -928,23 +928,146 @@ auto ExpressionExecutor::SelectRows(const AbstractExpression &expr, DataChunk &i
   if (count > 0 && CollectComparisonConjuncts(expr, conjuncts)) {
     return SelectConjuncts(conjuncts, input, count, nullptr, count, sel, scratch);
   }
-  Vector b = Evaluate(expr, input, count);
-  b.Normalify(count);
-  const auto *data = FlatVector::GetData<uint8_t>(b);
-  const auto &validity = b.Validity();
-  idx_t n = 0;
-  if (validity.AllValid()) {
-    for (idx_t i = 0; i < count; i++) {
-      if (data[i] != 0) {
-        sel.SetIndex(n++, i);
-      }
-    }
+  return count > 0 ? SelectNarrowed(expr, input, count, nullptr, count, sel) : 0;
+}
+
+ExpressionExecutor::BorrowedSelection::BorrowedSelection(ExpressionExecutor &owner, idx_t count) : owner_(owner) {
+  if (owner.spare_selections_.empty()) {
+    sel_ = std::make_unique<Sized>();
   } else {
-    for (idx_t i = 0; i < count; i++) {
-      if (validity.RowIsValid(i) && data[i] != 0) {
-        sel.SetIndex(n++, i);
+    sel_ = std::move(owner.spare_selections_.back());
+    owner.spare_selections_.pop_back();
+  }
+  if (sel_->size_ < count) {
+    sel_->sel_.Initialize(count);
+    sel_->size_ = count;
+  }
+}
+
+/** @brief Copy a selection's rows, or 0..count-1 for nullptr. */
+static void CopyRows(const SelectionVector *rows, idx_t count, SelectionVector &out) {
+  for (idx_t i = 0; i < count; i++) {
+    out.SetIndex(i, rows != nullptr ? rows->GetIndex(i) : i);
+  }
+}
+
+/** @brief Drop `matched`, a subset, from `rows` in place; both ascending. */
+static auto RemoveRows(SelectionVector &rows, idx_t row_count, const SelectionVector &matched, idx_t matched_count)
+    -> idx_t {
+  idx_t left = 0;
+  idx_t next = 0;
+  for (idx_t i = 0; i < row_count; i++) {
+    const idx_t row = rows.GetIndex(i);
+    if (next < matched_count && matched.GetIndex(next) == row) {
+      next++;
+    } else {
+      rows.SetIndex(left++, row);
+    }
+  }
+  return left;
+}
+
+/** @brief Write to `sel` the rows of `rows` (nullptr = all) that are not in `rest`, a subset; all ascending. */
+static auto SubtractRows(const SelectionVector *rows, idx_t row_count, const SelectionVector &rest, idx_t rest_count,
+                         SelectionVector &sel) -> idx_t {
+  idx_t n = 0;
+  idx_t next = 0;
+  for (idx_t i = 0; i < row_count; i++) {
+    const idx_t row = rows != nullptr ? rows->GetIndex(i) : i;
+    if (next < rest_count && rest.GetIndex(next) == row) {
+      next++;
+    } else {
+      sel.SetIndex(n++, row);
+    }
+  }
+  return n;
+}
+
+auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChunk &input, idx_t count,
+                                        const SelectionVector *rows, idx_t row_count, SelectionVector &sel) -> idx_t {
+  if (const auto *cmp = dynamic_cast<const ComparisonExpression *>(&expr); cmp != nullptr) {
+    return SelectConjuncts({cmp}, input, count, rows, row_count, sel, sel);  // one comparison: no scratch
+  }
+
+  if (const auto *logic = dynamic_cast<const LogicExpression *>(&expr); logic != nullptr) {
+    BorrowedSelection other(*this, count);
+    if (logic->logic_type_ == LogicType::And) {
+      const idx_t n = SelectNarrowed(*logic->children_[0], input, count, rows, row_count, *other);
+      return n == 0 ? 0 : SelectNarrowed(*logic->children_[1], input, count, &*other, n, sel);
+    }
+    // OR: what the left side matched is settled, the right side sees the others.
+    BorrowedSelection rest(*this, count);
+    const idx_t left = SelectNarrowed(*logic->children_[0], input, count, rows, row_count, *other);
+    CopyRows(rows, row_count, *rest);
+    idx_t n_rest = RemoveRows(*rest, row_count, *other, left);
+    if (n_rest > 0) {
+      const idx_t right = SelectNarrowed(*logic->children_[1], input, count, &*rest, n_rest, *other);
+      n_rest = RemoveRows(*rest, n_rest, *other, right);
+    }
+    return SubtractRows(rows, row_count, *rest, n_rest, sel);
+  }
+
+  if (const auto *in = dynamic_cast<const InExpression *>(&expr); in != nullptr && !in->negated_) {
+    LogicalType common = in->children_[0]->GetReturnType().GetType();
+    for (size_t i = 1; i < in->children_.size(); i++) {
+      common = LogicalType::CommonType(common, in->children_[i]->GetReturnType().GetType());
+    }
+    // An integer list is searched, not compared item by item: Evaluate does that. And only constant
+    // items are compared here, since an expression may fail on a row an earlier item matched.
+    const bool constants = std::all_of(in->children_.begin() + 1, in->children_.end(), [](const auto &item) {
+      return dynamic_cast<const ConstantValueExpression *>(item.get()) != nullptr;
+    });
+    if (constants && common.GetPhysicalType() == PhysicalType::STRING) {
+      // Without a NOT, a row is selected iff it equals an item: a NULL makes no difference.
+      Vector tested = CastIfNeeded(Evaluate(*in->children_[0], input, count), common, count);
+      BorrowedSelection rest(*this, count);
+      BorrowedSelection matched(*this, count);
+      CopyRows(rows, row_count, *rest);
+      idx_t n_rest = row_count;
+      for (size_t i = 1; i < in->children_.size() && n_rest > 0; i++) {
+        Vector item = CastIfNeeded(Evaluate(*in->children_[i], input, count), common, count);
+        const idx_t n = VectorOperations::Equals(tested, item, &*rest, n_rest, &*matched);
+        n_rest = RemoveRows(*rest, n_rest, *matched, n);
+      }
+      return SubtractRows(rows, row_count, *rest, n_rest, sel);
+    }
+  }
+
+  return SelectEvaluated(expr, input, count, rows, row_count, sel);
+}
+
+auto ExpressionExecutor::SelectEvaluated(const AbstractExpression &expr, DataChunk &input, idx_t count,
+                                         const SelectionVector *rows, idx_t row_count, SelectionVector &sel) -> idx_t {
+  // Over a view of the rows to test, unless that is most of them: reading through a selection costs too.
+  const bool use_view = rows != nullptr && row_count < count / 2;
+  ViewState *state = nullptr;
+  if (use_view) {
+    auto [it, inserted] = view_states_.try_emplace(&expr);
+    state = &it->second;
+    if (inserted) {
+      CollectColumns(expr, state->columns_);
+      state->view_.InitializeEmpty(input.GetTypes());
+    }
+    FillView(state->view_, input, state->columns_, *rows, row_count);
+  }
+  idx_t n = 0;
+  {
+    const idx_t evaluated = use_view ? row_count : count;
+    Vector b = Evaluate(expr, use_view ? state->view_ : input, evaluated);
+    b.Normalify(evaluated);
+    const auto *data = FlatVector::GetData<uint8_t>(b);
+    const auto &validity = b.Validity();
+    const bool all_valid = validity.AllValid();
+    for (idx_t i = 0; i < row_count; i++) {
+      const idx_t row = rows != nullptr ? rows->GetIndex(i) : i;
+      const idx_t at = use_view ? i : row;
+      if (data[at] != 0 && (all_valid || validity.RowIsValid(at))) {
+        sel.SetIndex(n++, row);
       }
     }
+  }
+  if (use_view) {
+    ReleaseView(state->view_, state->columns_);
   }
   return n;
 }
