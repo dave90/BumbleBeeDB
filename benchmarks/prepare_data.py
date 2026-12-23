@@ -20,12 +20,17 @@ Everything this writes lives under ``benchmarks/data/`` (gitignored):
 * ``data/setup/*.sql`` -- generated setup scripts with absolute paths baked in.
 * ``data/dml/*.sql``   -- generated DML workload statements (bulk load, updates,
   deletes, batched point ops, transaction micro-benchmarks).
+* ``data/tpch_stored/`` -- TPC-H generated for the stored-table benchmark, as parquet (for
+  BumbleBeeDB) and as CSV (for SQLite). Needs ``tpchgen-cli`` (``pip install tpchgen-cli``);
+  skipped without it. ``BBDB_BENCH_STORED_SF`` sets the scale factor (default 1).
 
 Fixtures are taken from the sibling BumbleBee (datalog) benchmark downloads by
 default; override with ``BBDB_BENCH_FIXTURES=/path/to/parquet_root`` (expects
 ``hits.parquet`` and ``tpch/<table>.parquet`` under it).
 """
 import os
+import shutil
+import subprocess
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -43,6 +48,44 @@ DML_ROWS = int(os.environ.get("BBDB_BENCH_DML_ROWS", "20000"))
 # enough that the hash table is cache-resident, so those tests measure the write path plus a
 # realistic probe rather than a hash-table-sizing experiment.
 DIM_ROWS = int(os.environ.get("BBDB_BENCH_DIM_ROWS", "1000"))
+
+# Scale factor of the stored-table benchmark. Small on purpose: SQLite runs a query on one thread,
+# and every byte is stored four times (parquet, CSV, and one database per engine).
+STORED_SF = os.environ.get("BBDB_BENCH_STORED_SF", "1")
+TPCHGEN_BIN = os.environ.get("TPCHGEN_BIN", "tpchgen-cli")
+
+# The TPC-H schema, with the primary keys of the specification. Both engines get the same
+# columns: SQLite maps the types onto its own (DECIMAL is NUMERIC; a DATE stays the text
+# 'YYYY-MM-DD', which compares correctly). Only the spelling of a single-column key differs, see
+# `sqlite_ddl`. DECIMAL(18,2) instead of the usual (15,2): it is the type BumbleBeeDB gives these
+# parquet columns, and an INSERT ... SELECT needs the exact type of the target column.
+STORED_SCHEMA = {
+    "region": "r_regionkey BIGINT PRIMARY KEY, r_name VARCHAR(25), r_comment VARCHAR(152)",
+    "nation": "n_nationkey BIGINT PRIMARY KEY, n_name VARCHAR(25), n_regionkey BIGINT, n_comment VARCHAR(152)",
+    "supplier": "s_suppkey BIGINT PRIMARY KEY, s_name VARCHAR(25), s_address VARCHAR(40), s_nationkey BIGINT, "
+                "s_phone VARCHAR(15), s_acctbal DECIMAL(18,2), s_comment VARCHAR(101)",
+    "customer": "c_custkey BIGINT PRIMARY KEY, c_name VARCHAR(25), c_address VARCHAR(40), c_nationkey BIGINT, "
+                "c_phone VARCHAR(15), c_acctbal DECIMAL(18,2), c_mktsegment VARCHAR(10), c_comment VARCHAR(117)",
+    "part": "p_partkey BIGINT PRIMARY KEY, p_name VARCHAR(55), p_mfgr VARCHAR(25), p_brand VARCHAR(10), "
+            "p_type VARCHAR(25), p_size INTEGER, p_container VARCHAR(10), p_retailprice DECIMAL(18,2), "
+            "p_comment VARCHAR(23)",
+    "partsupp": "ps_partkey BIGINT, ps_suppkey BIGINT, ps_availqty INTEGER, ps_supplycost DECIMAL(18,2), "
+                "ps_comment VARCHAR(199), PRIMARY KEY (ps_partkey, ps_suppkey)",
+    "orders": "o_orderkey BIGINT PRIMARY KEY, o_custkey BIGINT, o_orderstatus VARCHAR(1), "
+              "o_totalprice DECIMAL(18,2), o_orderdate DATE, o_orderpriority VARCHAR(15), o_clerk VARCHAR(15), "
+              "o_shippriority INTEGER, o_comment VARCHAR(79)",
+    "lineitem": "l_orderkey BIGINT, l_partkey BIGINT, l_suppkey BIGINT, l_linenumber INTEGER, "
+                "l_quantity DECIMAL(18,2), l_extendedprice DECIMAL(18,2), l_discount DECIMAL(18,2), "
+                "l_tax DECIMAL(18,2), l_returnflag VARCHAR(1), l_linestatus VARCHAR(1), l_shipdate DATE, "
+                "l_commitdate DATE, l_receiptdate DATE, l_shipinstruct VARCHAR(25), l_shipmode VARCHAR(10), "
+                "l_comment VARCHAR(44), PRIMARY KEY (l_orderkey, l_linenumber)",
+}
+
+# Foreign key indexes for SQLite only: BumbleBeeDB has no secondary indexes. Without these two,
+# SQLite rescans the table for every outer row of the correlated subqueries of q17 and q22, which
+# takes hours at scale factor 1.
+SQLITE_INDEXES = ["CREATE INDEX l_partkey_idx ON lineitem (l_partkey);",
+                  "CREATE INDEX o_custkey_idx ON orders (o_custkey);"]
 
 
 def symlink_table(table: str, src: Path, dst_dir: Path) -> bool:
@@ -187,10 +230,65 @@ def write_dml() -> None:
           f"join sources fact={DML_ROWS} x dim={DIM_ROWS}")
 
 
+def generate_tpch(fmt: str, out_dir: Path) -> bool:
+    """Generate the 8 TPC-H tables as ``fmt`` into ``out_dir``, unless they are already there."""
+    if all((out_dir / f"{table}.{fmt}").exists() for table in STORED_SCHEMA):
+        return True
+    if shutil.which(TPCHGEN_BIN) is None:
+        print(f"  [MISSING] {TPCHGEN_BIN} -- skipping the stored-table benchmark (pip install tpchgen-cli)")
+        return False
+    subprocess.run([TPCHGEN_BIN, fmt, "-s", STORED_SF, "--output-dir", str(out_dir), "--overwrite", "--quiet"],
+                   check=True)
+    return True
+
+
+def sqlite_ddl(columns: str) -> str:
+    """The SQLite form of a column list: only ``INTEGER PRIMARY KEY`` makes a key the rowid.
+
+    ``BIGINT PRIMARY KEY`` would leave the rows in a rowid table beside a separate index, which is
+    not how anyone would declare these tables in SQLite.
+    """
+    return columns.replace("BIGINT PRIMARY KEY", "INTEGER PRIMARY KEY")
+
+
+def write_stored_tpch() -> None:
+    """Generate TPC-H and the scripts of the stored-table benchmark.
+
+    The parquet and the CSV files come from the same deterministic generator at the same scale, so
+    the engines load identical rows. BumbleBeeDB loads its tables from external parquet tables,
+    which it then drops; SQLite imports the CSV files and runs ANALYZE, without which its planner
+    has no row counts (BumbleBeeDB always knows them).
+    """
+    root = DATA / "tpch_stored" / f"sf{STORED_SF}"
+    parquet, text = root / "parquet", root / "csv"
+    if not (generate_tpch("parquet", parquet) and generate_tpch("csv", text)):
+        return
+    setup = DATA / "setup"
+    external, stored, sqlite = [], [], []
+    for table, columns in STORED_SCHEMA.items():
+        # An external table is a folder, so each parquet file is linked into one of its own.
+        folder = root / "external" / table
+        symlink_table(table, parquet / f"{table}.parquet", folder)
+        location = f"WITH (format='parquet', location='{folder.resolve()}')"
+        external.append(f"CREATE TABLE {table} () {location};")
+        stored += [f"CREATE TABLE {table} ({columns});",
+                   f"CREATE TABLE {table}_file () {location};",
+                   f"INSERT INTO {table} SELECT * FROM {table}_file;",
+                   f"DROP TABLE {table}_file;"]
+        sqlite += [f"CREATE TABLE {table} ({sqlite_ddl(columns)});",
+                   f".import --csv --skip 1 '{(text / f'{table}.csv').resolve()}' {table}"]
+    sqlite += SQLITE_INDEXES + ["ANALYZE;"]
+    (setup / "bumblebeedb_tpch_stored.sql").write_text("\n".join(stored) + "\n")
+    (setup / "bumblebeedb_tpch_parquet.sql").write_text("\n".join(external) + "\n")
+    (setup / "sqlite_tpch_stored.sql").write_text("\n".join(sqlite) + "\n")
+    print(f"Stored TPC-H: scale factor {STORED_SF}, {len(STORED_SCHEMA)} tables")
+
+
 def main() -> None:
     tpch_tables, hits = prepare_parquet()
     write_olap_setup(tpch_tables, hits)
     write_dml()
+    write_stored_tpch()
     print("\nDone. Run a benchmark, e.g.:")
     print("  python3 benchmark_runner.py configs/duckdb_olap.json      # reference first")
     print("  python3 benchmark_runner.py configs/bumblebeedb_olap.json # then the engine under test")
