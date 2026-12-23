@@ -293,8 +293,13 @@ auto TableHeap::ComputeRowSizes(DataChunk &chunk) const -> std::vector<uint32_t>
 
 auto TableHeap::AppendRowBytes(const TupleMeta &meta, const_data_ptr_t row_data, uint16_t row_size) -> RID {
   std::lock_guard lock(latch_);
+  auto guard = bpm_->WritePage(last_page_id_);
+  return AppendRowLocked(guard, meta, row_data, row_size);
+}
+
+auto TableHeap::AppendRowLocked(WritePageGuard &guard, const TupleMeta &meta, const_data_ptr_t row_data,
+                                uint16_t row_size) -> RID {
   while (true) {
-    auto guard = bpm_->WritePage(last_page_id_);
     auto *page = guard.AsMut<TablePage>();
     auto slot = page->InsertRow(meta, row_data, row_size);
     if (slot.has_value()) {
@@ -310,8 +315,8 @@ auto TableHeap::AppendRowBytes(const TupleMeta &meta, const_data_ptr_t row_data,
     // Keep heap growth to one page latch at a time. The heap latch still serializes appenders and
     // protects the page chain while the old page is released before the new page is fetched.
     guard.Drop();
-    auto new_guard = bpm_->WritePage(new_page_id);
-    new_guard.AsMut<TablePage>()->Init();
+    guard = bpm_->WritePage(new_page_id);
+    guard.AsMut<TablePage>()->Init();
     last_page_id_ = new_page_id;
     page_directory_.push_back(new_page_id);  // extend the parallel-scan substrate under latch_
   }
@@ -352,8 +357,13 @@ void TableHeap::Append(DataChunk &chunk, Vector &out_rids) {
   }
   auto scattered = ScatterChunk(chunk);
   auto rid_out = FlatVector::GetData<int64_t>(out_rids);
+  // One latch and one page guard for the whole batch: taken per row, they are what parallel appenders
+  // (the grace join's partitioning tasks) spend their time on.
+  std::lock_guard lock(latch_);
+  auto guard = bpm_->WritePage(last_page_id_);
   for (idx_t i = 0; i < count; i++) {
-    auto rid = AppendRowBytes(TupleMeta{0, false}, scattered.RowAt(i), static_cast<uint16_t>(scattered.sizes[i]));
+    auto rid =
+        AppendRowLocked(guard, TupleMeta{0, false}, scattered.RowAt(i), static_cast<uint16_t>(scattered.sizes[i]));
     rid_out[i] = rid.Get();
   }
 }

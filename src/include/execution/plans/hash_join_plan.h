@@ -102,6 +102,8 @@ class HashJoinPlanNode : public AbstractPlanNode {
    */
   std::vector<idx_t> build_live_columns_;
   bool build_live_annotated_{false};
+  /** The same for the PROBE child. Only the out-of-core join, which stores the probe side too, uses it. */
+  std::vector<idx_t> probe_live_columns_;
 
  protected:
   auto PlanNodeToString() const -> std::string override;

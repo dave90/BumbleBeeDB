@@ -411,6 +411,8 @@ TEST(OptimizerTest, ColumnPruningAnnotatesTheJoinBuildSide) {
   // The build side is whichever child the physical convention hashes (left for INNER); its live
   // set holds exactly the one payload column the SELECT reads from that side.
   EXPECT_EQ(join.build_live_columns_.size(), 1U);
+  // The same for the probe side, which the out-of-core join spills as well.
+  EXPECT_EQ(join.probe_live_columns_.size(), 1U);
 }
 
 TEST(OptimizerTest, FilterPushDownDoesNotCrossAnOuterJoin) {
