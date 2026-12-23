@@ -15,6 +15,7 @@
 #include <cstring>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "common/exception.h"
@@ -141,10 +142,10 @@ void InsertOrRevive(TransactionManager *txn_mgr, Transaction *txn, table_oid_t o
       if (CollectVisibleVersion(txn_mgr, txn, heap, rid).has_value()) {
         throw ConflictException(fmt::format("duplicate key violates primary key '{}'", pk.name_));
       }
-      // Deleted / not-visible-to-me: revive the slot in place (ApplyMvccModify handles write-write conflicts
-      // and versions the deleted pre-image, so an abort tombstones it again).
-      ApplyMvccModify(txn_mgr, txn, oid, heap, rid, /*is_delete=*/false, scattered.RowAt(i),
-                      static_cast<uint16_t>(scattered.sizes[i]));
+      // Deleted / not-visible-to-me: revive the slot in place (MvccModify handles write-write conflicts
+      // and versions the deleted pre-image, so an abort tombstones it again). One row at a time, so that
+      // the visibility check above sees the same key revived earlier in this chunk.
+      MvccModify(txn_mgr, txn, oid, heap, std::span(&rid, 1), &scattered, std::span(&i, 1));
       rid_out[i] = rid.Get();
     }
   }

@@ -12,8 +12,12 @@
 
 #include "storage/mvcc/mvcc.h"
 
+#include <algorithm>
+#include <mutex>  // NOLINT
 #include <numeric>
 #include <optional>
+#include <shared_mutex>  // NOLINT
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -32,55 +36,116 @@ namespace bumblebee {
 }
 
 /**
- * @brief The shared write path for update (is_delete=false) and delete (is_delete=true).
+ * @brief Call `fn(rids_on_page)` for each page `rids` touch, with the positions of its rows in `rids`.
+ *
+ * Positions keep their order within a page. Rows from a scan arrive page by page already; a join may
+ * scatter them.
+ */
+template <class Fn>
+static void ForEachPage(std::span<const RID> rids, Fn &&fn) {
+  std::vector<idx_t> order(rids.size());
+  std::iota(order.begin(), order.end(), 0);
+  const auto by_page = [&](idx_t a, idx_t b) { return rids[a].GetPageId() < rids[b].GetPageId(); };
+  if (!std::is_sorted(order.begin(), order.end(), by_page)) {
+    std::stable_sort(order.begin(), order.end(), by_page);
+  }
+  for (size_t begin = 0; begin < order.size();) {
+    const auto page_id = rids[order[begin]].GetPageId();
+    size_t end = begin + 1;
+    while (end < order.size() && rids[order[end]].GetPageId() == page_id) {
+      end++;
+    }
+    fn(std::span<const idx_t>(order).subspan(begin, end - begin));
+    begin = end;
+  }
+}
+
+/**
+ * @brief Apply the writes `positions` name, all to the same page. Appends to `written` each row that got
+ * its first write by `txn`.
  *
  * Everything — reading `(meta, row)`, deciding the branch, appending the undo log, applying the base
- * change, installing the head undo-link — happens under one page write latch, so no writer to this
- * RID can interleave and the earlier-read timestamp cannot go stale.
+ * change, installing the head undo-link — happens under one page write latch, so no writer to these
+ * RIDs can interleave and the earlier-read timestamp cannot go stale.
  */
-void ApplyMvccModify(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, TableHeap &heap, RID rid,
-                     bool is_delete, const_data_ptr_t new_row, uint16_t new_size) {
-  auto guard = heap.AcquireTablePageWriteLock(rid);
+static void ModifyPage(TransactionManager *txn_mgr, Transaction *txn, TableHeap &heap, std::span<const RID> rids,
+                       const TableHeap::ScatteredRows *new_rows, std::span<const idx_t> picked,
+                       std::span<const idx_t> positions, std::vector<RID> &written) {
+  const auto first = rids[positions.front()];
+  auto guard = heap.AcquireTablePageWriteLock(first);
   auto *page = guard.AsMut<TablePage>();
-  auto slot = rid.GetSlotNum();
-  auto [meta, old_ptr, old_size] = page->GetRow(slot);
-  std::vector<char> old_bytes(old_ptr, old_ptr + old_size);
+  auto versions = txn_mgr->GetPageVersions(first.GetPageId(), /*create=*/true);
+  std::unique_lock versions_lock(versions->mutex_);
 
-  auto read_ts = txn->GetReadTs();
-  auto temp_ts = txn->GetTransactionTempTs();
+  const auto read_ts = txn->GetReadTs();
+  const auto temp_ts = txn->GetTransactionTempTs();
+  const bool is_delete = new_rows == nullptr;
 
-  auto apply_base = [&]() {
-    TupleMeta new_meta{temp_ts, is_delete};
+  for (const auto position : positions) {
+    const auto slot = static_cast<uint16_t>(rids[position].GetSlotNum());
+    auto [meta, old_ptr, old_size] = page->GetRow(slot);
+    if (meta.ts_ != temp_ts && meta.ts_ > read_ts) {
+      // Another txn holds this row uncommitted (temp ts) or committed it after my snapshot.
+      // First-committer-wins: abort.
+      ThrowWriteWriteConflict(txn);
+    }
+
+    // The base is a committed version at/before my snapshot: capture it before overwriting it. When it is
+    // my own uncommitted version instead, the existing undo log (if any) already holds the committed
+    // pre-image older snapshots need — do not add one.
+    const bool first_write = meta.ts_ != temp_ts;
+    UndoLog log;
+    if (first_write) {
+      log.is_deleted_ = meta.is_deleted_;
+      if (!meta.is_deleted_) {
+        log.row_.assign(old_ptr, old_ptr + old_size);
+      }
+      log.ts_ = meta.ts_;
+    }
+
+    const TupleMeta new_meta{temp_ts, is_delete};
+    const auto row = picked.empty() ? position : picked[position];
     if (is_delete) {
       // A delete keeps the row bytes and only flips the tombstone flag.
       page->UpdateTupleMeta(new_meta, slot);
-    } else if (!page->UpdateRow(new_meta, new_row, new_size, slot)) {
+    } else if (!page->UpdateRow(new_meta, new_rows->RowAt(row), static_cast<uint16_t>(new_rows->sizes[row]), slot)) {
       // A size-changing update is compacted into the page; only a row too large for it is rejected.
       throw ExecutionException("updated row is too large to fit in its page");
     }
-  };
 
-  if (meta.ts_ == temp_ts) {
-    // Branch 1: self-update of my own uncommitted version. Overwrite the base in place; the existing
-    // undo log (if any) already holds the committed pre-image older snapshots need — do not add one.
-    apply_base();
-  } else if (meta.ts_ <= read_ts) {
-    // Branch 2: the base is a committed version at/before my snapshot. Capture it as an undo log,
-    // then overwrite the base with my temp-stamped version and publish the new head undo-link.
-    UndoLog log;
-    log.is_deleted_ = meta.is_deleted_;
-    log.row_ = meta.is_deleted_ ? std::vector<char>{} : std::move(old_bytes);
-    log.ts_ = meta.ts_;
-    log.prev_version_ = txn_mgr->GetUndoLink(rid).value_or(UndoLink{});
-    auto link = txn->AppendUndoLog(std::move(log));
-    apply_base();
-    txn_mgr->UpdateUndoLink(rid, link);
-  } else {
-    // Branch 3: another txn holds this row uncommitted (temp ts) or committed it after my snapshot.
-    // First-committer-wins: abort.
-    ThrowWriteWriteConflict(txn);
+    if (first_write) {
+      auto &head = versions->prev_links_[slot];  // an invalid link when the row had no older version
+      log.prev_version_ = head;
+      head = txn->AppendUndoLog(std::move(log));
+      written.push_back(rids[position]);
+    }
   }
-  txn->AppendWriteSet(oid, rid);
+}
+
+void MvccModify(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, TableHeap &heap,
+                std::span<const RID> rids, const TableHeap::ScatteredRows *new_rows, std::span<const idx_t> picked) {
+  std::vector<RID> written;
+  written.reserve(rids.size());
+  try {
+    ForEachPage(rids, [&](std::span<const idx_t> positions) {
+      ModifyPage(txn_mgr, txn, heap, rids, new_rows, picked, positions, written);
+    });
+  } catch (...) {
+    txn->AppendWriteSet(oid, written);
+    throw;
+  }
+  txn->AppendWriteSet(oid, written);
+}
+
+/** @brief The first `count` RIDs of a flat BIGINT vector. */
+static auto ToRids(Vector &rids, idx_t count) -> std::vector<RID> {
+  const auto *data = FlatVector::GetData<int64_t>(rids);
+  std::vector<RID> out;
+  out.reserve(count);
+  for (idx_t i = 0; i < count; i++) {
+    out.emplace_back(data[i]);
+  }
+  return out;
 }
 
 /** @brief A flat Vector of `data_ptr_t` pointing at each row buffer, for the row→column decode. */
@@ -124,19 +189,12 @@ void MvccUpdate(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, 
     return;
   }
   auto scattered = heap.ScatterChunk(chunk);
-  auto rid_data = FlatVector::GetData<int64_t>(rids);
-  for (idx_t i = 0; i < count; i++) {
-    ApplyMvccModify(txn_mgr, txn, oid, heap, RID(rid_data[i]), /*is_delete=*/false, scattered.RowAt(i),
-                    static_cast<uint16_t>(scattered.sizes[i]));
-  }
+  MvccModify(txn_mgr, txn, oid, heap, ToRids(rids, count), &scattered);
 }
 
 void MvccDelete(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, TableHeap &heap, Vector &rids,
                 idx_t count) {
-  auto rid_data = FlatVector::GetData<int64_t>(rids);
-  for (idx_t i = 0; i < count; i++) {
-    ApplyMvccModify(txn_mgr, txn, oid, heap, RID(rid_data[i]), /*is_delete=*/true, nullptr, 0);
-  }
+  MvccModify(txn_mgr, txn, oid, heap, ToRids(rids, count), /*new_rows=*/nullptr);
 }
 
 auto ReconstructVisible(TransactionManager *txn_mgr, Transaction *txn, const TupleMeta &meta, const_data_ptr_t base_row,
@@ -207,43 +265,64 @@ auto MvccFetch(TransactionManager *txn_mgr, Transaction *txn, TableHeap &heap, V
   return vcount;
 }
 
-void MvccStampCommit(TableHeap &heap, RID rid, timestamp_t commit_ts) {
-  auto guard = heap.AcquireTablePageWriteLock(rid);
-  auto *page = guard.AsMut<TablePage>();
-  auto meta = page->GetTupleMeta(rid.GetSlotNum());
-  meta.ts_ = commit_ts;
-  page->UpdateTupleMeta(meta, rid.GetSlotNum());
+void MvccStampCommit(TableHeap &heap, std::span<const RID> rids, timestamp_t commit_ts) {
+  ForEachPage(rids, [&](std::span<const idx_t> positions) {
+    auto guard = heap.AcquireTablePageWriteLock(rids[positions.front()]);
+    auto *page = guard.AsMut<TablePage>();
+    for (const auto position : positions) {
+      const auto slot = static_cast<uint16_t>(rids[position].GetSlotNum());
+      auto meta = page->GetTupleMeta(slot);
+      meta.ts_ = commit_ts;
+      page->UpdateTupleMeta(meta, slot);
+    }
+  });
 }
 
-void MvccRollback(TransactionManager *txn_mgr, Transaction *txn, TableHeap &heap, RID rid) {
-  auto guard = heap.AcquireTablePageWriteLock(rid);
-  auto *page = guard.AsMut<TablePage>();
-  auto slot = rid.GetSlotNum();
-  auto head_link = txn_mgr->GetUndoLink(rid);
-
-  if (head_link.has_value() && head_link->IsValid() && head_link->prev_txn_ == txn->GetTransactionId()) {
-    // This txn versioned a committed pre-image: restore it and re-point the head at the older version.
-    auto log = txn->GetUndoLog(head_link->prev_log_idx_);
-    TupleMeta restored{log.ts_, log.is_deleted_};
-    if (log.is_deleted_) {
-      page->UpdateTupleMeta(restored, slot);
-    } else if (!page->UpdateRow(restored, reinterpret_cast<const_data_ptr_t>(log.row_.data()),
-                                static_cast<uint16_t>(log.row_.size()), slot)) {
-      // The pre-image was smaller-or-equal (it fit before), so restoring it always fits.
-      throw ExecutionException("failed to restore pre-image row on rollback");
+/** @brief Roll one row back; `page` and `versions` (its version table, may be null) are latched by the caller. */
+static void RollbackRow(Transaction *txn, TablePage *page, PageVersionInfo *versions, uint16_t slot) {
+  if (versions != nullptr) {
+    auto head = versions->prev_links_.find(slot);
+    if (head != versions->prev_links_.end() && head->second.IsValid() &&
+        head->second.prev_txn_ == txn->GetTransactionId()) {
+      // This txn versioned a committed pre-image: restore it and re-point the head at the older version.
+      auto log = txn->GetUndoLog(head->second.prev_log_idx_);
+      TupleMeta restored{log.ts_, log.is_deleted_};
+      if (log.is_deleted_) {
+        page->UpdateTupleMeta(restored, slot);
+      } else if (!page->UpdateRow(restored, reinterpret_cast<const_data_ptr_t>(log.row_.data()),
+                                  static_cast<uint16_t>(log.row_.size()), slot)) {
+        // The pre-image was smaller-or-equal (it fit before), so restoring it always fits.
+        throw ExecutionException("failed to restore pre-image row on rollback");
+      }
+      if (log.prev_version_.IsValid()) {
+        head->second = log.prev_version_;
+      } else {
+        versions->prev_links_.erase(head);
+      }
+      return;
     }
-    if (log.prev_version_.IsValid()) {
-      txn_mgr->UpdateUndoLink(rid, log.prev_version_);
-    } else {
-      txn_mgr->UpdateUndoLink(rid, std::nullopt);
-    }
-  } else {
-    // A fresh insert by this txn: tombstone it so no snapshot ever sees it.
-    auto meta = page->GetTupleMeta(slot);
-    meta.ts_ = 0;
-    meta.is_deleted_ = true;
-    page->UpdateTupleMeta(meta, slot);
   }
+  // A fresh insert by this txn: tombstone it so no snapshot ever sees it.
+  auto meta = page->GetTupleMeta(slot);
+  meta.ts_ = 0;
+  meta.is_deleted_ = true;
+  page->UpdateTupleMeta(meta, slot);
+}
+
+void MvccRollback(TransactionManager *txn_mgr, Transaction *txn, TableHeap &heap, std::span<const RID> rids) {
+  ForEachPage(rids, [&](std::span<const idx_t> positions) {
+    const auto first = rids[positions.front()];
+    auto guard = heap.AcquireTablePageWriteLock(first);
+    auto *page = guard.AsMut<TablePage>();
+    auto versions = txn_mgr->GetPageVersions(first.GetPageId(), /*create=*/false);
+    std::unique_lock<std::shared_mutex> versions_lock;
+    if (versions != nullptr) {
+      versions_lock = std::unique_lock(versions->mutex_);
+    }
+    for (const auto position : positions) {
+      RollbackRow(txn, page, versions.get(), static_cast<uint16_t>(rids[position].GetSlotNum()));
+    }
+  });
 }
 
 }  // namespace bumblebee

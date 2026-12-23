@@ -22,6 +22,7 @@
 #include "execution/operator/resolve_table_storage.h"
 #include "common/exception.h"
 #include "execution/expression_executor.h"
+#include "execution/expressions/column_value_expression.h"
 #include "execution/operator/persistent/index_maintenance.h"
 #include "parallel/pipeline.h"
 #include "parallel/pipeline_builder.h"
@@ -33,9 +34,10 @@
 
 namespace bumblebee {
 
-/** One Sink call's worth of rows: the pre-image, the computed replacement, and their RIDs. */
+/** One Sink call's worth of rows: the computed replacement and the RIDs. */
 struct UpdateBatch {
-  std::unique_ptr<DataChunk> old_chunk_;  // pre-image rows (table columns + trailing RID)
+  // pre-image rows (table columns + trailing RID); null when the statement leaves every key as it is
+  std::unique_ptr<DataChunk> old_chunk_;
   std::unique_ptr<DataChunk> new_chunk_;  // computed replacement rows (table columns)
   std::vector<int64_t> rids_;
 };
@@ -47,6 +49,7 @@ struct ChangedRows {
 };
 
 struct UpdateGlobalSinkState : GlobalSinkState {
+  bool key_may_change_{false};  // some primary-key column is assigned to
   std::atomic<idx_t> count_{0};
   std::mutex mu_;                     // guards `changed_`
   std::vector<ChangedRows> changed_;  // key-changed rows from all workers, applied statement-wide in Finalize
@@ -62,8 +65,17 @@ struct UpdateGlobalSourceState : GlobalSourceState {
   GlobalSinkState *sink_{nullptr};
 };
 
-auto PhysicalUpdate::GetGlobalSinkState(ClientContext & /*context*/) const -> std::unique_ptr<GlobalSinkState> {
-  return std::make_unique<UpdateGlobalSinkState>();
+auto PhysicalUpdate::GetGlobalSinkState(ClientContext &context) const -> std::unique_ptr<GlobalSinkState> {
+  auto gs = std::make_unique<UpdateGlobalSinkState>();
+  auto info = context.catalog_.GetTable(table_oid_);
+  if (info != nullptr && FindPrimaryKeyIndex(context.catalog_, *info) != nullptr) {
+    // A column the statement does not SET is computed as a plain reference to itself.
+    gs->key_may_change_ = std::any_of(info->pk_attrs_.begin(), info->pk_attrs_.end(), [&](uint32_t attr) {
+      const auto *column = dynamic_cast<const ColumnValueExpression *>(target_expressions_[attr].get());
+      return column == nullptr || column->GetTupleIdx() != 0 || column->GetColIdx() != attr;
+    });
+  }
+  return gs;
 }
 
 auto PhysicalUpdate::GetLocalSinkState(ExecutionContext & /*context*/) const -> std::unique_ptr<LocalSinkState> {
@@ -75,7 +87,7 @@ auto PhysicalUpdate::GetLocalSinkState(ExecutionContext & /*context*/) const -> 
   return ls;
 }
 
-auto PhysicalUpdate::Sink(ExecutionContext & /*context*/, DataChunk &input, GlobalSinkState & /*gstate*/,
+auto PhysicalUpdate::Sink(ExecutionContext & /*context*/, DataChunk &input, GlobalSinkState &gstate,
                           LocalSinkState &lstate) const -> SinkResultType {
   // The new values depend on the OLD row, so compute them now (while we have it) but DEEP-COPY them and
   // buffer the RIDs — the write itself waits for Combine, after the scan releases its page guards.
@@ -91,11 +103,13 @@ auto PhysicalUpdate::Sink(ExecutionContext & /*context*/, DataChunk &input, Glob
   batch.new_chunk_->Initialize(new_types_);
   computed.Copy(*batch.new_chunk_);  // deep copy: `computed` references transient input columns
 
-  // Keep an owned copy of the OLD row too (table columns + trailing RID), so Finalize can move each index
-  // key from its old value to its new one. Deep copy: `input` is a transient (possibly filtered) slice.
-  batch.old_chunk_ = std::make_unique<DataChunk>();
-  batch.old_chunk_->Initialize(input.GetTypes());
-  input.Copy(*batch.old_chunk_);
+  if (static_cast<UpdateGlobalSinkState &>(gstate).key_may_change_) {
+    // Keep an owned copy of the OLD row too (table columns + trailing RID), to tell which keys change.
+    // Deep copy: `input` is a transient (possibly filtered) slice.
+    batch.old_chunk_ = std::make_unique<DataChunk>();
+    batch.old_chunk_->Initialize(input.GetTypes());
+    input.Copy(*batch.old_chunk_);
+  }
 
   input.data_[rid_column_].Normalify(count);
   const auto *rd = FlatVector::GetData<int64_t>(input.data_[rid_column_]);
@@ -127,16 +141,16 @@ void PhysicalUpdate::Combine(ExecutionContext &context, GlobalSinkState &gstate,
   for (auto &batch : ls.batches_) {
     const idx_t n = batch.rids_.size();
     total += n;
-    batch.old_chunk_->Normalify();
     batch.new_chunk_->Normalify();
 
-    if (pk == nullptr) {
-      // No primary-key index (legacy table): a plain in-place update of every row.
+    if (batch.old_chunk_ == nullptr) {
+      // No key can change: a plain in-place update of every row.
       Vector rids = MakeRidVector(batch.rids_, n);
       MvccUpdate(&context.client_.txn_mgr_, context.client_.txn_, table_oid_, *heap, rids, *batch.new_chunk_);
       continue;
     }
 
+    batch.old_chunk_->Normalify();
     // Split the batch: rows whose PK is unchanged are updated in place now (parallel, no index change);
     // rows whose PK changed are deferred to Finalize, where the whole statement's moves are applied as a
     // tombstone-then-insert so any permutation across chunks/workers succeeds.

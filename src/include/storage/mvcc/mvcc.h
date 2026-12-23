@@ -51,12 +51,17 @@ auto MvccAppendRows(Transaction *txn, table_oid_t oid, TableHeap &heap, const Ta
                     std::span<const idx_t> picked) -> std::vector<RID>;
 
 /**
- * @brief The shared write path for a same-RID update (`is_delete=false`) or delete (`is_delete=true`),
- * running the 3-branch write-write conflict logic under one page write latch. Also used to *revive* a
- * tombstoned slot in place (write a new, undeleted version over a deleted base).
+ * @brief The shared write path for same-RID updates and deletes: `rids[i]` becomes row `picked[i]` of
+ * `new_rows` (row `i` when `picked` is empty), or a tombstone when `new_rows` is null.
+ *
+ * Takes one write latch per page. Each row runs the 3-branch write-write conflict logic; a conflict taints
+ * `txn` and throws, and the rows written before it are in the write set for the rollback. Rows are applied
+ * page by page, writes to the same RID in the order given. Also used to *revive* a tombstoned slot in place
+ * (write a new, undeleted version over a deleted base).
  */
-void ApplyMvccModify(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, TableHeap &heap, RID rid,
-                     bool is_delete, const_data_ptr_t new_row, uint16_t new_size);
+void MvccModify(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, TableHeap &heap,
+                std::span<const RID> rids, const TableHeap::ScatteredRows *new_rows,
+                std::span<const idx_t> picked = {});
 
 /**
  * @brief Update in place, same-RID, the `chunk.GetSize()` rows named by `rids` to `chunk`.
@@ -110,10 +115,14 @@ auto CollectVisibleVersion(TransactionManager *txn_mgr, Transaction *txn, TableH
 auto MvccFetch(TransactionManager *txn_mgr, Transaction *txn, TableHeap &heap, Vector &rids, idx_t count,
                DataChunk &out) -> idx_t;
 
-/** @brief Stamp the base tuple at `rid` with `commit_ts` (commit path; replaces the temp stamp). */
-void MvccStampCommit(TableHeap &heap, RID rid, timestamp_t commit_ts);
+/** @brief Stamp the base tuples at `rids` with `commit_ts` (commit path; replaces the temp stamp). */
+void MvccStampCommit(TableHeap &heap, std::span<const RID> rids, timestamp_t commit_ts);
 
-/** @brief Roll the base tuple at `rid` back to its pre-image / tombstone a fresh insert (abort path). */
-void MvccRollback(TransactionManager *txn_mgr, Transaction *txn, TableHeap &heap, RID rid);
+/**
+ * @brief Roll the base tuples at `rids` back to their pre-images / tombstone fresh inserts (abort path).
+ *
+ * No RID may be named twice: the second rollback would take the restored row for a fresh insert.
+ */
+void MvccRollback(TransactionManager *txn_mgr, Transaction *txn, TableHeap &heap, std::span<const RID> rids);
 
 }  // namespace bumblebee

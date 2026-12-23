@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include <atomic>
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -400,6 +401,102 @@ TEST(MvccWriteTest, BatchInsertUpdateDelete) {
 
   // The original snapshot still sees all three unmodified.
   EXPECT_EQ(f.ScanAll(r1).size(), 3U);
+}
+
+/** The rows of `txn`'s snapshot, sorted by id. */
+static auto SortedRows(MvccFixture &f, Transaction *txn) -> std::vector<std::pair<int32_t, std::string>> {
+  std::vector<std::pair<int32_t, std::string>> rows;
+  for (auto &row : f.ScanAll(txn)) {
+    rows.emplace_back(row.first, row.second);
+  }
+  std::sort(rows.begin(), rows.end());
+  return rows;
+}
+
+// Batches are applied a page at a time whatever order their rows come in, and a row written several
+// times by one transaction is recorded once: a second rollback of it would delete the restored row.
+TEST(MvccWriteTest, ScatteredAndRepeatedRowsCommitAndRollBack) {
+  MvccFixture f;
+  constexpr int kRows = 600;
+  std::vector<std::pair<int32_t, std::string>> original;
+  for (int i = 0; i < kRows; i++) {
+    original.emplace_back(i, std::string(40, static_cast<char>('a' + i % 26)));
+  }
+  auto *t0 = f.tm.Begin();
+  const auto rids = f.InsertBatch(t0, original);
+  ASSERT_TRUE(f.tm.Commit(t0));
+  ASSERT_GT(rids.back().GetPageId(), rids.front().GetPageId()) << "the rows must span pages";
+
+  // Rows 0, 7, 14, ... mod 600, so nearly every row is on another page than the one before it; then
+  // row 0 twice more in the same batch.
+  std::vector<RID> picked;
+  std::vector<std::pair<int32_t, std::string>> values;
+  auto expected = original;
+  for (int i = 0; i < 300; i++) {
+    const int row = (i * 157) % kRows;
+    picked.push_back(rids[row]);
+    values.emplace_back(row, "first " + std::to_string(row));
+    expected[row] = values.back();
+  }
+  for (const auto *value : {"second", "third"}) {
+    picked.push_back(rids[0]);
+    values.emplace_back(0, value);
+  }
+  expected[0] = {0, "third"};
+
+  for (const bool commit : {false, true}) {
+    auto *reader = f.tm.Begin();
+    auto *writer = f.tm.Begin();
+    f.UpdateBatch(writer, picked, values);
+    f.UpdateBatch(writer, {rids[1], rids[599]}, {{1, "x"}, {599, "y"}});
+    f.UpdateBatch(writer, {rids[1], rids[599]}, {original[1], original[599]});
+    f.DeleteBatch(writer, {rids[599], rids[2], rids[599]});
+    EXPECT_EQ(writer->GetWriteSets().at(f.Oid()).size(),
+              300U + (expected[1] == original[1]) + (expected[2] == original[2]) + (expected[599] == original[599]));
+
+    auto after = expected;
+    after[1] = original[1];
+    after.erase(after.begin() + 599);
+    after.erase(after.begin() + 2);
+    EXPECT_EQ(SortedRows(f, writer), after);
+    EXPECT_EQ(SortedRows(f, reader), original);
+    if (commit) {
+      ASSERT_TRUE(f.tm.Commit(writer));
+    } else {
+      f.tm.Abort(writer);
+    }
+    EXPECT_EQ(SortedRows(f, f.tm.Begin()), commit ? after : original);
+    EXPECT_EQ(SortedRows(f, reader), original) << "the older snapshot is unaffected";
+    f.tm.Abort(reader);
+  }
+}
+
+// A conflict part-way through a batch: the rows and pages written before it are rolled back, and the
+// other transaction's row is left alone.
+TEST(MvccWriteTest, ConflictInTheMiddleOfABatchRollsBack) {
+  MvccFixture f;
+  std::vector<std::pair<int32_t, std::string>> original;
+  for (int i = 0; i < 600; i++) {
+    original.emplace_back(i, std::string(40, 'o'));
+  }
+  auto *t0 = f.tm.Begin();
+  const auto rids = f.InsertBatch(t0, original);
+  ASSERT_TRUE(f.tm.Commit(t0));
+
+  auto *loser = f.tm.Begin();
+  auto *winner = f.tm.Begin();
+  f.Update(winner, rids[450], 450, "winner");
+  auto values = original;
+  for (auto &value : values) {
+    value.second = "loser";
+  }
+  EXPECT_THROW(f.UpdateBatch(loser, rids, values), ConflictException);
+  EXPECT_THROW(f.DeleteBatch(loser, {rids[450]}), Exception);
+  f.tm.Abort(loser);
+  ASSERT_TRUE(f.tm.Commit(winner));
+
+  original[450].second = "winner";
+  EXPECT_EQ(SortedRows(f, f.tm.Begin()), original);
 }
 
 // A version chain several updates deep: a reader pinned at each historical snapshot must reconstruct
