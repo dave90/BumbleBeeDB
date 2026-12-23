@@ -62,8 +62,8 @@ class BPlusTreeIndex : public Index {
     return tree_->Insert(index_key, rid);
   }
 
-  [[nodiscard]] auto InsertEntries(const IndexKeys &keys, std::span<const idx_t> rows,
-                                   std::span<const RID> rids) -> bool override {
+  [[nodiscard]] auto InsertEntries(const IndexKeys &keys, std::span<const idx_t> rows, std::span<const RID> rids)
+      -> bool override {
     std::vector<std::pair<KeyType, RID>> entries(rows.size());
     for (idx_t i = 0; i < entries.size(); i++) {
       entries[i].first.SetFromKey(keys.At(rows[i]), keys.width_);
