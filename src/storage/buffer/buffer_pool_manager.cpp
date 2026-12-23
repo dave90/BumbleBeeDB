@@ -13,7 +13,7 @@
 #include "storage/buffer/buffer_pool_manager.h"
 
 #include <cstdio>
-#include <future>  // NOLINT
+#include <cstring>
 #include <memory>
 #include <mutex>  // NOLINT
 #include <optional>
@@ -73,12 +73,8 @@ BufferPoolManager::BufferPoolManager(size_t num_frames, DiskManager *disk_manage
       next_page_id_(initial_next_page_id),
       replacer_(std::make_unique<ArcReplacer>(num_frames)),
       disk_scheduler_(std::make_unique<DiskScheduler>(disk_manager)) {
+  // Room for the pointers only: the frames themselves are created as pages need them (TakeFrameLocked).
   frames_.reserve(num_frames);
-  page_table_.reserve(num_frames);
-  for (size_t i = 0; i < num_frames; i++) {
-    frames_.push_back(std::make_shared<FrameHeader>(static_cast<frame_id_t>(i)));
-    free_frames_.push_back(static_cast<frame_id_t>(i));
-  }
 }
 
 BufferPoolManager::~BufferPoolManager() = default;
@@ -86,15 +82,34 @@ BufferPoolManager::~BufferPoolManager() = default;
 auto BufferPoolManager::Size() const -> size_t { return num_frames_; }
 
 auto BufferPoolManager::NewPage() -> page_id_t {
+  page_id_t page_id = INVALID_PAGE_ID;
   {
     std::lock_guard lk(alloc_latch_);
     if (!free_pages_.empty()) {
-      auto id = free_pages_.back();  // reuse a reclaimed id (positional layout refills its slot)
+      page_id = free_pages_.back();  // reuse a reclaimed id (positional layout refills its slot)
       free_pages_.pop_back();
-      return id;
     }
   }
-  return next_page_id_.fetch_add(1);
+  if (page_id == INVALID_PAGE_ID) {
+    page_id = next_page_id_.fetch_add(1);
+  }
+  std::lock_guard lk(latch_);
+  fresh_pages_.insert(page_id);
+  return page_id;
+}
+
+auto BufferPoolManager::TakeFrameLocked() -> std::optional<frame_id_t> {
+  if (!free_frames_.empty()) {
+    auto frame_id = free_frames_.back();
+    free_frames_.pop_back();
+    return frame_id;
+  }
+  if (frames_.size() < num_frames_) {
+    auto frame_id = static_cast<frame_id_t>(frames_.size());
+    frames_.push_back(std::make_shared<FrameHeader>(frame_id));
+    return frame_id;
+  }
+  return std::nullopt;
 }
 
 auto BufferPoolManager::GetFreePages() -> std::vector<page_id_t> {
@@ -111,7 +126,9 @@ auto BufferPoolManager::DeletePage(page_id_t page_id) -> bool {
   {
     std::lock_guard lk(latch_);
     auto it = page_table_.find(page_id);
-    if (it != page_table_.end()) {
+    if (it == page_table_.end()) {
+      fresh_pages_.erase(page_id);  // allocated but never used
+    } else {
       auto frame_id = it->second;
       BUMBLEBEE_ASSERT(frame_id < static_cast<frame_id_t>(frames_.size()), "Frame out of index");
       auto frame = frames_[frame_id];
@@ -164,10 +181,7 @@ auto BufferPoolManager::EvictOneLocked(std::unique_lock<std::mutex> &lk) -> bool
   lk.unlock();
 
   frame->rwlatch_.lock();  // exclusive; the victim is unpinned so no guard contends here
-  DiskRequest request{true, frame->data_.get(), page_id, disk_scheduler_->CreatePromise()};
-  auto future = request.callback_.get_future();
-  disk_scheduler_->Schedule(request);
-  bool ok = future.get();
+  bool ok = disk_scheduler_->WritePage(page_id, frame->data_.get());
   frame->rwlatch_.unlock();
 
   lk.lock();
@@ -190,6 +204,7 @@ auto BufferPoolManager::CheckedPage(page_id_t page_id, AccessType access_type) -
   while (true) {
     std::shared_ptr<FrameHeader> frame;
     bool needs_read = false;
+    bool is_fresh = false;
     {
       std::unique_lock<std::mutex> lk(latch_);
       // A loading page is already mapped to its reserved frame, but its bytes are not readable yet.
@@ -201,20 +216,21 @@ auto BufferPoolManager::CheckedPage(page_id_t page_id, AccessType access_type) -
       if (it != page_table_.end()) {
         frame = frames_[it->second];
       } else {
-        if (free_frames_.empty()) {
+        auto taken = TakeFrameLocked();
+        if (!taken.has_value()) {
           if (!EvictOneLocked(lk)) {
             return nullptr;  // out of memory
           }
           continue;  // EvictOneLocked may have dropped the lock — restart and re-check the page table
         }
 
-        auto frame_id = free_frames_.back();
-        free_frames_.pop_back();
+        auto frame_id = *taken;
         frame = frames_[frame_id];
         frame->EnsureData();  // the one point a frame goes from unused to holding a page
         page_table_[page_id] = frame_id;
         frame->page_id_ = page_id;
         loading_.insert(page_id);
+        is_fresh = fresh_pages_.erase(page_id) != 0;
         needs_read = true;
       }
       frame->pin_count_.fetch_add(1);
@@ -229,10 +245,12 @@ auto BufferPoolManager::CheckedPage(page_id_t page_id, AccessType access_type) -
       // Taking a frame latch under the pool mutex here would create the reverse edge and a potential
       // deadlock (reported by ThreadSanitizer as a lock-order inversion).
       frame->rwlatch_.lock();
-      DiskRequest request{false, frame->data_.get(), page_id, disk_scheduler_->CreatePromise()};
-      auto future = request.callback_.get_future();
-      disk_scheduler_->Schedule(request);
-      future.get();
+      if (is_fresh) {
+        // Never written since it was allocated: it is all zeros by definition, so do not ask the disk.
+        std::memset(frame->data_.get(), 0, PAGE_SIZE);
+      } else {
+        disk_scheduler_->ReadPage(page_id, frame->data_.get());
+      }
       frame->rwlatch_.unlock();
 
       {
@@ -321,10 +339,7 @@ auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool {
 
   frame->rwlatch_.lock();
   if (frame->is_dirty_) {
-    DiskRequest request{true, frame->data_.get(), frame->page_id_.value(), disk_scheduler_->CreatePromise()};
-    auto future = request.callback_.get_future();
-    disk_scheduler_->Schedule(request);
-    future.get();
+    disk_scheduler_->WritePage(frame->page_id_.value(), frame->data_.get());
     frame->is_dirty_ = false;
   }
   frame->rwlatch_.unlock();

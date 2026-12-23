@@ -12,21 +12,15 @@
 
 #include "storage/disk/disk_scheduler.h"
 
+#include <algorithm>
 #include <optional>
 #include <utility>
 #include <vector>
 
 namespace bumblebee {
 
-DiskScheduler::DiskScheduler(DiskManager *disk_manager, size_t num_workers) : disk_manager_(disk_manager) {
-  if (num_workers == 0) {
-    num_workers = 1;
-  }
-  workers_.reserve(num_workers);
-  for (size_t i = 0; i < num_workers; i++) {
-    workers_.emplace_back([&] { StartWorkerThread(); });
-  }
-}
+DiskScheduler::DiskScheduler(DiskManager *disk_manager, size_t num_workers)
+    : disk_manager_(disk_manager), num_workers_(std::max<size_t>(num_workers, 1)) {}
 
 DiskScheduler::~DiskScheduler() {
   // Signal every worker to stop (one sentinel each), then wait for them all.
@@ -38,13 +32,26 @@ DiskScheduler::~DiskScheduler() {
   }
 }
 
+void DiskScheduler::EnsureWorkers() {
+  std::call_once(workers_started_, [this] {
+    workers_.reserve(num_workers_);
+    for (size_t i = 0; i < num_workers_; i++) {
+      workers_.emplace_back([this] { StartWorkerThread(); });
+    }
+  });
+}
+
 void DiskScheduler::Schedule(std::vector<DiskRequest> &requests) {
+  EnsureWorkers();
   for (auto &request : requests) {
     request_queue_.Put(std::move(request));
   }
 }
 
-void DiskScheduler::Schedule(DiskRequest &request) { request_queue_.Put(std::move(request)); }
+void DiskScheduler::Schedule(DiskRequest &request) {
+  EnsureWorkers();
+  request_queue_.Put(std::move(request));
+}
 
 void DiskScheduler::StartWorkerThread() {
   while (true) {
