@@ -17,6 +17,7 @@
 #include <mutex>  // NOLINT
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "catalog/schema.h"
@@ -176,14 +177,15 @@ class Catalog {
    */
   auto LoadTable(table_oid_t oid, const std::string &table_name, const Schema &schema, page_id_t first_page_id,
                  page_id_t last_page_id, StorageFormat format, const std::vector<uint32_t> &pk_attrs = {},
-                 bool auto_id = false, int64_t next_id = 0, const std::string &location = "")
-      -> std::shared_ptr<TableInfo> {
+                 bool auto_id = false, int64_t next_id = 0, const std::string &location = "",
+                 HeapDirectory directory = {}) -> std::shared_ptr<TableInfo> {
     std::lock_guard lk(latch_);
     std::unique_ptr<TableStorage> storage;
     switch (format) {
       case StorageFormat::ROW:
         if (bpm_ != nullptr) {
-          storage = std::make_unique<TableHeap>(bpm_, std::make_shared<Schema>(schema), first_page_id, last_page_id);
+          storage = std::make_unique<TableHeap>(bpm_, std::make_shared<Schema>(schema), first_page_id, last_page_id,
+                                                std::move(directory));
         }
         break;
       case StorageFormat::PARQUET:

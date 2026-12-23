@@ -35,6 +35,16 @@ class ByteWriter {
   void PutI32(int32_t v) { PutRaw(&v, sizeof(v)); }
   void PutU64(uint64_t v) { PutRaw(&v, sizeof(v)); }
   void PutI64(int64_t v) { PutRaw(&v, sizeof(v)); }
+  /** @brief Encode `v` in 7-bit groups, low group first: one byte below 128, at most ten. */
+  void PutVarU64(uint64_t v) {
+    while (v >= 0x80) {
+      PutU8(static_cast<uint8_t>(v | 0x80));
+      v >>= 7;
+    }
+    PutU8(static_cast<uint8_t>(v));
+  }
+  /** @brief Encode a signed value so that small magnitudes of either sign stay short (zigzag). */
+  void PutVarI64(int64_t v) { PutVarU64((static_cast<uint64_t>(v) << 1) ^ static_cast<uint64_t>(v >> 63)); }
   void PutString(const std::string &s) {
     PutU32(static_cast<uint32_t>(s.size()));
     PutRaw(s.data(), s.size());
@@ -68,6 +78,21 @@ class ByteReader {
   auto GetI32() -> int32_t { return GetRaw<int32_t>(); }
   auto GetU64() -> uint64_t { return GetRaw<uint64_t>(); }
   auto GetI64() -> int64_t { return GetRaw<int64_t>(); }
+  auto GetVarU64() -> uint64_t {
+    uint64_t v = 0;
+    for (int shift = 0; shift < 64; shift += 7) {
+      const auto byte = GetU8();
+      v |= static_cast<uint64_t>(byte & 0x7F) << shift;
+      if ((byte & 0x80) == 0) {
+        return v;
+      }
+    }
+    throw Exception("ByteReader: malformed variable-length integer (corrupt record)");
+  }
+  auto GetVarI64() -> int64_t {
+    const auto v = GetVarU64();
+    return static_cast<int64_t>(v >> 1) ^ -static_cast<int64_t>(v & 1);
+  }
   auto GetString() -> std::string {
     auto len = GetU32();
     Need(len);

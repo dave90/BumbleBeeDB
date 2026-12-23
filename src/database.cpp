@@ -27,6 +27,41 @@
 
 namespace bumblebee {
 
+/**
+ * @brief Save a heap's page list as the distance from each page to the one before.
+ *
+ * Pages of a table are mostly allocated in ascending runs, so a page costs about one byte.
+ */
+static void SerializeHeapDirectory(ByteWriter &w, const HeapDirectory &directory) {
+  w.PutVarU64(directory.row_count_);
+  w.PutVarU64(directory.pages_.size());
+  int64_t previous = 0;
+  for (const auto page_id : directory.pages_) {
+    w.PutVarI64(page_id - previous);
+    previous = page_id;
+  }
+}
+
+/** @brief Decode a page list, rejecting ids the allocator (`next_page_id`) never handed out. */
+static auto DeserializeHeapDirectory(ByteReader &r, page_id_t next_page_id) -> HeapDirectory {
+  HeapDirectory directory;
+  directory.row_count_ = r.GetVarU64();
+  const auto count = r.GetVarU64();
+  if (count > r.Remaining()) {  // a page takes at least a byte
+    throw Exception("corrupt catalog: a table's page list is longer than the record");
+  }
+  directory.pages_.reserve(count);
+  int64_t page_id = 0;
+  for (uint64_t i = 0; i < count; i++) {
+    page_id += r.GetVarI64();
+    if (page_id <= 0 || page_id >= next_page_id) {
+      throw Exception("corrupt catalog: a table's page list names a page that was never allocated");
+    }
+    directory.pages_.push_back(static_cast<page_id_t>(page_id));
+  }
+  return directory;
+}
+
 Database::Database(const std::filesystem::path &db_file, size_t num_frames, duration_t txn_timeout)
     : num_frames_(num_frames) {
   dm_ = std::make_unique<SingleFileDiskManager>(db_file);
@@ -123,7 +158,7 @@ void Database::WriteCatalogChain(const std::vector<char> &record) {
 
 void Database::LoadCatalog(ByteReader &r) {
   auto version = r.GetU32();
-  if (version != kVersion) {
+  if (version < kMinVersion || version > kVersion) {
     throw Exception("unsupported catalog format version");
   }
   auto next_page_id = r.GetI32();
@@ -162,8 +197,13 @@ void Database::LoadCatalog(ByteReader &r) {
     auto next_id = r.GetI64();
     // v4: the external table's folder (empty for row-format tables).
     auto location = r.GetString();
-    catalog_->LoadTable(oid, name, schema, first_page_id, last_page_id, format, pk_attrs, auto_id, next_id,
-                        location);
+    // v5: a row-format table's page list. Without it the heap walks its page chain.
+    HeapDirectory directory;
+    if (version >= 5 && format == StorageFormat::ROW) {
+      directory = DeserializeHeapDirectory(r, next_page_id);
+    }
+    catalog_->LoadTable(oid, name, schema, first_page_id, last_page_id, format, pk_attrs, auto_id, next_id, location,
+                        std::move(directory));
   }
 
   auto index_count = r.GetU32();
@@ -250,6 +290,10 @@ void Database::SerializeCatalog(ByteWriter &w) {
     // v4: the external table's folder (empty for row-format tables).
     const auto *parquet = format == StorageFormat::PARQUET ? static_cast<ParquetTable *>(t->storage_.get()) : nullptr;
     w.PutString(parquet != nullptr ? parquet->GetPath() : "");
+    // v5: the page list, so the next open does not read the table to rebuild it.
+    if (format == StorageFormat::ROW) {
+      SerializeHeapDirectory(w, static_cast<TableHeap *>(t->storage_.get())->GetDirectory());
+    }
   }
 
   auto indexes = catalog_->GetIndexes();

@@ -1,0 +1,87 @@
+# The catalog saves each heap table's page list and row count, so a reopen reads no table page.
+# Two tables growing in turn get interleaved, many-page lists; each must scan completely after a
+# reopen, keep growing from its last page, and give its pages back when it is dropped.
+# require: durable
+
+statement ok
+CREATE TABLE a(k INT, s VARCHAR);
+
+statement ok
+CREATE TABLE b(k INT, s VARCHAR);
+
+statement ok
+INSERT INTO a VALUES (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), (2, 'aa'), (3, 'aaa'), (4, 'aaaa');
+
+statement ok
+INSERT INTO b SELECT k, s FROM a;
+
+statement ok
+INSERT INTO a SELECT x.k, y.s FROM a x, a y, a z, b w;
+
+statement ok
+INSERT INTO b SELECT x.k, y.s FROM a x, b y;
+
+statement ok
+INSERT INTO a SELECT k, s FROM b;
+
+statement ok
+INSERT INTO b SELECT k, s FROM a;
+
+query
+SELECT COUNT(*), SUM(k) FROM a;
+----
+1304 3260
+
+query
+SELECT COUNT(*), SUM(k) FROM b;
+----
+2348 5870
+
+# restart
+
+query
+SELECT COUNT(*), SUM(k) FROM a;
+----
+1304 3260
+
+query
+SELECT COUNT(*), SUM(k) FROM b;
+----
+2348 5870
+
+query
+SELECT COUNT(*) FROM a, b WHERE a._id = b._id;
+----
+1304
+
+statement ok
+INSERT INTO a SELECT k, s FROM a;
+
+statement ok
+DROP TABLE b;
+
+# restart
+
+query
+SELECT COUNT(*), SUM(k), COUNT(DISTINCT _id) FROM a;
+----
+2608 6520 2608
+
+# b's pages are free again: a new table reuses them without touching a's.
+statement ok
+CREATE TABLE c(k INT, s VARCHAR);
+
+statement ok
+INSERT INTO c SELECT k, s FROM a;
+
+# restart
+
+query
+SELECT COUNT(*), SUM(k) FROM a;
+----
+2608 6520
+
+query
+SELECT COUNT(*), SUM(k) FROM c;
+----
+2608 6520

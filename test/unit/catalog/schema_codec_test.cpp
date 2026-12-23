@@ -57,6 +57,29 @@ TEST(SchemaCodecTest, RoundTripsAllColumnTypes) {
   EXPECT_EQ(restored.GetColumn(4).GetType().GetDecimalData().scale_, 3);
 }
 
+TEST(SchemaCodecTest, VariableLengthIntegersRoundTrip) {
+  const std::vector<int64_t> values{0, 1, -1, 63, -64, 64, 300, -300, INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN};
+  ByteWriter w;
+  for (const auto v : values) {
+    w.PutVarI64(v);
+    w.PutVarU64(static_cast<uint64_t>(v));
+  }
+  ByteReader r(w.Data().data(), w.Size());
+  for (const auto v : values) {
+    EXPECT_EQ(r.GetVarI64(), v);
+    EXPECT_EQ(r.GetVarU64(), static_cast<uint64_t>(v));
+  }
+  EXPECT_EQ(r.Remaining(), 0U);
+
+  ByteWriter small;
+  small.PutVarI64(1);
+  EXPECT_EQ(small.Size(), 1U) << "the step to the next page takes one byte";
+
+  const std::string endless(11, '\xff');
+  ByteReader bad(endless.data(), endless.size());
+  EXPECT_THROW(bad.GetVarU64(), Exception);
+}
+
 // A truncated record is rejected rather than read past the end of the buffer.
 TEST(SchemaCodecTest, TruncatedRecordThrows) {
   Schema s{std::vector<Column>{Column("k", LogicalType(LogicalTypeId::BIGINT))}};
