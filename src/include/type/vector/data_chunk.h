@@ -97,6 +97,14 @@ class DataChunk {
   /** @brief Create one owned, allocated Vector per type. */
   void Initialize(const std::vector<LogicalType> &types);
 
+  /**
+   * @brief Create one owned Vector per type with room for `capacity` rows only.
+   *
+   * For a chunk that is filled once with a known number of rows, such as a buffered copy: a full
+   * vector per column costs more than the few rows it would hold.
+   */
+  void Initialize(const std::vector<LogicalType> &types, idx_t capacity);
+
   /** @brief Allocate only the columns named by `cols_to_initialize`; the rest stay empty. */
   void Initialize(const std::vector<LogicalType> &types, const std::unordered_set<idx_t> &cols_to_initialize);
 

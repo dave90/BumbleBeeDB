@@ -91,8 +91,11 @@ auto InsertTableChunk(Catalog &catalog, TransactionManager *txn_mgr, Transaction
     for (const auto &column : table.schema_.GetColumns()) {
       types.push_back(column.GetType());
     }
-    widened.Initialize(types);
-    VectorOperations::GenerateSequence(widened.data_[0], count, start, /*increment=*/1);
+    // Only the ids need memory of their own; the other columns reference the caller's.
+    widened.InitializeEmpty(types);
+    Vector ids(types[0], count);
+    VectorOperations::GenerateSequence(ids, count, start, /*increment=*/1);
+    widened.data_[0].Reference(ids);
     for (idx_t column = 0; column < chunk.ColumnCount(); column++) {
       widened.data_[column + 1].Reference(chunk.data_[column]);
     }

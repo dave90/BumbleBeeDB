@@ -16,7 +16,6 @@
 #include <cerrno>
 #include <cstring>
 #include <exception>
-#include <thread>  // NOLINT
 #include <unordered_set>
 #include <utility>
 
@@ -28,6 +27,7 @@
 
 #include "common/exception.h"
 #include "fmt/format.h"
+#include "main/client_context.h"
 #include "main/connection.h"
 
 namespace bumblebee {
@@ -126,9 +126,7 @@ auto DatabaseInstance::ResolveWorkerCapacity(idx_t configured) -> idx_t {
   if (configured > 0) {
     return std::clamp<idx_t>(configured, 1, MAX_THREADS);
   }
-  const auto hardware = std::thread::hardware_concurrency();
-  const auto detected = hardware == 0 ? DEFAULT_THREAD_COUNT : static_cast<idx_t>(hardware);
-  return std::clamp<idx_t>(detected, 1, MAX_THREADS);
+  return DetectedThreadCount();
 }
 
 DatabaseInstance::DatabaseInstance(DatabaseConfig config)

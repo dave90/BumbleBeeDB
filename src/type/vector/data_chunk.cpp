@@ -118,6 +118,16 @@ void DataChunk::Initialize(const std::vector<LogicalType> &types) {
   CacheBuffers();
 }
 
+void DataChunk::Initialize(const std::vector<LogicalType> &types, idx_t capacity) {
+  BUMBLEBEE_ASSERT(data_.empty(), "DataChunk::Initialize: the chunk already has columns");
+  capacity_ = std::max<idx_t>(capacity, 1);
+  data_.reserve(types.size());
+  for (const auto &type : types) {
+    data_.emplace_back(type, capacity_);
+  }
+  // No CacheBuffers(): Reset() makes a chunk of the standard capacity again, which these buffers are not.
+}
+
 void DataChunk::Initialize(const std::vector<LogicalType> &types, const std::unordered_set<idx_t> &cols_to_initialize) {
   BUMBLEBEE_ASSERT(data_.empty(), "DataChunk::Initialize: the chunk already has columns");
   capacity_ = STANDARD_VECTOR_SIZE;

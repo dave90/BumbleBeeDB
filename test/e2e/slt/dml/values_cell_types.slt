@@ -1,0 +1,31 @@
+# A literal cell of VALUES is written straight into its column, any other cell is evaluated first. Both
+# are cast to the column's common type.
+
+statement ok
+CREATE TABLE t(a BIGINT, c VARCHAR, d DATE);
+
+statement ok
+INSERT INTO t VALUES
+  (1, 'x', CAST('2024-01-01' AS DATE)),
+  (2 + 3, upper('y'), CAST('2024-02-02' AS DATE)),
+  (NULL, NULL, NULL),
+  (3000000000, '', CAST('2024-03-03' AS DATE)),
+  (CAST('9' AS BIGINT), 'a longer string than the inlined eleven bytes', NULL);
+
+query
+SELECT a, c, d FROM t ORDER BY a;
+----
+1 'x' 2024-01-01
+5 'Y' 2024-02-02
+9 'a longer string than the inlined eleven bytes' NULL
+3000000000 '' 2024-03-03
+NULL NULL NULL
+
+# Without a target table the columns take the widest type of their cells.
+query
+SELECT * FROM (VALUES (1, NULL), (2.5, 'b'), (NULL, 'c'), (1 + 1, lower('D'))) v(x, y);
+----
+1 NULL
+2.5 'b'
+NULL 'c'
+2 'd'

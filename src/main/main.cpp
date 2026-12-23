@@ -10,6 +10,9 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <poll.h>
+#include <unistd.h>
+
 #include <cerrno>
 #include <chrono>  // NOLINT
 #include <cstdlib>
@@ -47,7 +50,7 @@ static auto RunStatement(bumblebee::BumbleBeeInstance &instance, const std::stri
       bumblebee::SimpleStreamWriter writer(std::cout, /*disable_header=*/true, /*separator=*/" ",
                                            /*max_display_rows=*/0);
       instance.ExecuteSql(sql, writer);
-      std::cout << kStatusMarker << "ok" << std::endl;
+      std::cout << kStatusMarker << "ok\n";
     } else {
       bumblebee::SimpleStreamWriter writer(std::cout, /*disable_header=*/false, /*separator=*/"\t", max_rows);
       instance.ExecuteSql(sql, writer);
@@ -55,7 +58,7 @@ static auto RunStatement(bumblebee::BumbleBeeInstance &instance, const std::stri
     return true;
   } catch (const bumblebee::Exception &e) {
     if (test_protocol) {
-      std::cout << kStatusMarker << "err " << e.what() << std::endl;
+      std::cout << kStatusMarker << "err " << e.what() << '\n';
     } else {
       std::cerr << e.what() << std::endl;
     }
@@ -173,10 +176,15 @@ static auto MakeInstance(const ShellOptions &opts) -> std::unique_ptr<bumblebee:
 /**
  * @brief Load the persistent line-edit history, returning the file it should be saved back to.
  *
- * Best-effort: a read-only or absent HOME just means the session gets no saved history.
+ * Best-effort: a read-only or absent HOME just means the session gets no saved history. A script piped
+ * into the shell gets none either: its lines would push out what was typed, and the file is rewritten for
+ * every line.
  */
 static auto LoadHistory() -> std::string {
   std::string history_path;
+  if (isatty(STDIN_FILENO) == 0) {
+    return history_path;
+  }
   if (const char *home = std::getenv("HOME"); home != nullptr) {
     history_path = std::string(home) + "/.bumblebee_history";
     linenoiseHistoryLoad(history_path.c_str());
@@ -185,12 +193,29 @@ static auto LoadHistory() -> std::string {
   return history_path;
 }
 
+/**
+ * @brief Whether the next line can be read without waiting for someone to write it.
+ *
+ * True for a script on stdin. A terminal, or a program that waits for the last statement's output before
+ * it sends the next one, must get that output first.
+ */
+static auto InputIsWaiting() -> bool {
+  if (isatty(STDIN_FILENO) != 0) {
+    return false;
+  }
+  pollfd input{STDIN_FILENO, POLLIN, 0};
+  return poll(&input, 1, /*timeout=*/0) > 0;
+}
+
 /** @brief The line loop itself, shared by the interactive and `--test-protocol` shells. */
 static void RunReplLoop(bumblebee::BumbleBeeInstance &instance, const ShellOptions &opts,
                         const std::string &history_path) {
   std::string query;
   while (true) {
     const char *prompt = query.empty() ? "bumblebee> " : "        ... ";
+    if (!InputIsWaiting()) {
+      std::cout.flush();  // once per exchange rather than per line: each flush is a system call
+    }
     char *raw = linenoise(prompt);
     if (raw == nullptr) {
       // linenoise returns null on Ctrl-C (errno EAGAIN) — cancel the in-progress statement — and on
@@ -206,11 +231,9 @@ static void RunReplLoop(bumblebee::BumbleBeeInstance &instance, const ShellOptio
     linenoiseFree(raw);
 
     // Record each entered line so the up/down arrows recall it; persist so history survives a restart.
-    if (!line.empty()) {
+    if (!line.empty() && !history_path.empty()) {
       linenoiseHistoryAdd(line.c_str());
-      if (!history_path.empty()) {
-        linenoiseHistorySave(history_path.c_str());
-      }
+      linenoiseHistorySave(history_path.c_str());
     }
 
     // `\echo <text>` echoes its argument verbatim to stdout, bypassing the engine. The e2e harness
@@ -218,7 +241,7 @@ static void RunReplLoop(bumblebee::BumbleBeeInstance &instance, const ShellOptio
     // so it can frame a record's results without knowing how many status lines precede them.
     static const std::string kEcho = "\\echo ";
     if (query.empty() && line.rfind(kEcho, 0) == 0) {
-      std::cout << line.substr(kEcho.size()) << std::endl;
+      std::cout << line.substr(kEcho.size()) << '\n';
       continue;
     }
 

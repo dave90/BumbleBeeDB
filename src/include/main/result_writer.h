@@ -88,16 +88,16 @@ class SimpleStreamWriter : public ResultWriter {
   void BeginHeader() override {}
   void EndHeader() override {
     if (!disable_header_) {
-      stream_ << std::endl;
+      stream_ << '\n';
     }
   }
   void BeginRow() override {}
-  void EndRow() override { stream_ << std::endl; }
+  void EndRow() override { stream_ << '\n'; }
   void BeginTable(bool simplified_output) override {}
   void EndTable() override {}
   auto MaxDisplayRows() const -> idx_t override { return max_display_rows_; }
   void WriteTruncationNotice(idx_t shown, idx_t total) override {
-    stream_ << "-- showing first " << shown << " of " << total << " rows (--max-rows 0 to show all) --" << std::endl;
+    stream_ << "-- showing first " << shown << " of " << total << " rows (--max-rows 0 to show all) --" << '\n';
   }
 
   bool disable_header_;

@@ -25,6 +25,20 @@ namespace bumblebee {
 
 class BufferPoolManager;
 
+/**
+ * @return The machine's core count, clamped into `[1, MAX_THREADS]`.
+ *
+ * Asked for once per process: a context is made for every statement, and on Linux the answer comes from
+ * reading a file.
+ */
+inline auto DetectedThreadCount() -> idx_t {
+  static const idx_t kCount = [] {
+    const unsigned hardware = std::thread::hardware_concurrency();
+    return std::clamp<idx_t>(hardware == 0 ? DEFAULT_THREAD_COUNT : hardware, 1, MAX_THREADS);
+  }();
+  return kCount;
+}
+
 /** @brief Per-session, per-query knobs. Read once, at scheduling time, on the client thread. */
 struct ClientConfig {
   /** The upper bound on worker threads a query may use (clamped into `[1, MAX_THREADS]`). */
@@ -58,9 +72,7 @@ class ClientContext {
  public:
   ClientContext(Catalog &catalog, TransactionManager &txn_mgr, BufferPoolManager *bpm = nullptr)
       : catalog_(catalog), txn_mgr_(txn_mgr), bpm_(bpm) {
-    const unsigned hw = std::thread::hardware_concurrency();
-    const idx_t detected = hw == 0 ? DEFAULT_THREAD_COUNT : static_cast<idx_t>(hw);
-    config_.max_threads_ = std::clamp<idx_t>(detected, 1, MAX_THREADS);
+    config_.max_threads_ = DetectedThreadCount();
     mem_.SetBudget(config_.max_memory_);
   }
 

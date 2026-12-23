@@ -61,7 +61,7 @@ auto PhysicalInsert::Sink(ExecutionContext & /*context*/, DataChunk &input, Glob
   // same deferral Update and Delete use).
   auto &ls = static_cast<InsertLocalSinkState &>(lstate);
   auto chunk = std::make_unique<DataChunk>();
-  chunk->Initialize(input.GetTypes());
+  chunk->Initialize(input.GetTypes(), input.GetSize());
   input.Copy(*chunk);
   ls.batches_.push_back(std::move(chunk));
   return SinkResultType::NEED_MORE_INPUT;
