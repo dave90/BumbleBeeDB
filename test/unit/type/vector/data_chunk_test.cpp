@@ -649,4 +649,31 @@ TEST(DataChunkResetTests, ResetDoesNotReuseASharedBuffer) {
   EXPECT_EQ(chunk.data_[0].GetData(), replacement);
 }
 
+// A chunk made for a known number of rows holds exactly those; Reset makes it an ordinary chunk again.
+TEST(DataChunkTest, InitializeWithACapacity) {
+  const std::vector<LogicalType> types{LogicalType(LogicalTypeId::INTEGER), LogicalType(LogicalTypeId::STRING)};
+  DataChunk source;
+  source.Initialize(types);
+  for (idx_t i = 0; i < 3; i++) {
+    source.SetValue(0, i, Value(static_cast<int32_t>(i)));
+    source.SetValue(1, i, Value("a string too long to be inlined"));
+  }
+  source.SetCardinality(3);
+
+  DataChunk small;
+  small.Initialize(types, source.GetSize());
+  EXPECT_EQ(small.GetCapacity(), 3U);
+  source.Copy(small);
+  ASSERT_EQ(small.GetSize(), 3U);
+  EXPECT_EQ(small.GetValue(0, 2), Value(2));
+  EXPECT_EQ(small.GetValue(1, 2).GetString(), "a string too long to be inlined");
+
+  small.Reset();
+  EXPECT_EQ(small.GetSize(), 0U);
+  EXPECT_EQ(small.GetCapacity(), STANDARD_VECTOR_SIZE);
+  small.SetValue(0, STANDARD_VECTOR_SIZE - 1, Value(7));  // in bounds: the buffers grew with the capacity
+  small.SetCardinality(STANDARD_VECTOR_SIZE);
+  EXPECT_EQ(small.GetValue(0, STANDARD_VECTOR_SIZE - 1), Value(7));
+}
+
 }  // namespace bumblebee

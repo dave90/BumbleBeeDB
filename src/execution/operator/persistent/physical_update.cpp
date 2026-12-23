@@ -100,14 +100,14 @@ auto PhysicalUpdate::Sink(ExecutionContext & /*context*/, DataChunk &input, Glob
 
   UpdateBatch batch;
   batch.new_chunk_ = std::make_unique<DataChunk>();
-  batch.new_chunk_->Initialize(new_types_);
+  batch.new_chunk_->Initialize(new_types_, count);
   computed.Copy(*batch.new_chunk_);  // deep copy: `computed` references transient input columns
 
   if (static_cast<UpdateGlobalSinkState &>(gstate).key_may_change_) {
     // Keep an owned copy of the OLD row too (table columns + trailing RID), to tell which keys change.
     // Deep copy: `input` is a transient (possibly filtered) slice.
     batch.old_chunk_ = std::make_unique<DataChunk>();
-    batch.old_chunk_->Initialize(input.GetTypes());
+    batch.old_chunk_->Initialize(input.GetTypes(), count);
     input.Copy(*batch.old_chunk_);
   }
 
