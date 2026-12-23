@@ -98,6 +98,23 @@ TEST(DiskSchedulerTest, ReadWriteRoundTrip) {
   EXPECT_EQ(0, std::memcmp(write_buf, read_buf, PAGE_SIZE));
 }
 
+TEST(DiskSchedulerTest, CallingThreadRoundTrip) {
+  MemoryDiskManager dm(8);
+  DiskScheduler scheduler(&dm);
+
+  data_t write_buf[PAGE_SIZE];
+  std::memset(write_buf, 'C', PAGE_SIZE);
+  ASSERT_TRUE(scheduler.WritePage(3, write_buf));
+
+  data_t read_buf[PAGE_SIZE];
+  ASSERT_TRUE(scheduler.ReadPage(3, read_buf));
+  EXPECT_EQ(0, std::memcmp(write_buf, read_buf, PAGE_SIZE));
+
+  FailingDiskManager failing;
+  DiskScheduler failing_scheduler(&failing);
+  EXPECT_FALSE(failing_scheduler.WritePage(0, write_buf));
+}
+
 // Bug #3a: a throwing disk op must resolve the future (as an exception) — not deadlock — and the
 // worker must survive so subsequent requests still complete.
 TEST(DiskSchedulerTest, ThrowingOpDoesNotDeadlockWorker) {

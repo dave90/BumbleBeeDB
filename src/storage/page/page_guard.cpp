@@ -166,10 +166,7 @@ void WritePageGuard::Flush() {
   if (!IsDirty()) {
     return;
   }
-  DiskRequest request{true, frame_->data_.get(), frame_->page_id_.value(), disk_scheduler_->CreatePromise()};
-  auto future = request.callback_.get_future();
-  disk_scheduler_->Schedule(request);
-  future.get();
+  disk_scheduler_->WritePage(frame_->page_id_.value(), frame_->data_.get());
   frame_->is_dirty_ = false;
 }
 

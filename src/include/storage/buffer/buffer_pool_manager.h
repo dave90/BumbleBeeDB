@@ -179,6 +179,13 @@ class BufferPoolManager {
    */
   auto EvictOneLocked(std::unique_lock<std::mutex> &lk) -> bool;
 
+  /**
+   * @brief Take an unused frame, creating one while the pool is below its size. Needs the pool latch.
+   *
+   * @return The frame id, or nullopt when every frame holds a page and one must be evicted.
+   */
+  auto TakeFrameLocked() -> std::optional<frame_id_t>;
+
   /** @return The page ids currently resident, snapshotted under the pool latch. */
   auto GetAllPages() -> std::vector<page_id_t>;
 
@@ -188,11 +195,15 @@ class BufferPoolManager {
   std::mutex alloc_latch_;
   std::vector<page_id_t> free_pages_;
 
-  /** The pool latch: guards `page_table_`, `free_frames_`, `replacer_`, and page I/O state. */
+  /** The pool latch: guards `frames_`, `page_table_`, `free_frames_`, `replacer_`, and page I/O state. */
   std::mutex latch_;
+  /** Created on demand, up to `num_frames_`: building all of them up front costs more than a short query. */
   std::vector<std::shared_ptr<FrameHeader>> frames_;
   std::unordered_map<page_id_t, frame_id_t> page_table_;
+  /** Frames that were created and hold no page now. */
   std::list<frame_id_t> free_frames_;
+  /** Pages allocated by `NewPage` and not fetched yet: their first fetch zero-fills instead of reading. */
+  std::unordered_set<page_id_t> fresh_pages_;
   std::unique_ptr<ArcReplacer> replacer_;
   /** Pages whose initial read is in flight. Fetches wait until their frame is fully populated. */
   std::unordered_set<page_id_t> loading_;

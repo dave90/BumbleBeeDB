@@ -14,6 +14,7 @@
 
 #include <cstring>
 #include <memory>
+#include <thread>  // NOLINT
 #include <vector>
 
 #include "common/config.h"
@@ -127,6 +128,96 @@ TEST(BufferPoolManagerTest, FailedWriteBackDoesNotRecycleFrame) {
 
   // p0 is still resident and intact.
   EXPECT_EQ(ReadMarker(bpm, p0), 'X');
+}
+
+/** @brief A disk manager that counts its reads and remembers which thread did the I/O. */
+class RecordingDiskManager : public MemoryDiskManager {
+ public:
+  using MemoryDiskManager::MemoryDiskManager;
+  auto WritePage(page_id_t page_id, const_data_ptr_t page_data) -> bool override {
+    writes_++;
+    on_caller_thread_ = on_caller_thread_ && std::this_thread::get_id() == caller_;
+    return MemoryDiskManager::WritePage(page_id, page_data);
+  }
+  auto ReadPage(page_id_t page_id, data_ptr_t page_data) -> bool override {
+    reads_++;
+    on_caller_thread_ = on_caller_thread_ && std::this_thread::get_id() == caller_;
+    return MemoryDiskManager::ReadPage(page_id, page_data);
+  }
+
+  int reads_{0};
+  int writes_{0};
+  bool on_caller_thread_{true};
+  std::thread::id caller_{std::this_thread::get_id()};
+};
+
+TEST(BufferPoolManagerTest, NewPageIsZeroedWithoutADiskRead) {
+  RecordingDiskManager dm(64);
+  BufferPoolManager bpm(1, &dm);  // one frame, so each page lands on the previous page's bytes
+
+  auto p0 = bpm.NewPage();
+  WriteMarker(bpm, p0, 'A');
+  auto p1 = bpm.NewPage();
+  {
+    auto guard = bpm.ReadPage(p1);
+    for (int i = 0; i < PAGE_SIZE; i++) {
+      ASSERT_EQ(guard.GetData()[i], 0) << "byte " << i;
+    }
+  }
+  EXPECT_EQ(dm.reads_, 0);
+
+  // Only the first fetch is free: an evicted page has to come back from disk.
+  EXPECT_EQ(ReadMarker(bpm, p0), 'A');
+  EXPECT_EQ(dm.reads_, 1);
+}
+
+TEST(BufferPoolManagerTest, ReusedPageIdStartsZeroed) {
+  RecordingDiskManager dm(64);
+  BufferPoolManager bpm(4, &dm);
+
+  auto p0 = bpm.NewPage();
+  WriteMarker(bpm, p0, 'A');
+  ASSERT_TRUE(bpm.FlushPage(p0));
+  ASSERT_TRUE(bpm.DeletePage(p0));
+  ASSERT_EQ(bpm.NewPage(), p0);
+  EXPECT_EQ(ReadMarker(bpm, p0), 0);
+  EXPECT_EQ(dm.reads_, 0);
+}
+
+TEST(BufferPoolManagerTest, PageIoRunsOnTheCallingThread) {
+  RecordingDiskManager dm(64);
+  BufferPoolManager bpm(2, &dm);
+
+  std::vector<page_id_t> pages;
+  for (char c = 'a'; c < 'a' + 8; c++) {
+    pages.push_back(bpm.NewPage());
+    WriteMarker(bpm, pages.back(), c);
+  }
+  bpm.FlushAllPages();
+  for (int i = 0; i < 8; i++) {
+    EXPECT_EQ(ReadMarker(bpm, pages[i]), 'a' + i);
+  }
+  EXPECT_GE(dm.writes_, 8);
+  EXPECT_GT(dm.reads_, 0);
+  EXPECT_TRUE(dm.on_caller_thread_);
+}
+
+// Frames are created on demand, but never more of them than the pool's size.
+TEST(BufferPoolManagerTest, PoolSizeLimitsPinnedPages) {
+  MemoryDiskManager dm(64);
+  BufferPoolManager bpm(3, &dm);
+  EXPECT_EQ(bpm.Size(), 3);
+
+  std::vector<WritePageGuard> guards;
+  for (int i = 0; i < 3; i++) {
+    guards.push_back(bpm.WritePage(bpm.NewPage()));
+  }
+  auto extra = bpm.NewPage();
+  EXPECT_FALSE(bpm.CheckedWritePage(extra).has_value());
+  guards.pop_back();
+  auto guard = bpm.CheckedWritePage(extra);
+  ASSERT_TRUE(guard.has_value());
+  EXPECT_EQ(guard->GetData()[0], 0);
 }
 
 TEST(BufferPoolManagerTest, DeletePinnedPageFails) {
