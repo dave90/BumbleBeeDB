@@ -185,6 +185,12 @@ class Binder {
 
   auto BindBaseTableRef(std::string table_name, std::optional<std::string> alias) -> std::unique_ptr<BoundBaseTableRef>;
 
+  /**
+   * @brief Refuse what a table name may carry but nothing here implements: a schema other than `main`, a
+   * catalog, a TABLESAMPLE, or column aliases.
+   */
+  static void CheckTableName(const duckdb_libpgquery::PGRangeVar &name);
+
   auto BindRangeVar(duckdb_libpgquery::PGRangeVar *table_ref) -> std::unique_ptr<BoundTableRef>;
 
   auto BindTableRef(duckdb_libpgquery::PGNode *node) -> std::unique_ptr<BoundTableRef>;

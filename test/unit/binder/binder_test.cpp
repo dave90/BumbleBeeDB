@@ -92,6 +92,35 @@ TEST(BinderTest, FunctionOverAggregateHasAggregation) {
   EXPECT_FALSE(has_aggregation("upper(x)"));
 }
 
+// A clause nothing implements is an error: ignoring it gives a wrong result (issue #2).
+TEST(BinderTest, UnimplementedClausesAreRefused) {
+  for (const auto *query : {"select * from a full join b on a.x = b.x",
+                            "select x from y qualify x > 1",
+                            "select x from y for update",
+                            "select x into w from y",
+                            "select x from y tablesample 10%",
+                            "select x from y using sample 1",
+                            "select * exclude (x) from y",
+                            "select * replace (z as x) from y",
+                            "select x from nosuch.y",
+                            "select p from y as q(p)",
+                            "values (1), (2) limit 1",
+                            "insert into a values (1, 2) returning x",
+                            "insert into a values (1, 2) on conflict do nothing",
+                            "insert into nosuch.a values (1, 2)",
+                            "delete from a returning x",
+                            "delete from a using b where a.x = 1",
+                            "with c as (select 1) delete from a",
+                            "update a set y = 1 returning x",
+                            "update nosuch.a set y = 1",
+                            "create temp table w (i int)",
+                            "create table nosuch.w (i int)",
+                            "drop table nosuch.a"}) {
+    EXPECT_THROW(Bind(query), Exception) << query;
+  }
+  EXPECT_NO_THROW(Bind("select x from main.y"));
+}
+
 TEST(BinderTest, BindSelectFromWhere) {
   auto out = BindOne("select x from y where z = 1", StatementType::SELECT_STATEMENT);
   EXPECT_TRUE(Contains(out, "columns=[y.x]"));

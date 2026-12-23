@@ -287,6 +287,25 @@ TEST(PlannerTest, OrderByAmbiguousAliasThrows) {
   EXPECT_EQ(std::get<2>(order_bys[0])->ToString(), "#0.1");
 }
 
+// The sort keys put NULLs last in ASC and first in DESC; the other order takes a key of its own (issue #2).
+TEST(PlannerTest, NullsOrderAddsAKeyOnlyWhenItIsNotTheDefault) {
+  auto catalog = MakeTestCatalog();
+  const auto keys = [&](const std::string &order_by) {
+    auto sort = FindPlanNode(TryPlan(*catalog, "SELECT x FROM y ORDER BY " + order_by), PlanType::Sort);
+    std::vector<std::string> out;
+    for (const auto &key : dynamic_cast<const SortPlanNode &>(*sort).GetOrderBy()) {
+      out.push_back(std::get<2>(key)->ToString());
+    }
+    return out;
+  };
+  const std::vector<std::string> plain = {"#0.0"};
+  EXPECT_EQ(keys("x"), plain);
+  EXPECT_EQ(keys("x NULLS LAST"), plain);
+  EXPECT_EQ(keys("x DESC NULLS FIRST"), plain);
+  EXPECT_EQ(keys("x NULLS FIRST"), (std::vector<std::string>{"(#0.0 IS NOT NULL)", "#0.0"}));
+  EXPECT_EQ(keys("x DESC NULLS LAST"), (std::vector<std::string>{"(#0.0 IS NULL)", "#0.0"}));
+}
+
 TEST(PlannerTest, PlanOrderByAggregate) {
   auto catalog = MakeTestCatalog();
   const auto aggregates = [&](const std::string &query) {

@@ -187,7 +187,7 @@ node and retries (`prefer_external` forces the out-of-core variants up front).
 ## SQL surface: supported & known limitations
 
 Supported: CREATE/DROP TABLE (incl. external parquet tables via `WITH (format='parquet',
-location=...)`), INSERT/UPDATE/DELETE, SELECT with joins (inner/left), GROUP BY + aggregates
+location=...)`), INSERT/UPDATE/DELETE, SELECT with joins (inner/left/right), GROUP BY + aggregates
 (also over DISTINCT arguments: `COUNT(DISTINCT x)`),
 DISTINCT, ORDER BY (multi-key ASC/DESC), LIMIT / OFFSET, subqueries, BEGIN/COMMIT/ROLLBACK (autocommit
 otherwise), EXPLAIN (incl. physical), VARCHAR/INT/BIGINT/DECIMAL/DATE/TIMESTAMP/... types, NULLs,
@@ -219,8 +219,10 @@ Current limitations to keep in mind (several are pinned by tests in `test/e2e/sl
 - `GROUP BY` takes an expression, or the SELECT alias of one (a FROM column of that name wins, and is an
   error when ambiguous). `GROUP BY 1` groups by the constant, not by the first column. A key that mixes a
   scalar subquery with columns cannot be selected.
-- `NULLS FIRST/LAST` is parsed but **ignored**; the fixed convention is NULLs last in ASC, first
-  in DESC.
+- The sort keys put NULLs last in ASC and first in DESC. `NULLS FIRST/LAST` asking for the other order adds an
+  `IS [NOT] NULL` key ahead of the column in the planner. `RIGHT JOIN` is planned as a LEFT join of the swapped
+  sides under a projection; `FULL JOIN` is refused.
+- A clause the binder does not implement must be refused, never ignored (`test/e2e/slt/unsupported/clauses.slt`).
 - `ORDER BY x LIMIT n [OFFSET m]` always collapses to TopN (`OptimizeSortLimitAsTopN`), whose heap
   keeps `m + n` rows — bounded memory, never spills, no cost-based cutoff for huge n or m. An OFFSET
   without a LIMIT stays a full Sort under a streaming Limit.

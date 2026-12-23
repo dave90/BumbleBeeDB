@@ -113,3 +113,22 @@ WITH c AS (SELECT g AS k FROM t) SELECT k FROM c WHERE EXISTS (WITH c AS (SELECT
 1
 2
 2
+
+# Column aliases rename the first columns, and the old names are gone.
+query rowsort
+WITH c(p) AS (SELECT g, v FROM t) SELECT x.p, x.v FROM c AS x WHERE p > 1;
+----
+2 8
+2 9
+3 1
+
+query
+SELECT q.p, n FROM (SELECT g, COUNT(*) AS c FROM t GROUP BY g) AS q(p, n) WHERE n > 1;
+----
+2 2
+
+statement error
+WITH c(p) AS (SELECT g FROM t) SELECT g FROM c;
+
+statement error 1 columns but 2 column aliases
+SELECT p FROM (SELECT g FROM t) AS q(p, r);

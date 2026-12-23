@@ -43,6 +43,7 @@
 #include "execution/expressions/abstract_expression.h"
 #include "execution/expressions/column_value_expression.h"
 #include "execution/expressions/constant_value_expression.h"
+#include "execution/expressions/is_null_expression.h"
 #include "execution/expressions/logic_expression.h"
 #include "execution/expressions/subquery_expression.h"
 #include "execution/plans/abstract_plan.h"
@@ -566,6 +567,13 @@ auto Planner::PlanSelect(const SelectStatement &statement) -> AbstractPlanNodeRe
                                                        plan->OutputSchema().GetColumn(*sort_columns[i]));
       } else {
         expr = std::get<1>(PlanExpression(*order_by->expr_, {plan}));
+      }
+      // The encoded sort keys have one place for NULLs: last in ASC, first in DESC. The other one is a
+      // key of its own ahead of the column: whether it is NULL (false sorts before true).
+      const bool descending = order_by->type_ == OrderByType::DESC;
+      if (order_by->null_order_ == (descending ? OrderByNullType::NULLS_LAST : OrderByNullType::NULLS_FIRST)) {
+        order_bys.emplace_back(OrderByType::ASC, OrderByNullType::DEFAULT,
+                               std::make_shared<IsNullExpression>(expr, /*negated=*/!descending));
       }
       order_bys.emplace_back(order_by->type_, order_by->null_order_, std::move(expr));
     }

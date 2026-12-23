@@ -1,0 +1,78 @@
+# RIGHT JOIN keeps the unmatched rows of its right side, and the column order of `left ++ right` (issue #2:
+# it used to run as an INNER join). FULL OUTER JOIN, which did too, is an error until it is implemented.
+
+statement ok
+CREATE TABLE l (k INT, lv INT);
+
+statement ok
+INSERT INTO l VALUES (1, 10), (2, 20), (2, 21), (NULL, 40);
+
+statement ok
+CREATE TABLE r (k INT, rv INT);
+
+statement ok
+INSERT INTO r VALUES (2, 200), (3, 300), (NULL, 400);
+
+query rowsort
+SELECT l.k, l.lv, r.k, r.rv FROM l RIGHT JOIN r ON l.k = r.k;
+----
+2 20 2 200
+2 21 2 200
+NULL NULL 3 300
+NULL NULL NULL 400
+
+# The WHERE runs over the padded rows.
+query rowsort
+SELECT r.rv FROM l RIGHT JOIN r ON l.k = r.k WHERE l.lv IS NULL;
+----
+300
+400
+
+# A condition on one side in ON drops matches, not rows.
+query rowsort
+SELECT l.lv, r.rv FROM l RIGHT JOIN r ON l.k = r.k AND l.lv > 20;
+----
+21 200
+NULL 300
+NULL 400
+
+query rowsort
+SELECT l.lv, r.rv FROM l RIGHT JOIN r ON l.k = r.k AND r.rv > 1000;
+----
+NULL 200
+NULL 300
+NULL 400
+
+# Not an equality.
+query rowsort
+SELECT l.lv, r.rv FROM l RIGHT JOIN r ON l.k > r.k;
+----
+NULL 200
+NULL 300
+NULL 400
+
+# Under an aggregate, and next to other joins.
+query rowsort
+SELECT r.rv, COUNT(l.lv), COUNT(*) FROM l RIGHT JOIN r ON l.k = r.k GROUP BY r.rv;
+----
+200 2 2
+300 0 1
+400 0 1
+
+query rowsort
+SELECT l.lv, r.rv, x.lv FROM l RIGHT JOIN r ON l.k = r.k LEFT JOIN l AS x ON x.lv = r.rv / 20;
+----
+20 200 10
+21 200 10
+NULL 300 NULL
+NULL 400 20
+
+query rowsort
+SELECT l.lv, r.rv, x.rv FROM l RIGHT JOIN r ON l.k = r.k RIGHT JOIN r AS x ON x.rv = r.rv AND l.lv = 21;
+----
+21 200 200
+NULL NULL 300
+NULL NULL 400
+
+statement error FULL OUTER JOIN is not supported
+SELECT l.lv, r.rv FROM l FULL JOIN r ON l.k = r.k;

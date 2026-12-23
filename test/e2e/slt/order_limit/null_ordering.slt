@@ -30,14 +30,89 @@ NULL
 2
 1
 
-# KNOWN LIMITATION: an explicit NULLS FIRST / NULLS LAST is parsed but IGNORED by execution — the
-# sort still uses the default (ASC = NULLs last). If NULLS FIRST is ever honored, update this expected
-# block (the first two rows would become NULL). See physical_sort.h / physical_top_n.h.
+# NULLS FIRST / NULLS LAST override it (issue #2: they used to be ignored).
 query
 SELECT a FROM t ORDER BY a ASC NULLS FIRST;
+----
+NULL
+NULL
+1
+2
+3
+
+query
+SELECT a FROM t ORDER BY a DESC NULLS LAST;
+----
+3
+2
+1
+NULL
+NULL
+
+query
+SELECT a FROM t ORDER BY a NULLS LAST;
 ----
 1
 2
 3
 NULL
 NULL
+
+query
+SELECT a FROM t ORDER BY a DESC NULLS FIRST;
+----
+NULL
+NULL
+3
+2
+1
+
+# In a TopN, on a key that is not selected, on an expression, and under DISTINCT.
+query
+SELECT a FROM t ORDER BY a NULLS FIRST LIMIT 2 OFFSET 1;
+----
+NULL
+1
+
+query
+SELECT a FROM t ORDER BY a DESC NULLS LAST LIMIT 1;
+----
+3
+
+statement ok
+CREATE TABLE u (a INT, b VARCHAR);
+
+statement ok
+INSERT INTO u VALUES (1, 'x'), (1, NULL), (NULL, 'y'), (NULL, NULL), (2, 'z');
+
+query
+SELECT a, b FROM u ORDER BY a NULLS FIRST, b DESC NULLS LAST;
+----
+NULL 'y'
+NULL NULL
+1 'x'
+1 NULL
+2 'z'
+
+query
+SELECT b FROM u ORDER BY a DESC NULLS LAST, b NULLS FIRST;
+----
+'z'
+NULL
+'x'
+NULL
+'y'
+
+query
+SELECT a FROM u WHERE b IS NOT NULL ORDER BY a + 1 NULLS FIRST;
+----
+NULL
+1
+2
+
+query
+SELECT DISTINCT a FROM u ORDER BY a NULLS FIRST;
+----
+NULL
+1
+2

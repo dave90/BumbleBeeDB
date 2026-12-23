@@ -252,6 +252,10 @@ static void BindTableConstraints(duckdb_libpgquery::PGListCell *cell, std::vecto
 }
 
 auto Binder::BindCreate(duckdb_libpgquery::PGCreateStmt *pg_stmt) -> std::unique_ptr<CreateStatement> {
+  CheckTableName(*pg_stmt->relation);
+  if (pg_stmt->relation->relpersistence == duckdb_libpgquery::PG_RELPERSISTENCE_TEMP) {
+    throw NotImplementedException("CREATE TEMPORARY TABLE is not supported");
+  }
   auto table = std::string(pg_stmt->relation->relname);
   auto columns = std::vector<Column>{};
   std::vector<std::string> pk;
