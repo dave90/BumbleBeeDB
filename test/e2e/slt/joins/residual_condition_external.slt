@@ -1,0 +1,132 @@
+# The queries of residual_condition.slt through the out-of-core join, with a budget small enough that
+# partitions are split again and hot keys end in its nested loop.
+# config: prefer_external=true max_memory=65536
+
+statement ok
+CREATE TABLE d (v INT);
+
+statement ok
+INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+
+statement ok
+CREATE TABLE l (k INT, v INT, s VARCHAR);
+
+statement ok
+INSERT INTO l SELECT a.v * 100 + b.v * 10 + c.v, a.v + b.v + c.v, CASE WHEN c.v < 5 THEN 'a rather long left string' ELSE 'short' END FROM d a, d b, d c;
+
+statement ok
+INSERT INTO l VALUES (NULL, 1, 'null key'), (5000, 2, 'no match at all here'), (3, NULL, NULL);
+
+statement ok
+CREATE TABLE r (k INT, w INT, t VARCHAR);
+
+statement ok
+INSERT INTO r SELECT (a.v * 100 + b.v * 10 + c.v) / 2, a.v + b.v, CASE WHEN c.v < 3 THEN 'a rather long right string' ELSE 'tiny' END FROM d a, d b, d c WHERE a.v < 8;
+
+statement ok
+INSERT INTO r VALUES (NULL, 1, 'null key'), (3, NULL, NULL);
+
+# An inequality between the two sides.
+query
+SELECT count(*), sum(l.k), sum(r.w) FROM l JOIN r ON l.k = r.k AND l.v < r.w;
+----
+172 39818 1656
+
+# A LEFT join pads a row whose key matches all fail the condition, once.
+query
+SELECT count(*), count(r.k), sum(l.k), sum(r.w) FROM l LEFT JOIN r ON l.k = r.k AND l.v < r.w;
+----
+1089 172 524412 1656
+
+query rowsort
+SELECT l.k, l.v, r.w, r.t FROM l LEFT JOIN r ON l.k = r.k AND l.v < r.w WHERE l.k < 6 OR l.k > 998 OR l.k IS NULL;
+----
+0 0 NULL NULL
+1 1 NULL NULL
+2 2 NULL NULL
+3 3 NULL NULL
+3 NULL NULL NULL
+4 4 NULL NULL
+5 5 NULL NULL
+5000 2 NULL NULL
+999 27 NULL NULL
+NULL 1 NULL NULL
+
+# An OR over both sides, on strings (the TPC-H q19 shape).
+query
+SELECT count(*), sum(l.k), sum(r.w) FROM l, r WHERE l.k = r.k AND ((l.s = 'short' AND r.t LIKE 'a rather%' AND r.w > 3) OR (l.s LIKE '%long left%' AND r.t = 'tiny' AND l.v < 9));
+----
+242 43290 1771
+
+query
+SELECT count(*), count(r.t) FROM l LEFT JOIN r ON l.k = r.k AND (l.s = r.t OR r.t LIKE '%right%');
+----
+1083 240
+
+# An ON term on the right side only filters the right input (the TPC-H q13 shape).
+query
+SELECT count(*), count(r.k), sum(r.w) FROM l LEFT JOIN r ON l.k = r.k AND r.t NOT LIKE '%long%';
+----
+1244 562 4480
+
+# An ON term on the preserved side only pads its rows, it does not drop them.
+query
+SELECT count(*), count(r.k), sum(l.k) FROM l LEFT JOIN r ON l.k = r.k AND l.v > 10;
+----
+1203 400 552634
+
+# Every ON term on the right side: no key is left to hash.
+query
+SELECT count(*), count(r.k) FROM l LEFT JOIN r ON r.k > 398;
+----
+2006 2006
+
+# RIGHT JOIN swaps the sides, and with them the condition's.
+query
+SELECT count(*), count(l.k), sum(r.w) FROM l RIGHT JOIN r ON l.k = r.k AND l.v < r.w AND l.s = 'short';
+----
+802 20 6401
+
+# Conditions that can be NULL, constant false, or read NULL columns.
+query
+SELECT count(*), count(r.w) FROM l LEFT JOIN r ON l.k = r.k AND (l.v IS NULL OR r.w IS NULL);
+----
+1005 2
+
+query
+SELECT count(*), count(r.w) FROM l LEFT JOIN r ON l.k = r.k AND 1 = 0;
+----
+1003 0
+
+query
+SELECT count(*) FROM l JOIN r ON l.k = r.k AND 1 = 0;
+----
+0
+
+# Many matches per key: more than a vector of them passes and fails.
+query
+SELECT count(*), sum(p.k), sum(q.k) FROM l p JOIN l q ON p.v = q.v AND p.k < q.k;
+----
+27132 9864111 17265207
+
+query
+SELECT count(*), count(q.k), sum(p.k) FROM l p LEFT JOIN l q ON p.v = q.v AND p.k < q.k AND q.k > 500;
+----
+19499 19424 8568054
+
+# The equality p.k = q.k is only implied; two keys of one table both hold.
+query
+SELECT count(*), sum(p.k) FROM l p, r q, l z WHERE p.k = z.k AND q.k = z.k AND q.w > 5;
+----
+590 139930
+
+query
+SELECT count(*), sum(p.k) FROM l p, r q, l z WHERE p.k = z.k AND p.v = z.k AND q.k = z.k;
+----
+24 102
+
+# Subqueries in FROM, joined in an order chosen from their estimated sizes.
+query
+SELECT count(*), sum(s.n) FROM (SELECT k, count(*) AS n FROM r GROUP BY k) s, (SELECT max(k) AS m FROM l WHERE k < 50) x, l WHERE s.k = l.k AND l.k < x.m;
+----
+50 102

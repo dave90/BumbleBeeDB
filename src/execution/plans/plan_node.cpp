@@ -171,8 +171,12 @@ auto NestedLoopJoinPlanNode::PlanNodeToString() const -> std::string {
 }
 
 auto HashJoinPlanNode::PlanNodeToString() const -> std::string {
-  return fmt::format("HashJoin {{ type={}, left_key={}, right_key={} }}", join_type_, left_key_expressions_,
-                     right_key_expressions_);
+  if (residual_ != nullptr) {
+    return fmt::format("HashJoin {{ type={}, left_key={}, right_key={}, residual={} }}", join_type_,
+                       left_key_expressions_, right_key_expressions_, residual_);
+  }
+  return fmt::format("HashJoin {{ type={}, left_key={}, right_key={}{} }}", join_type_, left_key_expressions_,
+                     right_key_expressions_, build_left_ ? ", build=left" : "");
 }
 
 auto SortPlanNode::PlanNodeToString() const -> std::string {

@@ -37,13 +37,15 @@ namespace bumblebee {
  *            emitted once with the right columns NULL.
  *
  * The build is parallel in the DuckDB shape: each sink task keys, hashes and scatters its rows into a
- * thread-local `PRLHashTable`; Combine splices the tables block-wise; Finalize runs one directory pass.
- * The probe collects a chunk's (build address, probe row) pairs in probe order — a LEFT no-match row
- * carries a null address — and emits batches as one `Gather` per build column plus a zero-copy `Slice`
- * of the probe columns (the null addresses NULL-pad themselves in the gather).
+ * thread-local `PRLHashTable`; Combine splices the tables block-wise; Finalize builds the directory, in
+ * parallel when it is big. The probe collects a chunk's (build address, probe row) pairs a vector at a
+ * time — a LEFT no-match row carries a null address — and emits batches as one `Gather` per build column plus a
+ * zero-copy `Slice` of the probe columns (the null addresses NULL-pad themselves in the gather).
+ *
+ * A residual condition is tested on the collected pairs, before unmatched LEFT rows are told apart.
  *
  * A single probe chunk can match more build rows than fit in one output chunk, so the probe is
- * re-entrant: it parks a cursor in its local state and returns HAVE_MORE_OUTPUT.
+ * re-entrant: it parks its position in its local state and returns HAVE_MORE_OUTPUT.
  */
 class PhysicalHashJoin : public PhysicalOperator {
  public:
@@ -99,6 +101,7 @@ class PhysicalHashJoin : public PhysicalOperator {
   auto Sink(ExecutionContext &context, DataChunk &input, GlobalSinkState &gstate, LocalSinkState &lstate) const
       -> SinkResultType override;
   void Combine(ExecutionContext &context, GlobalSinkState &gstate, LocalSinkState &lstate) const override;
+  auto FinalizeTaskCount(ClientContext &context, const GlobalSinkState &gstate) const -> idx_t override;
   auto Finalize(ClientContext &context, GlobalSinkState &gstate, idx_t stage, idx_t task_idx, idx_t task_count) const
       -> SinkFinalizeType override;
 
@@ -130,7 +133,8 @@ class PhysicalHashJoin : public PhysicalOperator {
       default:
         break;
     }
-    return "{ type=" + std::string(t) + ", keys=" + std::to_string(left_keys_.size()) + " }";
+    return "{ type=" + std::string(t) + ", keys=" + std::to_string(left_keys_.size()) +
+           (residual_ != nullptr ? ", residual=" + residual_->ToString() : "") + " }";
   }
 
   std::vector<AbstractExpressionRef> left_keys_;
@@ -143,6 +147,8 @@ class PhysicalHashJoin : public PhysicalOperator {
   /** The build-child columns stored in the layout and gathered per match (sorted; defaults to all
    * of them, narrowed by SetLiveBuildColumns from the pruning pass's annotation). */
   std::vector<idx_t> live_build_columns_;
+  /** The rest of the join condition, tested on key matches; or null (see HashJoinPlanNode::residual_). */
+  AbstractExpressionRef residual_;
 };
 
 }  // namespace bumblebee

@@ -783,7 +783,12 @@ auto Connection::HandleExplainStatement(const ExplainStatement &stmt) -> QueryRe
   const bool want_pipelines = (stmt.options_ & ExplainOptions::PIPELINES) != 0;
   const bool want_analyze = (stmt.options_ & ExplainOptions::ANALYZE) != 0;
 
-  if (want_physical || want_pipelines || want_analyze) {
+  // ANALYZE runs the query, so it needs ExecuteStatement's detect → force-external → retry loop: a join
+  // that only completes out of core must be explained that way, not fail.
+  std::unordered_set<const AbstractPlanNode *> force_external;
+  bool done = !want_physical && !want_pipelines && !want_analyze;
+  while (!done) {
+    std::string attempt;  // kept only if the attempt succeeds
     ClientContext client(*catalog_, *txn_mgr_, bpm_);
     ApplyConfig(client);
     // Run inside the explicit transaction if one is open (so EXPLAIN ANALYZE sees its writes and does not
@@ -794,10 +799,11 @@ auto Connection::HandleExplainStatement(const ExplainStatement &stmt) -> QueryRe
     client.txn_ = txn.get();
     try {
       PhysicalPlanGenerator generator(client);
+      generator.SetForceExternal(force_external);
       auto physical = generator.PlanRoot(optimized_plan);
 
       if (want_physical) {
-        output += "=== PHYSICAL ===\n" + physical->ToString() + "\n";
+        attempt += "=== PHYSICAL ===\n" + physical->ToString() + "\n";
       }
       if (want_pipelines || want_analyze) {
         Executor executor(client);
@@ -806,16 +812,30 @@ auto Connection::HandleExplainStatement(const ExplainStatement &stmt) -> QueryRe
         if (want_analyze) {
           query_workers.emplace(AcquireQueryWorkers(client, executor.PeakTaskDemand()));
           executor.ExecuteQuery();  // EXPLAIN ANALYZE actually runs the query
-          output += "=== ANALYZE ===\n" + executor.AnalyzeToString(*physical) + "\n";
+          attempt += "=== ANALYZE ===\n" + executor.AnalyzeToString(*physical) + "\n";
         }
         if (want_pipelines) {
-          output += "=== PIPELINES ===\n" + executor.PipelinesToString() + "\n";
+          attempt += "=== PIPELINES ===\n" + executor.PipelinesToString() + "\n";
         }
       }
       if (autocommit) {
         txn->ThrowIfCancellationRequested();
         txn_mgr_->Commit(txn.get());
       }
+      output += attempt;
+      done = true;
+    } catch (const MemoryLimitException &e) {
+      const auto *culprit = static_cast<const AbstractPlanNode *>(e.Culprit());
+      if (autocommit && culprit != nullptr && force_external.insert(culprit).second) {
+        txn_mgr_->Abort(txn.get());  // fresh transaction on the next attempt
+        continue;
+      }
+      if (autocommit) {
+        txn_mgr_->Abort(txn.get());
+      } else {
+        AbortActiveTransaction();
+      }
+      throw;
     } catch (...) {
       if (autocommit) {
         txn_mgr_->Abort(txn.get());

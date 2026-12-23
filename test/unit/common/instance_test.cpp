@@ -130,6 +130,36 @@ TEST(InstanceTest, ExplainAnalyzeRunsAndReportsRows) {
   EXPECT_NE(out.find("rows=3"), std::string::npos);  // the scan produced 3 rows
 }
 
+// Like a plain run, EXPLAIN (analyze) falls back to the out-of-core join when the in-memory one does not fit.
+TEST(InstanceTest, ExplainAnalyzeRetriesOutOfCore) {
+  DatabaseConfig config;
+  config.max_memory_ = 200000;
+  BumbleBeeInstance instance(config);
+  RunSql(instance, "CREATE TABLE d(v INT);");
+  RunSql(instance, "INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);");
+  RunSql(instance, "CREATE TABLE t(x INT, y INT);");
+  RunSql(instance, "INSERT INTO t SELECT a.v * 1000 + b.v * 100 + c.v * 10 + e.v, 1 FROM d a, d b, d c, d e;");
+  const auto out = RunSql(instance, "EXPLAIN (analyze) SELECT count(*) FROM t p, t q WHERE p.x = q.x;");
+  EXPECT_NE(out.find("GraceHashJoin"), std::string::npos) << out;
+  EXPECT_NE(out.find("rows=10000"), std::string::npos) << out;
+}
+
+// Building a hash join's directory happens in Finalize, which must be charged to the join.
+TEST(InstanceTest, ExplainAnalyzeTimesFinalize) {
+  BumbleBeeInstance instance;
+  RunSql(instance, "CREATE TABLE d(v INT);");
+  RunSql(instance, "INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);");
+  const auto out =
+      RunSql(instance,
+             "EXPLAIN (analyze) SELECT count(*) FROM (SELECT a.v * 100 + b.v * 10 + c.v AS k FROM d a, d b, d c) s "
+             "JOIN d ON s.k = d.v;");
+  const auto join = out.find("HashJoin {");
+  ASSERT_NE(join, std::string::npos) << out;
+  const auto finalize = out.find("finalize=", join);
+  ASSERT_NE(finalize, std::string::npos);
+  EXPECT_NE(out.substr(finalize, 16), "finalize=0.000ms") << out;
+}
+
 TEST(InstanceTest, MetaCommands) {
   BumbleBeeInstance instance;
   RunSql(instance, "CREATE TABLE t1(v1 INT, v2 INT);");

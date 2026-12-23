@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "binder/table_ref/bound_join_ref.h"
+#include "execution/expressions/comparison_expression.h"
 #include "execution/operator/join/physical_grace_hash_join.h"
 #include "gtest/gtest.h"
 #include "operator_test_util.h"
@@ -198,6 +199,43 @@ TEST(PhysicalGraceHashJoinTest, DeadColumnsAreNeitherSpilledNorEmitted) {
       const auto count_only =
           RunJoin(left, right, type, 64, budget, [](PhysicalGraceHashJoin &join) { join.SetLiveColumns({}, {}); });
       EXPECT_EQ(count_only.size(), full.size());
+    }
+  }
+}
+
+// A residual condition decides which key matches count, on every path of phase 3: a resident table, a
+// repartitioned pair, and the nested loop of a hot key (key 7). A preserved row that loses all its
+// matches is padded once.
+TEST(PhysicalGraceHashJoinTest, ResidualConditionFiltersKeyMatches) {
+  std::vector<TestRow> left{NullKeyRow(1)};
+  std::vector<TestRow> right{NullKeyRow(2)};
+  for (int i = 0; i < 120; i++) {
+    left.push_back(Row(i % 2 == 0 ? 7 : i, i));
+    right.push_back(Row(i % 3 == 0 ? 7 : i, 60));
+  }
+  for (const auto type : {JoinType::INNER, JoinType::LEFT}) {
+    // The oracle: l < r, tested by hand on every pair of equal keys.
+    std::vector<TestRow> expected;
+    for (const auto &l : left) {
+      bool matched = false;
+      for (const auto &r : right) {
+        if (!l[0].IsNull() && !r[0].IsNull() && l[0].GetAs<int32_t>() == r[0].GetAs<int32_t>() &&
+            l[1].GetAs<int32_t>() < r[1].GetAs<int32_t>()) {
+          expected.push_back({l[0], l[1], r[0], r[1]});
+          matched = true;
+        }
+      }
+      if (type == JoinType::LEFT && !matched) {
+        expected.push_back({l[0], l[1], Value::Null(kInt), Value::Null(kInt)});
+      }
+    }
+    SortRows(expected);
+    for (const idx_t budget : {idx_t{1}, idx_t{MAX_MEMORY}}) {
+      const auto rows = RunJoin(left, right, type, 16, budget, [](PhysicalGraceHashJoin &join) {
+        join.residual_ = std::make_shared<ComparisonExpression>(ColRef(LeftSchema(), 1, 0), ColRef(RightSchema(), 1, 1),
+                                                                ComparisonType::LessThan);
+      });
+      EXPECT_EQ(Rendered(rows), Rendered(expected)) << "left " << (type == JoinType::LEFT) << " budget " << budget;
     }
   }
 }

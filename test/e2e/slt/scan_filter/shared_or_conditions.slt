@@ -1,0 +1,93 @@
+# Filters made of ORs: the conditions all branches share are pulled out, and each term is tested only on the
+# rows the others have not decided.
+
+statement ok
+CREATE TABLE d (v INT);
+
+statement ok
+INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+
+statement ok
+CREATE TABLE f (a INT, b INT, s VARCHAR);
+
+statement ok
+INSERT INTO f SELECT x.v, y.v, CASE WHEN y.v < 3 THEN 'AIR' WHEN y.v < 6 THEN 'AIR REG, a longer mode' WHEN y.v = 9 THEN NULL ELSE 'RAIL' END FROM d x, d y, d z;
+
+statement ok
+INSERT INTO f VALUES (NULL, 1, 'AIR'), (1, NULL, 'RAIL'), (NULL, NULL, NULL);
+
+# Conditions shared by every branch.
+query
+SELECT count(*), sum(a), sum(b) FROM f WHERE (s = 'AIR' AND a = 1) OR (s = 'AIR' AND a > 7) OR (a = 5 AND s = 'AIR');
+----
+120 690 120
+
+query
+SELECT count(*), sum(a), sum(b) FROM f WHERE (s IN ('AIR', 'RAIL') AND a = 1 AND b > 1) OR (b > 1 AND s IN ('AIR', 'RAIL') AND a = 2);
+----
+80 120 460
+
+# One branch is nothing but the shared condition.
+query
+SELECT count(*), sum(b) FROM f WHERE s = 'AIR' OR (s = 'AIR' AND a = 1);
+----
+301 301
+
+# Alike, but not the same.
+query
+SELECT count(*), sum(b) FROM f WHERE (s = 'AIR' AND a = 1) OR (s <> 'AIR' AND a = 1) OR (s = 'RAIL' AND a = 2);
+----
+121 570
+
+query
+SELECT count(*), sum(b) FROM f WHERE (a > 1 AND b = 1) OR (a >= 1 AND b = 2);
+----
+170 260
+
+# A join key inside every branch still makes a hash join.
+query
+SELECT count(*), sum(b) FROM f, d WHERE (f.a = d.v AND s = 'AIR' AND d.v < 3) OR (f.a = d.v AND s = 'RAIL' AND d.v > 7);
+----
+150 510
+
+# ON of a LEFT join.
+query
+SELECT count(*), count(f.a) FROM d LEFT JOIN f ON (f.a = d.v AND f.b = 1) OR (f.a = d.v AND f.b = 2 AND d.v > 4);
+----
+150 150
+
+# Any mix of AND, OR, IN, LIKE and IS NULL, each reading only the rows left to decide.
+query
+SELECT count(*), sum(a), sum(b) FROM f WHERE s LIKE 'AIR%' AND (a = 1 OR s IN ('RAIL', 'AIR') OR b = 4) AND a + b > 2;
+----
+360 1780 740
+
+query
+SELECT count(*), sum(a), sum(b) FROM f WHERE (s IS NULL OR s LIKE '%longer%' OR a IN (1, 2)) AND (b > 4 OR s NOT LIKE 'AIR%');
+----
+261 991 1820
+
+query
+SELECT count(*), sum(a), sum(b) FROM f WHERE s NOT IN ('AIR', 'RAIL') AND (a IS NOT NULL AND a < 5);
+----
+150 300 600
+
+query
+SELECT count(*), sum(a), sum(b) FROM f WHERE s NOT IN ('AIR', NULL) OR a = 1;
+----
+101 101 450
+
+query
+SELECT count(*), sum(a), sum(b) FROM f WHERE s IN ('AIR', NULL) AND a = 1;
+----
+30 30 30
+
+query
+SELECT count(*) FROM f WHERE a = 100 AND (s LIKE 'A%' OR s IN ('RAIL', 'x'));
+----
+0
+
+query
+SELECT count(*), sum(CASE WHEN s LIKE 'AIR%' AND (a = 1 OR b = 2) THEN 1 WHEN s IN ('RAIL', 'AIR') OR a = 3 THEN 10 ELSE 100 END) FROM f;
+----
+1003 38470

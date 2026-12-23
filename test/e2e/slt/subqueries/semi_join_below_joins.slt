@@ -1,0 +1,79 @@
+# IN / EXISTS over a join: the SEMI join moves down onto the table its key comes from.
+
+statement ok
+CREATE TABLE d (v INT);
+
+statement ok
+INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+
+statement ok
+CREATE TABLE t1 (a INT, b INT);
+
+statement ok
+INSERT INTO t1 SELECT x.v * 10 + y.v, y.v FROM d x, d y;
+
+statement ok
+INSERT INTO t1 VALUES (NULL, 3), (5, NULL);
+
+statement ok
+CREATE TABLE t2 (c INT, e INT);
+
+statement ok
+INSERT INTO t2 SELECT y.v, x.v FROM d x, d y WHERE x.v < 4;
+
+statement ok
+CREATE TABLE keys (k INT);
+
+statement ok
+INSERT INTO keys VALUES (2), (3), (4), (4), (NULL), (77);
+
+# On the first table, on the second, on both.
+query
+SELECT count(*), sum(a), sum(e) FROM t1, t2 WHERE b = c AND a IN (SELECT k FROM keys);
+----
+16 344 24
+
+query
+SELECT count(*), sum(a), sum(e) FROM t1, t2 WHERE b = c AND e IN (SELECT k FROM keys);
+----
+202 9900 505
+
+query
+SELECT count(*), sum(a), sum(e) FROM t1, t2 WHERE b = c AND a IN (SELECT k FROM keys) AND e IN (SELECT k FROM keys) AND b > 1;
+----
+8 172 20
+
+# Three tables, a filter on the one the subquery reduces.
+query
+SELECT count(*), sum(a), sum(d.v) FROM t1, t2, d WHERE b = c AND e = d.v AND a > 2 AND a IN (SELECT k FROM keys WHERE k > 1);
+----
+12 336 18
+
+# A key over two tables cannot go below their join.
+query
+SELECT count(*), sum(a) FROM t1, t2 WHERE b = c AND a + e IN (SELECT k FROM keys);
+----
+15 321
+
+# Under a LEFT join: on the preserved side it can, on the other it cannot.
+query
+SELECT count(*), sum(a), count(e) FROM t1 LEFT JOIN t2 ON b = c AND e > 2 WHERE a IN (SELECT k FROM keys);
+----
+4 86 4
+
+query
+SELECT count(*), sum(a), count(e) FROM t1 LEFT JOIN t2 ON b = c AND e > 2 WHERE e IN (SELECT k FROM keys);
+----
+101 4950 101
+
+# Next to a NOT IN and a NOT EXISTS, which stay above.
+query
+SELECT count(*), sum(a) FROM t1, t2 WHERE b = c AND a IN (SELECT k FROM keys) AND e NOT IN (SELECT k FROM keys WHERE k < 3) AND NOT EXISTS (SELECT * FROM keys WHERE k = b);
+----
+3 231
+
+# The TPC-H q18 shape.
+query
+SELECT count(*), sum(a), sum(e) FROM d, t1, t2 WHERE a IN (SELECT c FROM t2 GROUP BY c HAVING sum(e) > 5) AND d.v = b AND b = c;
+----
+40 180 60

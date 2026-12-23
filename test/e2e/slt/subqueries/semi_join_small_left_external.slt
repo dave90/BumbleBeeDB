@@ -1,0 +1,121 @@
+# The queries of semi_join_small_left.slt with every join that can run out of core forced to: a SEMI/ANTI join
+# has no such variant and hashes its right side instead.
+# config: prefer_external=true
+
+statement ok
+CREATE TABLE d (v INT);
+
+statement ok
+INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+
+statement ok
+CREATE TABLE small (k INT, name VARCHAR, u INT);
+
+statement ok
+INSERT INTO small VALUES (1, 'one', 10), (1, 'one again, a longer name', 11), (2, 'two', 20), (7000, 'no match', 30), (NULL, 'null key, a longer name', 40), (3, NULL, NULL), (4, 'four', 40);
+
+statement ok
+CREATE TABLE big (k INT, w INT);
+
+statement ok
+INSERT INTO big SELECT a.v * 100 + b.v * 10 + c.v, e.v FROM d a, d b, d c, d e WHERE a.v * 100 + b.v * 10 + c.v <> 4;
+
+statement ok
+INSERT INTO big VALUES (NULL, 1), (NULL, 2);
+
+statement ok
+CREATE TABLE none (k INT);
+
+# SEMI: a left row comes out once however many rows match it, a NULL key never.
+query rowsort
+SELECT k, name, u FROM small WHERE EXISTS (SELECT * FROM big WHERE big.k = small.k);
+----
+1 'one again, a longer name' 11
+1 'one' 10
+2 'two' 20
+3 NULL NULL
+
+query rowsort
+SELECT name FROM small WHERE k IN (SELECT k FROM big WHERE w > 3);
+----
+'one again, a longer name'
+'one'
+'two'
+NULL
+
+# ANTI: NOT EXISTS keeps the NULL key.
+query rowsort
+SELECT k, name, u FROM small WHERE NOT EXISTS (SELECT * FROM big WHERE big.k = small.k);
+----
+4 'four' 40
+7000 'no match' 30
+NULL 'null key, a longer name' 40
+
+# NOT IN has its own NULL rules.
+query rowsort
+SELECT name FROM small WHERE k NOT IN (SELECT k FROM big);
+----
+
+query rowsort
+SELECT name FROM small WHERE k NOT IN (SELECT k FROM big WHERE k IS NOT NULL);
+----
+'four'
+'no match'
+
+# Two key columns; the key alone; nothing but a count.
+query rowsort
+SELECT k, u FROM small WHERE EXISTS (SELECT * FROM big WHERE big.k = small.k AND big.w * 10 = small.u);
+----
+1 10
+2 20
+
+query
+SELECT count(*) FROM small WHERE EXISTS (SELECT * FROM big WHERE big.k = small.k);
+----
+4
+
+query
+SELECT count(*) FROM small WHERE NOT EXISTS (SELECT * FROM big WHERE big.k = small.k AND big.w = 100);
+----
+7
+
+# An empty side.
+query
+SELECT count(*) FROM none WHERE NOT EXISTS (SELECT * FROM big WHERE big.k = none.k);
+----
+0
+
+query
+SELECT count(*) FROM small WHERE NOT EXISTS (SELECT * FROM big WHERE big.k = small.k AND big.w > 50);
+----
+7
+
+# Keys repeated on both sides, more than a vector of rows out.
+query
+SELECT count(*), sum(x.v), sum(y.v) FROM d x, d y WHERE x.v IN (SELECT w FROM big WHERE k < 900);
+----
+100 450 450
+
+query
+SELECT count(*), sum(k) FROM (SELECT k, w FROM big WHERE w < 2) t WHERE NOT EXISTS (SELECT * FROM big b, d WHERE b.k = t.k AND b.k < 100);
+----
+1801 989100
+
+# A string key.
+query rowsort
+SELECT u FROM small WHERE EXISTS (SELECT * FROM (SELECT CASE WHEN w = 5 THEN 'two' ELSE 'null key, a longer name' END AS n FROM big) t WHERE t.n = small.name);
+----
+20
+40
+
+# A write picks its rows with the same kind of join.
+statement ok
+DELETE FROM small WHERE EXISTS (SELECT * FROM big WHERE big.k = small.k AND big.k < 3);
+
+query rowsort
+SELECT name FROM small;
+----
+'four'
+'no match'
+'null key, a longer name'
+NULL

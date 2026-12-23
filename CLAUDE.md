@@ -114,6 +114,17 @@ runs pipelines with morsel-parallel tasks → a `PhysicalResultCollector` sinks 
   column renumbering happens anywhere. The heap scan then skips the row->vector gather for pruned
   columns; the parquet scan never decodes their pages. Join key expressions reference tuple 0 on
   the left and tuple 1 on the right — any pass collecting column refs must scan both spaces.
+- One `col = col` equality between the sides is enough for a hash join (INNER and LEFT). The rest of the condition is
+  the plan's `residual_`, tested on the key matches by `JoinResidual` (`execution/join/join_residual.h`) in both the
+  in-memory and the out-of-core join. An ON term of a LEFT join that reads only the right side filters the right input.
+- `IN` / `EXISTS` become SEMI/ANTI joins above the FROM clause; a SEMI join is then pushed below the joins under it, onto
+  the table its key comes from. SEMI and `NOT EXISTS` joins hash the LEFT side when it is estimated 4x smaller
+  (`PhysicalBuildLeftSemiJoin`, `build=left` in EXPLAIN): build, mark, emit, in three pipelines.
+- Conditions every branch of an OR repeats are pulled out of it (`factor_or.cpp`). A filter's terms are tested one after
+  the other, each only on the rows still undecided (`ExpressionExecutor::SelectNarrowed`).
+- Join ordering (`src/optimizer/join_order/`) works from row counts alone. The columns of a key shared by two tables
+  are NOT independent: they have at most as many combinations as the smaller table has rows. Equalities the query
+  implies (`p = l AND ps = l` gives `p = ps`) are join edges too, and subqueries in FROM are sized from their plan.
 - The LAST pass is late materialization: a TopN of at most 50 rows over an external table that
   returns more columns than it filters and sorts by becomes a narrow TopN producing row ids plus a
   `ParquetRowFetch` reading only those rows. The scan and the fetch share one `ParquetSnapshot`,
@@ -164,7 +175,11 @@ node and retries (`prefer_external` forces the out-of-core variants up front).
 - `execution/sort/top_n_heap.h` — bounded top-n heap (columnar payload, StringHeap-owned keys,
   integer first-key prefilter). `execution/sort/sorted_gather.h` — `SortEntry` + `GatherSorted`
   (vectorized "materialize rows in sorted order", used by Sort and the external sort's runs).
-- `execution/prl_hash_table.h` — the join/aggregate hash table.
+- `execution/prl_hash_table.h` — the join/aggregate hash table. For a join its directory holds one entry per distinct
+  hash and duplicates form a list through a pointer in front of each row (an entry per row made the build quadratic).
+  Slots come from the HIGH bits of the re-multiplied hash: an integer's hash has patterned low bits, and partitioning on
+  those piles real keys (TPC-H's order keys) into a few partitions.
+  Probe with `BeginProbe` + `NextMatches`, a vector of pairs at a time: never collect all the matches of a chunk.
 - `execution/aggregate/distinct_set.h` — parallel deduplication of (group keys, argument) rows for DISTINCT
   aggregates: filled in Sink, drained by a Finalize split over several tasks (`FinalizeTaskCount`).
 - `execution/spill/spill_collection.h` — buffer-pool-backed scratch rows; `Free()` eagerly.

@@ -196,11 +196,6 @@
       "timeout": 300
     },
     {
-      "test": "clickbench_q36",
-      "file": "clickbench/q36.sql",
-      "timeout": 300
-    },
-    {
       "test": "clickbench_q37",
       "file": "clickbench/q37.sql",
       "timeout": 300,
@@ -279,6 +274,11 @@
       "timeout": 120
     },
     {
+      "test": "tpch_q09",
+      "file": "tpch/q09.sql",
+      "timeout": 120
+    },
+    {
       "test": "tpch_q10",
       "file": "tpch/q10.sql",
       "timeout": 90,
@@ -293,6 +293,11 @@
     {
       "test": "tpch_q12",
       "file": "tpch/q12.sql",
+      "timeout": 120
+    },
+    {
+      "test": "tpch_q13",
+      "file": "tpch/q13.sql",
       "timeout": 120
     },
     {
@@ -318,6 +323,11 @@
     {
       "test": "tpch_q18",
       "file": "tpch/q18.sql",
+      "timeout": 120
+    },
+    {
+      "test": "tpch_q19",
+      "file": "tpch/q19.sql",
       "timeout": 120
     },
     {

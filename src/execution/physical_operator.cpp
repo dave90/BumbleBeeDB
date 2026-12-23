@@ -115,6 +115,8 @@ auto PhysicalOperator::GetName() const -> std::string {
       return "HashJoin";
     case PhysicalOperatorType::GRACE_HASH_JOIN:
       return "GraceHashJoin";
+    case PhysicalOperatorType::BUILD_LEFT_SEMI_JOIN:
+      return "HashJoin";
     case PhysicalOperatorType::NESTED_LOOP_JOIN:
       return "NestedLoopJoin";
     case PhysicalOperatorType::HASH_AGGREGATE:

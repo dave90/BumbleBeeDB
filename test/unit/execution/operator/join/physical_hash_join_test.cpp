@@ -10,11 +10,13 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "binder/table_ref/bound_join_ref.h"
+#include "execution/expressions/comparison_expression.h"
 #include "execution/operator/join/physical_hash_join.h"
 #include "gtest/gtest.h"
 #include "operator_test_util.h"
@@ -45,7 +47,7 @@ auto NullKeyRow(int32_t b) -> TestRow { return {Value::Null(kInt), Value(b)}; }
  * `chunk_size` splits both inputs, so the same case can be run single-chunk and multi-chunk.
  */
 auto RunJoin(const std::vector<TestRow> &left_rows, const std::vector<TestRow> &right_rows, JoinType join_type,
-             idx_t chunk_size = 16) -> std::vector<TestRow> {
+             idx_t chunk_size = 16, AbstractExpressionRef residual = nullptr) -> std::vector<TestRow> {
   OperatorHarness h;
   auto ls = LeftSchema();
   auto rs = RightSchema();
@@ -57,6 +59,7 @@ auto RunJoin(const std::vector<TestRow> &left_rows, const std::vector<TestRow> &
 
   auto join = std::make_unique<PhysicalHashJoin>(JoinSchema(), std::move(left_keys), std::move(right_keys), join_type,
                                                  /*left_column_count=*/2, std::move(left), std::move(right));
+  join->residual_ = std::move(residual);
   RowCollector collector(std::move(join));
   auto rows = h.Run(collector);
   SortRows(rows);
@@ -133,6 +136,34 @@ TEST(PhysicalHashJoinTest, DuplicateKeysProduceCartesianProductPerKey) {
 }
 
 // Splitting either side across chunks must not change the join result.
+TEST(PhysicalHashJoinTest, ResidualConditionFiltersKeyMatches) {
+  const auto less = std::make_shared<ComparisonExpression>(ColRef(LeftSchema(), 1, 0), ColRef(RightSchema(), 1, 1),
+                                                           ComparisonType::LessThan);
+  const std::vector<TestRow> left{Row(1, 10), Row(1, 200), Row(2, 20), NullKeyRow(0)};
+  const std::vector<TestRow> right{Row(1, 100), Row(1, 5), Row(2, 20), NullKeyRow(9)};
+  for (const idx_t chunk : {idx_t{1}, idx_t{16}}) {
+    EXPECT_EQ(Rendered(RunJoin(left, right, JoinType::INNER, chunk, less)), (std::vector<std::string>{"1|10|1|100"}));
+    // A row whose key matches all fail the condition is padded, once.
+    auto rows = Rendered(RunJoin(left, right, JoinType::LEFT, chunk, less));
+    std::sort(rows.begin(), rows.end());
+    EXPECT_EQ(rows, (std::vector<std::string>{"-|0|-|-", "1|10|1|100", "1|200|-|-", "2|20|-|-"}));
+  }
+}
+
+// More key matches than one vector holds: the condition is tested batch by batch.
+TEST(PhysicalHashJoinTest, ResidualConditionOverManyMatches) {
+  std::vector<TestRow> left;
+  std::vector<TestRow> right;
+  for (int i = 0; i < 100; i++) {
+    left.push_back(Row(1, i));
+    right.push_back(Row(1, i));
+  }
+  const auto less = std::make_shared<ComparisonExpression>(ColRef(LeftSchema(), 1, 0), ColRef(RightSchema(), 1, 1),
+                                                           ComparisonType::LessThan);
+  EXPECT_EQ(RunJoin(left, right, JoinType::INNER, 100, less).size(), 4950U);
+  EXPECT_EQ(RunJoin(left, right, JoinType::LEFT, 100, less).size(), 4951U) << "l = 99 matches nothing";
+}
+
 TEST(PhysicalHashJoinTest, ResultIsIndependentOfInputChunking) {
   std::vector<TestRow> build;
   std::vector<TestRow> probe;

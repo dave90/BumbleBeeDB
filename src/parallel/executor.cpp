@@ -227,9 +227,13 @@ void Executor::RunFinalize(Pipeline &p) {
 
 void Executor::RunFinalizeTask(Pipeline &p, idx_t task_idx, idx_t task_count) {
   try {
-    if (!HasError() &&
-        p.sink_->Finalize(context_, *p.sink_gstate_, 0, task_idx, task_count) == SinkFinalizeType::NO_OUTPUT_POSSIBLE) {
-      p.no_output_possible_.store(true, std::memory_order_relaxed);
+    if (!HasError()) {
+      const auto start = steady_clock_t::now();
+      if (p.sink_->Finalize(context_, *p.sink_gstate_, 0, task_idx, task_count) ==
+          SinkFinalizeType::NO_OUTPUT_POSSIBLE) {
+        p.no_output_possible_.store(true, std::memory_order_relaxed);
+      }
+      AddFinalizeTime(p.sink_->id_, start);
     }
   } catch (...) {
     PushError(std::current_exception());  // a half-built sink state: fail the query
@@ -307,6 +311,18 @@ void Executor::MergeThreadProfiler(const ThreadProfiler &tp) {
   for (idx_t i = 0; i < tp.Size(); i++) {
     query_profile_[i] += tp.Get(i);
   }
+}
+
+void Executor::AddFinalizeTime(idx_t op_id, time_point_t start) {
+  if constexpr (!kProfilingEnabled) {
+    return;
+  }
+  const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock_t::now() - start).count();
+  std::lock_guard lock(profile_mutex_);
+  if (query_profile_.size() <= op_id) {
+    query_profile_.resize(op_id + 1);
+  }
+  query_profile_[op_id].finalize_ns += static_cast<uint64_t>(ns);
 }
 
 auto Executor::PipelinesToString() const -> std::string {

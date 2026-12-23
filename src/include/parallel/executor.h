@@ -75,6 +75,9 @@ class Executor {
   /** @brief Fold one finished task's per-operator profile into the query-wide profile (thread-safe). */
   void MergeThreadProfiler(const ThreadProfiler &tp);
 
+  /** @brief Charge the time since `start` to operator `op_id`'s Finalize, which runs outside any task's profiler. */
+  void AddFinalizeTime(idx_t op_id, time_point_t start);
+
   // ---- the counter-based scheduling protocol, driven by PipelineTask -----------------------------
   /** @brief Arm `p.tasks_remaining_` and append `p`'s tasks to `out` (before they can be observed). */
   void CreateTasks(Pipeline &p, std::vector<TaskRef> &out);

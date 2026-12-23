@@ -20,6 +20,7 @@
 #include "execution/expressions/logic_expression.h"
 #include "execution/plans/abstract_plan.h"
 #include "execution/plans/filter_plan.h"
+#include "execution/plans/hash_join_plan.h"
 #include "execution/plans/nested_loop_join_plan.h"
 #include "optimizer/optimizer.h"
 #include "type/value.h"
@@ -131,6 +132,13 @@ static auto RebaseRightToChild(const AbstractExpressionRef &expr, size_t left_wi
   return expr->CloneWithChildren(children);
 }
 
+/** @brief `node` as a SEMI or ANTI hash join, or nullptr. */
+static auto AsSemiOrAnti(const AbstractPlanNode &node) -> const HashJoinPlanNode * {
+  const auto *join = dynamic_cast<const HashJoinPlanNode *>(&node);
+  return join != nullptr && (join->GetJoinType() == JoinType::SEMI || join->GetJoinType() == JoinType::ANTI) ? join
+                                                                                                             : nullptr;
+}
+
 /**
  * @brief Push `pending` predicates into `node`, threading them as deep as they belong.
  *
@@ -193,6 +201,20 @@ auto Optimizer::FilterPushDownInto(const AbstractPlanNodeRef &node, const std::v
     }
   }
 
+  // A SEMI/ANTI join outputs rows of its left input unchanged, so filtering them before is the same.
+  if (const auto *semi = AsSemiOrAnti(*node); semi != nullptr && !pending.empty()) {
+    return semi->CloneWithChildren(
+        {FilterPushDownInto(semi->GetLeftPlan(), pending), OptimizeFilterPushDown(semi->GetRightPlan())});
+  }
+  // One filter over a scan, not two: only one can be merged into it.
+  if (const auto *filter = dynamic_cast<const FilterPlanNode *>(node.get());
+      filter != nullptr && !pending.empty() && filter->GetChildPlan()->GetType() == PlanType::SeqScan) {
+    std::vector<AbstractExpressionRef> conjuncts;
+    SplitConjuncts(filter->GetPredicate(), conjuncts);
+    conjuncts.insert(conjuncts.end(), pending.begin(), pending.end());
+    return std::make_shared<FilterPlanNode>(filter->output_schema_, Conjoin(conjuncts), filter->GetChildPlan());
+  }
+
   // Not an inner join: the pending conjuncts can descend no further. Optimize the
   // subtree structurally, then re-apply what is left as a Filter on top.
   auto optimized = OptimizeFilterPushDown(node);
@@ -227,17 +249,48 @@ auto Optimizer::FilterPushDownInto(const AbstractPlanNodeRef &node, const std::v
  * Must run after MergeFilterNLJ, which is what puts the top WHERE clause into the join
  * in the first place, and before NLJAsHashJoin, which is what benefits.
  *
- * Only INNER joins are eligible: pushing a predicate through the null-extended side
- * of an outer join changes the answer, since rows filtered out below would have been
- * null-padded back in above.
+ * A WHERE conjunct stops at an outer join: pushing it through the null-extended side
+ * changes the answer, since rows filtered out below would have been null-padded back in
+ * above. The ON clause of a LEFT join is different. A right row failing a term that reads
+ * the right side only can match no left row, so that term filters the right input. A term
+ * on the left side stays: its rows are kept, padded, when it fails.
  */
 auto Optimizer::OptimizeFilterPushDown(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef {
   // An inner join is the entry into the recursive distribution; it owns its whole
   // subtree, so do not also recurse structurally over it.
   if (plan->GetType() == PlanType::NestedLoopJoin) {
-    if (const auto &nlj = dynamic_cast<const NestedLoopJoinPlanNode &>(*plan); nlj.GetJoinType() == JoinType::INNER) {
+    const auto &nlj = dynamic_cast<const NestedLoopJoinPlanNode &>(*plan);
+    if (nlj.GetJoinType() == JoinType::INNER) {
       return FilterPushDownInto(plan, {});
     }
+    if (nlj.GetJoinType() == JoinType::LEFT && !IsPredicateTrue(nlj.Predicate())) {
+      const auto left_width = nlj.GetLeftPlan()->OutputSchema().GetColumnCount();
+      const auto right_width = nlj.GetRightPlan()->OutputSchema().GetColumnCount();
+      std::vector<AbstractExpressionRef> conjuncts;
+      SplitConjuncts(FlattenJoinPredicate(nlj.Predicate(), left_width), conjuncts);
+      std::vector<AbstractExpressionRef> right_conjuncts;
+      std::vector<AbstractExpressionRef> join_conjuncts;
+      for (const auto &conjunct : conjuncts) {
+        if (SideOf(conjunct, left_width) == Side::RIGHT) {
+          right_conjuncts.push_back(RebaseRightToChild(conjunct, left_width));
+        } else {
+          join_conjuncts.push_back(conjunct);
+        }
+      }
+      auto left = OptimizeFilterPushDown(nlj.GetLeftPlan());
+      auto right = FilterPushDownInto(nlj.GetRightPlan(), right_conjuncts);
+      auto predicate = RewriteExpressionForJoin(Conjoin(join_conjuncts), left_width, right_width);
+      return std::make_shared<NestedLoopJoinPlanNode>(nlj.output_schema_, std::move(left), std::move(right),
+                                                      std::move(predicate), JoinType::LEFT);
+    }
+  }
+
+  // The join ordering puts a table's filters above whatever stands for the table: here, a SEMI join on it.
+  if (const auto *filter = dynamic_cast<const FilterPlanNode *>(plan.get());
+      filter != nullptr && AsSemiOrAnti(*filter->GetChildPlan()) != nullptr) {
+    std::vector<AbstractExpressionRef> conjuncts;
+    SplitConjuncts(filter->GetPredicate(), conjuncts);
+    return FilterPushDownInto(filter->GetChildPlan(), conjuncts);
   }
 
   std::vector<AbstractPlanNodeRef> children;

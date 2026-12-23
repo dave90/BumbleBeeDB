@@ -87,11 +87,20 @@ class HashJoinPlanNode : public AbstractPlanNode {
   /** The join type. SEMI/ANTI emit left rows only (output schema = left schema). */
   JoinType join_type_;
   /**
+   * The rest of the join condition: what is not a key equality, over `#0` (left) and `#1` (right), or
+   * null. Two rows match only if it holds too, so a LEFT join pads a row whose key matches all fail it.
+   * INNER and LEFT only.
+   */
+  AbstractExpressionRef residual_;
+  /**
    * IN / NOT IN three-valued NULL semantics (SEMI/ANTI only): a NULL probe key never qualifies,
    * and a NULL key anywhere in the build side makes NOT IN (ANTI) emit nothing at all. Plain
    * EXISTS / NOT EXISTS joins leave this false: there a NULL key row simply never matches.
    */
   bool null_aware_{false};
+  /** SEMI/ANTI: hash the left input and stream the right one, instead of the other way round. A choice of
+   * speed only; whoever lowers the join may ignore it. */
+  bool build_left_{false};
   /**
    * Build-side columns some ancestor actually reads (set by OptimizeColumnPruning when
    * `build_live_annotated_`; possibly empty — a SEMI/ANTI join, or a query reading only probe
@@ -102,7 +111,7 @@ class HashJoinPlanNode : public AbstractPlanNode {
    */
   std::vector<idx_t> build_live_columns_;
   bool build_live_annotated_{false};
-  /** The same for the PROBE child. Only the out-of-core join, which stores the probe side too, uses it. */
+  /** The same for the PROBE child, for the joins that store it: the out-of-core one, and `build_left_`. */
   std::vector<idx_t> probe_live_columns_;
 
  protected:

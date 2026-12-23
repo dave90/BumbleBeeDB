@@ -12,6 +12,7 @@
 
 #include "execution/operator/join/physical_hash_join.h"
 
+#include <algorithm>
 #include <memory>
 #include <mutex>  // NOLINT
 #include <utility>
@@ -21,6 +22,7 @@
 #include "common/exception.h"
 #include "execution/expression_executor.h"
 #include "execution/expressions/abstract_expression.h"
+#include "execution/join/join_residual.h"
 #include "execution/prl_hash_table.h"
 #include "parallel/pipeline.h"
 #include "parallel/pipeline_builder.h"
@@ -80,12 +82,15 @@ struct HashJoinGlobalOperatorState : GlobalOperatorState {
 struct HashJoinLocalOperatorState : LocalOperatorState {
   std::unique_ptr<ExpressionExecutor> key_exec_;  // probe keys
   std::vector<LogicalType> key_types_;
-  bool have_matches_{false};
-  // The joined pairs of the current probe chunk, in probe-row order. A null address is a LEFT probe
-  // row that matched nothing: emitted once with the build columns NULL.
-  std::vector<data_ptr_t> match_addrs_;
-  std::vector<sel_t> match_rows_;
-  idx_t cursor_{0};
+  bool probing_{false};    // part-way through a probe chunk
+  bool exhausted_{false};  // every pair of that chunk was collected
+  // The pairs collected and not emitted yet: never more than two vectors, so the memory a probe takes
+  // does not depend on how many rows share a key. A null address is a LEFT probe row that matched
+  // nothing: emitted once with the build columns NULL.
+  std::vector<data_ptr_t> pair_addrs_ = std::vector<data_ptr_t>(2 * STANDARD_VECTOR_SIZE);
+  std::vector<sel_t> pair_rows_ = std::vector<sel_t>(2 * STANDARD_VECTOR_SIZE);
+  idx_t pair_count_{0};
+  idx_t emitted_{0};  // how many of them the last output batch, which may still be in use, took
   // Per-chunk scratch, allocated once per task. The probe side of a big join runs this path tens of
   // thousands of times, so every buffer here used to be a malloc (and, for the zeroed ones, a
   // memset) per 1024 rows.
@@ -95,9 +100,8 @@ struct HashJoinLocalOperatorState : LocalOperatorState {
   SelectionVector out_sel_{static_cast<idx_t>(STANDARD_VECTOR_SIZE)};
   std::vector<uint8_t> matched_;
   std::vector<uint8_t> null_key_;
-  std::vector<data_ptr_t> probe_addrs_;
-  std::vector<sel_t> probe_rows_;
   PRLHashTable::ProbeState probe_state_;
+  std::unique_ptr<JoinResidual> residual_;  // null without a residual condition
 };
 
 auto PhysicalHashJoin::GetGlobalSinkState(ClientContext & /*context*/) const -> std::unique_ptr<GlobalSinkState> {
@@ -123,8 +127,8 @@ auto PhysicalHashJoin::Sink(ExecutionContext &context, DataChunk &input, GlobalS
   // Reserve the build batch against the query budget (once per chunk). On overflow, bail with the logical
   // node so the driver re-lowers just this join to the grace hash join (which handles INNER and LEFT)
   // and retries — no spill code here, so the in-memory fast path is unchanged when the build fits.
-  // EstimatedBytes counts string payloads too; the +16/row covers the row-layout bookkeeping.
-  const idx_t bytes = input.EstimatedBytes() + input.GetSize() * 16;
+  // EstimatedBytes counts string payloads too; the +24/row covers the row's address, hash and next pointer.
+  const idx_t bytes = input.EstimatedBytes() + input.GetSize() * 24;
   if (!context.client_.mem_.TryReserve(bytes)) {
     throw MemoryLimitException(logical_source_);
   }
@@ -164,8 +168,17 @@ void PhysicalHashJoin::Combine(ExecutionContext & /*context*/, GlobalSinkState &
   }
 }
 
+auto PhysicalHashJoin::FinalizeTaskCount(ClientContext & /*context*/, const GlobalSinkState &gstate) const -> idx_t {
+  const auto &gs = static_cast<const HashJoinGlobalSinkState &>(gstate);
+  if (gs.ht_ == nullptr || gs.ht_->DirectoryBuildTasks() == 1) {
+    return 1;
+  }
+  gs.ht_->BeginDirectoryBuild();  // asked once, before the tasks exist: the place for what they all need
+  return gs.ht_->DirectoryBuildTasks();
+}
+
 auto PhysicalHashJoin::Finalize(ClientContext & /*context*/, GlobalSinkState &gstate, idx_t /*stage*/,
-                                idx_t /*task_idx*/, idx_t /*task_count*/) const -> SinkFinalizeType {
+                                idx_t /*task_idx*/, idx_t task_count) const -> SinkFinalizeType {
   auto &gs = static_cast<HashJoinGlobalSinkState &>(gstate);
   if (gs.ht_ == nullptr) {
     gs.ht_ = MakeJoinTable(*this);  // no sink task ran: an empty table, so the probe can assume one
@@ -184,8 +197,12 @@ auto PhysicalHashJoin::Finalize(ClientContext & /*context*/, GlobalSinkState &gs
                                                                          : SinkFinalizeType::READY;
   }
   // The rows are already materialized (scattered in parallel by the sink tasks); all that remains is
-  // one directory pass over the stored (hash, address) pairs.
-  gs.ht_->BuildDirectory();
+  // the directory over the stored (hash, address) pairs.
+  if (task_count > 1) {
+    gs.ht_->BuildDirectoryPartitions();
+  } else {
+    gs.ht_->BuildDirectory();
+  }
   return SinkFinalizeType::READY;
 }
 
@@ -217,45 +234,57 @@ auto PhysicalHashJoin::GetLocalOperatorState(ExecutionContext & /*context*/) con
     ls->key_types_.push_back(k->GetReturnType().GetType());
   }
   ls->key_chunk_.InitializeEmpty(ls->key_types_);  // written by Reference, never allocated into
+  if (residual_ != nullptr) {
+    ls->residual_ = std::make_unique<JoinResidual>(
+        *residual_, /*build_is_left=*/BuildChildIdx() == 0,
+        [this](idx_t col) {
+          const auto it = std::find(live_build_columns_.begin(), live_build_columns_.end(), col);
+          BUMBLEBEE_ENSURE(it != live_build_columns_.end(), "a join's residual condition reads a column it dropped");
+          return BuildKeys().size() + static_cast<idx_t>(it - live_build_columns_.begin());
+        },
+        [](idx_t col) { return col; });
+  }
   return ls;
 }
 
-/**
- * @brief Key one probe chunk and collect its joined (build address, probe row) pairs in probe order.
- *
- * For LEFT the matches are merged with the unmatched probe rows, so every preserved row appears —
- * matched rows once per match, the rest (including NULL-keyed rows) once with a null address.
- */
-static void CollectMatches(PRLHashTable &ht, HashJoinLocalOperatorState &ls, DataChunk &input, bool left,
-                           std::vector<data_ptr_t> &out_addrs, std::vector<sel_t> &out_rows) {
-  const idx_t count = input.GetSize();
-  auto &key_chunk = ls.key_chunk_;
-  ls.key_exec_->Execute(input, key_chunk);
-  key_chunk.Hash(ls.hashes_);
-  const idx_t n_valid = PRLHashTable::NonNullKeyRows(key_chunk, ls.valid_sel_);
+/** @brief Key and hash a new probe chunk, and look it up in the table. */
+static void StartProbe(const PRLHashTable &ht, HashJoinLocalOperatorState &ls, DataChunk &input) {
+  ls.key_exec_->Execute(input, ls.key_chunk_);
+  ls.key_chunk_.Hash(ls.hashes_);
+  const idx_t n_valid = PRLHashTable::NonNullKeyRows(ls.key_chunk_, ls.valid_sel_);
+  ht.BeginProbe(ls.probe_state_, ls.hashes_, ls.key_chunk_, ls.valid_sel_, n_valid);
+}
 
-  if (!left) {
-    ht.Probe(ls.probe_state_, ls.hashes_, key_chunk, ls.valid_sel_, n_valid, out_addrs, out_rows);
-    return;
-  }
-  auto &addrs = ls.probe_addrs_;
-  auto &rows = ls.probe_rows_;
-  addrs.clear();
-  rows.clear();
-  ls.matched_.assign(count, 0);
-  ht.Probe(ls.probe_state_, ls.hashes_, key_chunk, ls.valid_sel_, n_valid, addrs, rows, &ls.matched_);
-  idx_t p = 0;
-  for (idx_t i = 0; i < count; i++) {
-    if (ls.matched_[i] != 0) {
-      while (p < rows.size() && rows[p] == i) {
-        out_addrs.push_back(addrs[p]);
-        out_rows.push_back(rows[p]);
-        p++;
+/**
+ * @brief Collect joined pairs of the current probe chunk until there is a vector of them, or no more.
+ *
+ * For LEFT the probe rows without a match (NULL-keyed ones included) follow the last pair, with a null
+ * address: only then is it known which they are.
+ */
+static void CollectPairs(const PRLHashTable &ht, HashJoinLocalOperatorState &ls, DataChunk &input, bool left) {
+  while (!ls.exhausted_ && ls.pair_count_ < STANDARD_VECTOR_SIZE) {
+    auto *addrs = ls.pair_addrs_.data() + ls.pair_count_;
+    auto *rows = ls.pair_rows_.data() + ls.pair_count_;
+    idx_t n = ht.NextMatches(ls.probe_state_, ls.key_chunk_, addrs, rows);
+    if (n == 0) {
+      ls.exhausted_ = true;
+      for (idx_t i = 0; left && i < input.GetSize(); i++) {
+        if (ls.matched_[i] == 0) {
+          addrs[n] = nullptr;
+          rows[n] = static_cast<sel_t>(i);
+          n++;
+        }
       }
-    } else {
-      out_addrs.push_back(nullptr);
-      out_rows.push_back(static_cast<sel_t>(i));
+      ls.pair_count_ += n;
+      return;
     }
+    if (ls.residual_ != nullptr) {
+      n = ls.residual_->FilterPairs(ht.GetLayout(), input, addrs, rows, n);
+    }
+    for (idx_t i = 0; left && i < n; i++) {
+      ls.matched_[rows[i]] = 1;
+    }
+    ls.pair_count_ += n;
   }
 }
 
@@ -266,10 +295,10 @@ static void CollectMatches(PRLHashTable &ht, HashJoinLocalOperatorState &ls, Dat
  */
 static void EmitBatch(const PRLHashTable &ht, idx_t key_count, const std::vector<idx_t> &live_cols,
                       const HashJoinGlobalOperatorState &gop, DataChunk &input, DataChunk &output,
-                      std::vector<data_ptr_t> &addrs, std::vector<sel_t> &rows, idx_t offset, idx_t n,
-                      idx_t build_offset, idx_t probe_offset) {
-  Vector addr_vec{LogicalType{LogicalTypeId::UBIGINT}, reinterpret_cast<data_ptr_t>(addrs.data() + offset)};
-  SelectionVector probe_sel(rows.data() + offset);
+                      std::vector<data_ptr_t> &addrs, std::vector<sel_t> &rows, idx_t n, idx_t build_offset,
+                      idx_t probe_offset) {
+  Vector addr_vec{LogicalType{LogicalTypeId::UBIGINT}, reinterpret_cast<data_ptr_t>(addrs.data())};
+  SelectionVector probe_sel(rows.data());
   SelectionVector identity;
   for (idx_t k = 0; k < live_cols.size(); k++) {
     RowOperations::Gather(ht.GetLayout(), addr_vec, identity, output.data_[build_offset + live_cols[k]], identity, n,
@@ -300,11 +329,8 @@ auto PhysicalHashJoin::Execute(ExecutionContext & /*context*/, DataChunk &input,
 
     auto &matched = ls.matched_;
     matched.assign(count, 0);
-    if (ht.Count() > 0) {
-      ls.probe_addrs_.clear();  // pair lists are unused: only the matched flags matter here
-      ls.probe_rows_.clear();
-      ht.Probe(ls.probe_state_, ls.hashes_, key_chunk, valid_sel, n_valid, ls.probe_addrs_, ls.probe_rows_, &matched);
-    }
+    ht.BeginProbe(ls.probe_state_, ls.hashes_, key_chunk, valid_sel, n_valid);
+    ht.MarkMatched(ls.probe_state_, key_chunk, matched);
 
     // A NULL probe key never matched anything, so ANTI would emit it — correct for NOT EXISTS, but
     // IN's three-valued logic says `NULL NOT IN (non-empty)` is unknown, never true; null-aware
@@ -331,29 +357,37 @@ auto PhysicalHashJoin::Execute(ExecutionContext & /*context*/, DataChunk &input,
     return OperatorResultType::NEED_MORE_INPUT;
   }
 
-  if (!ls.have_matches_) {
-    ls.match_addrs_.clear();
-    ls.match_rows_.clear();
-    ls.cursor_ = 0;
-    CollectMatches(ht, ls, input, left, ls.match_addrs_, ls.match_rows_);
-    ls.have_matches_ = true;
+  if (!ls.probing_) {
+    ls.probing_ = true;
+    ls.exhausted_ = false;
+    ls.pair_count_ = 0;
+    if (left) {
+      ls.matched_.assign(input.GetSize(), 0);
+    }
+    StartProbe(ht, ls, input);
+  } else {
+    // Drop the pairs the last batch took. Not earlier: that batch selected its rows through this buffer.
+    ls.pair_count_ -= ls.emitted_;
+    std::copy_n(ls.pair_addrs_.begin() + static_cast<std::ptrdiff_t>(ls.emitted_), ls.pair_count_,
+                ls.pair_addrs_.begin());
+    std::copy_n(ls.pair_rows_.begin() + static_cast<std::ptrdiff_t>(ls.emitted_), ls.pair_count_,
+                ls.pair_rows_.begin());
   }
+  CollectPairs(ht, ls, input, left);
 
   // Output = left ++ right: for INNER the build side IS the left input (build columns first); for
   // LEFT the preserved probe side is the left input, the build columns follow.
-  const idx_t total = ls.match_rows_.size();
-  const idx_t n = std::min<idx_t>(STANDARD_VECTOR_SIZE, total - ls.cursor_);
+  const idx_t n = std::min<idx_t>(STANDARD_VECTOR_SIZE, ls.pair_count_);
   if (n > 0) {
     const idx_t build_cols = left ? output.ColumnCount() - left_column_count_ : left_column_count_;
-    EmitBatch(ht, BuildKeys().size(), live_build_columns_, gop, input, output, ls.match_addrs_, ls.match_rows_,
-              ls.cursor_, n,
+    EmitBatch(ht, BuildKeys().size(), live_build_columns_, gop, input, output, ls.pair_addrs_, ls.pair_rows_, n,
               /*build_offset=*/left ? left_column_count_ : 0, /*probe_offset=*/left ? 0 : build_cols);
   }
   output.SetCardinality(n);
-  ls.cursor_ += n;
+  ls.emitted_ = n;
 
-  if (ls.cursor_ >= total) {
-    ls.have_matches_ = false;  // this probe chunk is fully joined; ask for the next
+  if (ls.exhausted_ && n == ls.pair_count_) {
+    ls.probing_ = false;  // this probe chunk is fully joined; ask for the next
     return OperatorResultType::NEED_MORE_INPUT;
   }
   return OperatorResultType::HAVE_MORE_OUTPUT;  // more matches for the SAME input chunk

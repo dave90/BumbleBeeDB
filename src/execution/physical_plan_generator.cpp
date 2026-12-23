@@ -13,6 +13,7 @@
 #include "execution/physical_plan_generator.h"
 
 #include <memory>
+#include <numeric>
 #include <utility>
 
 #include "catalog/catalog.h"
@@ -25,6 +26,7 @@
 #include "execution/expressions/column_value_expression.h"
 #include "execution/operator/filter/physical_filter.h"
 #include "execution/operator/helper/physical_result_collector.h"
+#include "execution/operator/join/physical_build_left_semi_join.h"
 #include "execution/operator/join/physical_grace_hash_join.h"
 #include "execution/operator/join/physical_hash_join.h"
 #include "execution/operator/join/physical_nested_loop_join.h"
@@ -305,6 +307,8 @@ auto PhysicalPlanGenerator::CreateHashJoin(const AbstractPlanNodeRef &plan) -> s
   auto left_keys = hj.LeftJoinKeyExpressions();
   auto right_keys = hj.RightJoinKeyExpressions();
   CoerceJoinKeys(left_keys, right_keys);
+  BUMBLEBEE_ENSURE(hj.residual_ == nullptr || hj.GetJoinType() == JoinType::INNER || hj.GetJoinType() == JoinType::LEFT,
+                   "only INNER and LEFT hash joins take a residual condition");
   std::unique_ptr<PhysicalOperator> op;
   // Both variants pick their build/probe side from the join type internally (the preserved side of a
   // LEFT join always streams as the probe), so INNER and LEFT may both lower — or be re-lowered on a
@@ -317,7 +321,17 @@ auto PhysicalPlanGenerator::CreateHashJoin(const AbstractPlanNodeRef &plan) -> s
     if (hj.build_live_annotated_) {
       grace_join->SetLiveColumns(hj.build_live_columns_, hj.probe_live_columns_);
     }
+    grace_join->residual_ = hj.residual_;
     op = std::move(grace_join);
+  } else if (hj.build_left_ && !UseExternal(plan)) {
+    // Forced external, it is lowered below instead: hashing the right side is its second chance.
+    std::vector<idx_t> live = hj.probe_live_columns_;
+    if (!hj.build_live_annotated_) {
+      live.resize(left_cols);
+      std::iota(live.begin(), live.end(), idx_t{0});
+    }
+    op = std::make_unique<PhysicalBuildLeftSemiJoin>(plan->output_schema_, left_keys, right_keys, hj.GetJoinType(),
+                                                     std::move(live), std::move(left), std::move(right));
   } else {
     auto hash_join = std::make_unique<PhysicalHashJoin>(plan->output_schema_, left_keys, right_keys, hj.GetJoinType(),
                                                         left_cols, std::move(left), std::move(right));
@@ -325,6 +339,7 @@ auto PhysicalPlanGenerator::CreateHashJoin(const AbstractPlanNodeRef &plan) -> s
     if (hj.build_live_annotated_) {
       hash_join->SetLiveBuildColumns(hj.build_live_columns_);
     }
+    hash_join->residual_ = hj.residual_;
     op = std::move(hash_join);
   }
   op->logical_source_ = plan.get();  // so a build overflow can name this node for the retry

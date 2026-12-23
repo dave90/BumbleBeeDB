@@ -97,7 +97,8 @@ class PhysicalGraceHashJoin : public PhysicalOperator {
   void BuildPipelines(Pipeline &current, PipelineBuilder &builder) const override;
 
   auto ParamsToString() const -> std::string override {
-    return "{ type=" + std::string(join_type_ == JoinType::INNER ? "Inner" : "Left") + ", partitioned }";
+    return "{ type=" + std::string(join_type_ == JoinType::INNER ? "Inner" : "Left") + ", partitioned" +
+           (residual_ != nullptr ? ", residual=" + residual_->ToString() : "") + " }";
   }
 
   std::vector<AbstractExpressionRef> left_keys_;
@@ -107,6 +108,8 @@ class PhysicalGraceHashJoin : public PhysicalOperator {
   std::vector<OrderModifiers> key_modifiers_;
   std::vector<idx_t> live_build_columns_;
   std::vector<idx_t> live_probe_columns_;
+  /** The rest of the join condition, tested on key matches; or null (see HashJoinPlanNode::residual_). */
+  AbstractExpressionRef residual_;
   /** What a build partition stores: the evaluated keys, then the live columns. */
   SchemaRef build_schema_;
   /** What a probe partition stores, the same way. */

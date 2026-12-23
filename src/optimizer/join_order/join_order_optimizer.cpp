@@ -12,9 +12,12 @@
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -26,10 +29,15 @@
 #include "execution/expressions/constant_value_expression.h"
 #include "execution/expressions/in_expression.h"
 #include "execution/expressions/logic_expression.h"
+#include "execution/plans/aggregation_plan.h"
 #include "execution/plans/filter_plan.h"
+#include "execution/plans/hash_join_plan.h"
+#include "execution/plans/limit_plan.h"
 #include "execution/plans/nested_loop_join_plan.h"
 #include "execution/plans/projection_plan.h"
 #include "execution/plans/seq_scan_plan.h"
+#include "execution/plans/topn_plan.h"
+#include "execution/plans/values_plan.h"
 #include "optimizer/join_order/join_graph.h"
 #include "optimizer/optimizer.h"
 
@@ -101,6 +109,17 @@ static auto IsEquiEdge(const AbstractExpressionRef &pred, const std::vector<uint
          dynamic_cast<const ColumnValueExpression *>(cmp->GetChildAt(1).get()) != nullptr;
 }
 
+/** @brief Is `pred`, a term of a join's own predicate, an equality between a column of each input? */
+static auto IsKeyEquality(const AbstractExpressionRef &pred) -> bool {
+  const auto *cmp = dynamic_cast<const ComparisonExpression *>(pred.get());
+  if (cmp == nullptr || cmp->comp_type_ != ComparisonType::Equal) {
+    return false;
+  }
+  const auto *l = dynamic_cast<const ColumnValueExpression *>(cmp->GetChildAt(0).get());
+  const auto *r = dynamic_cast<const ColumnValueExpression *>(cmp->GetChildAt(1).get());
+  return l != nullptr && r != nullptr && l->GetTupleIdx() != r->GetTupleIdx();
+}
+
 /** @brief The plan's cost: the sum of every internal join's estimated output cardinality (C_out). */
 static auto SumInternalCardinalities(const JoinTreeNode *node) -> double {
   if (node == nullptr || node->IsLeaf()) {
@@ -121,7 +140,8 @@ static auto LeftDeepCost(const JoinGraph &graph, const CardinalityEstimator &est
   double total = 0;
   for (idx_t k = 1; k < relations.size(); k++) {
     const auto leaf = RelationSet::Singleton(k);
-    const double card = estimator.EstimateJoin(acc_card, relations[k].cardinality_, graph.EdgesCrossing(acc, leaf));
+    const double card =
+        estimator.EstimateJoin(acc_card, relations[k].cardinality_, graph.EdgesCrossing(acc, leaf), relations);
     total += card;
     acc = acc.Union(leaf);
     acc_card = card;
@@ -177,6 +197,14 @@ struct PendingEdge {
   bool is_equi_;
   uint32_t a_;  // the two equi-key flat columns (meaningful only when is_equi_)
   uint32_t b_;
+};
+
+/** @brief A key equality that follows from the written ones (see AddEdgesWithKeyNdv). */
+struct ImpliedEdge {
+  RelationSet refs_;
+  AbstractExpressionRef pred_;
+  double ndv_;
+  int64_t key_class_;
 };
 
 /** @brief Collect a region's leaves in left-to-right (flat-schema) order, descending only through
@@ -372,9 +400,14 @@ static auto ClassifyRegionConjuncts(const std::vector<AbstractExpressionRef> &co
  * class's distinct count ≈ the smallest table row count in it (the PK/dimension side bounds the
  * key). This is what makes a low-cardinality key (nationkey ≈ 25) read as near-cartesian without
  * any scan.
+ *
+ * @param implied Gets the equalities the query implies without writing them. `p = l AND ps = l` implies
+ *        `p = ps`, without which the search cannot join p with ps before it joins l. They are left out of
+ *        the graph because the FROM order cannot use them.
  */
 static void AddEdgesWithKeyNdv(JoinGraph &graph, const std::vector<PendingEdge> &pending,
-                               const std::vector<JoinRelation> &relations, idx_t flat_width) {
+                               const std::vector<JoinRelation> &relations, idx_t flat_width,
+                               std::vector<ImpliedEdge> &implied) {
   std::vector<uint32_t> uf(flat_width);
   std::iota(uf.begin(), uf.end(), 0U);
   std::function<uint32_t(uint32_t)> find = [&](uint32_t x) {
@@ -392,7 +425,7 @@ static void AddEdgesWithKeyNdv(JoinGraph &graph, const std::vector<PendingEdge> 
   std::unordered_map<uint32_t, double> class_ndv;
   auto note_ndv = [&](uint32_t flat) {
     const auto root = find(flat);
-    const double card = relations[OwnerLeaf(relations, flat)].cardinality_;
+    const double card = relations[OwnerLeaf(relations, flat)].unfiltered_rows_;
     const auto it = class_ndv.find(root);
     class_ndv[root] = it == class_ndv.end() ? card : std::min(it->second, card);
   };
@@ -402,8 +435,54 @@ static void AddEdgesWithKeyNdv(JoinGraph &graph, const std::vector<PendingEdge> 
       note_ndv(e.b_);
     }
   }
+
+  // The columns of each class, in flat order (a std::map, so the edges come out in a fixed order).
+  std::map<uint32_t, std::map<uint32_t, AbstractExpressionRef>> members;
+  std::set<std::pair<uint32_t, uint32_t>> written;
   for (const auto &e : pending) {
-    graph.AddEdge(e.refs_, e.pred_, e.is_equi_, e.is_equi_ ? class_ndv[find(e.a_)] : 0.0);
+    if (e.is_equi_) {
+      const auto &cmp = dynamic_cast<const ComparisonExpression &>(*e.pred_);
+      auto &columns = members[find(e.a_)];
+      columns[e.a_] = cmp.GetChildAt(0);
+      columns[e.b_] = cmp.GetChildAt(1);
+      written.insert(std::minmax(e.a_, e.b_));
+    }
+  }
+  // A class can be closed only if its columns have one type (equality across types is not transitive:
+  // '1' = 1 and 1 = '01', but '1' <> '01') and come from different relations (joining on one of a
+  // relation's two columns would not check the other).
+  std::set<uint32_t> closed;
+  for (const auto &[root, columns] : members) {
+    std::set<idx_t> owners;
+    bool same_type = true;
+    for (const auto &[flat, expr] : columns) {
+      owners.insert(OwnerLeaf(relations, flat));
+      same_type &= expr->GetReturnType().GetType() == columns.begin()->second->GetReturnType().GetType();
+    }
+    if (same_type && owners.size() == columns.size()) {
+      closed.insert(root);
+    }
+  }
+  for (const auto &e : pending) {
+    if (!e.is_equi_) {
+      graph.AddEdge(e.refs_, e.pred_, false);
+      continue;
+    }
+    const auto root = find(e.a_);
+    graph.AddEdge(e.refs_, e.pred_, true, class_ndv[root], root, closed.contains(root));
+  }
+  for (const auto root : closed) {
+    const auto &columns = members[root];
+    for (auto a = columns.begin(); a != columns.end(); ++a) {
+      for (auto b = std::next(a); b != columns.end(); ++b) {
+        if (!written.contains({a->first, b->first})) {
+          const auto refs = RelationSet::Singleton(OwnerLeaf(relations, a->first))
+                                .Union(RelationSet::Singleton(OwnerLeaf(relations, b->first)));
+          implied.push_back({refs, std::make_shared<ComparisonExpression>(a->second, b->second, ComparisonType::Equal),
+                             class_ndv[root], root});
+        }
+      }
+    }
   }
 }
 
@@ -447,7 +526,11 @@ static auto EmitJoinTree(const JoinTreeNode *tree_node, const JoinGraph &graph,
 
   // Re-index each crossing predicate from the flat frame into this join's #0 (left) / #1 (right).
   std::vector<AbstractExpressionRef> preds;
+  std::set<int64_t> joined_classes;
   for (const auto *edge : graph.EdgesCrossing(left_set, right_set)) {
+    if (edge->closed_ && !joined_classes.insert(edge->key_class_).second) {
+      continue;  // implied by the class's edge already on this join
+    }
     preds.push_back(Reindex(edge->predicate_, [&](uint32_t f) -> std::pair<uint32_t, uint32_t> {
       const auto owner = OwnerLeaf(relations, f);
       if (left_set.Contains(owner)) {
@@ -467,6 +550,107 @@ static auto EmitJoinTree(const JoinTreeNode *tree_node, const JoinGraph &graph,
   std::vector<idx_t> order = left.leaf_order_;
   order.insert(order.end(), right.leaf_order_.begin(), right.leaf_order_.end());
   return Emitted{join, std::move(order)};
+}
+
+/** @brief The size of an inner join of two subplans on `keys` equalities and `residuals` other conditions. */
+static auto InnerJoinSize(const PlanSize &left, const PlanSize &right, idx_t keys, idx_t residuals) -> PlanSize {
+  // Without a key it is a cross product. With one, the FK→PK guess of CardinalityEstimator: every row of
+  // the bigger side finds its one match, unless the smaller side lost it to a filter.
+  auto join = [&](double l, double r, double l_all, double r_all) {
+    return keys == 0 ? l * r : l * r / std::max(1.0, std::min(l_all, r_all));
+  };
+  PlanSize size{join(left.rows_, right.rows_, left.unfiltered_rows_, right.unfiltered_rows_),
+                join(left.unfiltered_rows_, right.unfiltered_rows_, left.unfiltered_rows_, right.unfiltered_rows_)};
+  for (idx_t i = 0; i < residuals; i++) {
+    size.rows_ *= CardinalityEstimator::RESIDUAL_SELECTIVITY;
+  }
+  return size;
+}
+
+auto Optimizer::EstimatePlanSize(const AbstractPlanNode &plan) -> PlanSize {
+  constexpr double UNKNOWN_ROWS = 1000;
+  constexpr double GROUPS_PER_ROW = 0.1;
+  constexpr double SEMI_SELECTIVITY = 0.2;
+  const auto child = [&](idx_t i) { return EstimatePlanSize(*plan.GetChildAt(i)); };
+  // A row count of 0 would make every join above look free.
+  const auto at_least_one = [](PlanSize size) {
+    return PlanSize{std::max(1.0, size.rows_), std::max(1.0, size.unfiltered_rows_)};
+  };
+  const auto capped = [&](PlanSize size, double limit) {
+    const double rows = std::min(size.rows_, limit);
+    return at_least_one({rows, rows});
+  };
+
+  switch (plan.GetType()) {
+    case PlanType::SeqScan: {
+      const auto &scan = dynamic_cast<const SeqScanPlanNode &>(plan);
+      const auto rows = static_cast<double>(EstimatedCardinality(scan.table_name_).value_or(UNKNOWN_ROWS));
+      const double selectivity = scan.filter_predicate_ != nullptr ? FilterSelectivity(scan.filter_predicate_) : 1.0;
+      return at_least_one({rows * selectivity, rows});
+    }
+    case PlanType::Filter: {
+      auto size = child(0);
+      size.rows_ *= FilterSelectivity(dynamic_cast<const FilterPlanNode &>(plan).GetPredicate());
+      return at_least_one(size);
+    }
+    case PlanType::Projection:
+    case PlanType::Sort:
+      return child(0);
+    case PlanType::Limit: {
+      const auto limit = dynamic_cast<const LimitPlanNode &>(plan).GetLimit();
+      return limit.has_value() ? capped(child(0), static_cast<double>(*limit)) : child(0);
+    }
+    case PlanType::TopN:
+      return capped(child(0), static_cast<double>(dynamic_cast<const TopNPlanNode &>(plan).GetN()));
+    case PlanType::Values:
+      return at_least_one({static_cast<double>(dynamic_cast<const ValuesPlanNode &>(plan).GetValues().size()),
+                           static_cast<double>(dynamic_cast<const ValuesPlanNode &>(plan).GetValues().size())});
+    case PlanType::Aggregation: {
+      if (dynamic_cast<const AggregationPlanNode &>(plan).GetGroupBys().empty()) {
+        return {1, 1};
+      }
+      const double groups = child(0).rows_ * GROUPS_PER_ROW;
+      return at_least_one({groups, groups});
+    }
+    case PlanType::NestedLoopJoin: {
+      const auto &join = dynamic_cast<const NestedLoopJoinPlanNode &>(plan);
+      const auto left = child(0);
+      std::vector<AbstractExpressionRef> conjuncts;
+      if (!IsPredicateTrue(join.Predicate())) {
+        FlattenConjuncts(join.Predicate(), conjuncts);
+      }
+      const auto keys = static_cast<idx_t>(std::count_if(conjuncts.begin(), conjuncts.end(), IsKeyEquality));
+      auto size = InnerJoinSize(left, child(1), keys, conjuncts.size() - keys);
+      if (join.GetJoinType() == JoinType::LEFT) {
+        size.rows_ = std::max(size.rows_, left.rows_);
+        size.unfiltered_rows_ = std::max(size.unfiltered_rows_, left.unfiltered_rows_);
+      }
+      return at_least_one(size);
+    }
+    case PlanType::HashJoin: {
+      const auto &join = dynamic_cast<const HashJoinPlanNode &>(plan);
+      auto left = child(0);
+      switch (join.GetJoinType()) {
+        case JoinType::SEMI:
+          left.rows_ *= SEMI_SELECTIVITY;
+          return at_least_one(left);
+        case JoinType::ANTI:
+          left.rows_ *= 1 - SEMI_SELECTIVITY;
+          return at_least_one(left);
+        default:
+          break;
+      }
+      auto size =
+          InnerJoinSize(left, child(1), join.LeftJoinKeyExpressions().size(), join.residual_ != nullptr ? 1 : 0);
+      if (join.GetJoinType() == JoinType::LEFT) {
+        size.rows_ = std::max(size.rows_, left.rows_);
+        size.unfiltered_rows_ = std::max(size.unfiltered_rows_, left.unfiltered_rows_);
+      }
+      return at_least_one(size);
+    }
+    default:
+      return {UNKNOWN_ROWS, UNKNOWN_ROWS};
+  }
 }
 
 auto Optimizer::OptimizeJoinOrder(const AbstractPlanNodeRef &plan) -> AbstractPlanNodeRef {
@@ -504,13 +688,9 @@ auto Optimizer::OptimizeJoinOrder(const AbstractPlanNodeRef &plan) -> AbstractPl
     rel.plan_ = leaf;
     rel.base_col_offset_ = offset;
     rel.col_count_ = leaf->OutputSchema().GetColumnCount();
-    // Base cardinality from the catalog for a scan; a rough default otherwise.
-    double card = 1000;
-    if (leaf->GetType() == PlanType::SeqScan) {
-      const auto &scan = dynamic_cast<const SeqScanPlanNode &>(*leaf);
-      card = static_cast<double>(EstimatedCardinality(scan.table_name_).value_or(1000));
-    }
-    rel.cardinality_ = card;
+    const auto size = EstimatePlanSize(*leaf);
+    rel.cardinality_ = size.rows_;
+    rel.unfiltered_rows_ = size.unfiltered_rows_;
     graph.AddRelation(rel);
     offset += rel.col_count_;
   }
@@ -538,20 +718,28 @@ auto Optimizer::OptimizeJoinOrder(const AbstractPlanNodeRef &plan) -> AbstractPl
     all.insert(all.end(), derived_filters.begin(), derived_filters.end());
     return std::make_shared<FilterPlanNode>(filter.output_schema_, ConjoinAll(std::move(all)), node->children_[0]);
   };
-  AddEdgesWithKeyNdv(graph, pending, relations, offset);
+  std::vector<ImpliedEdge> implied;
+  AddEdgesWithKeyNdv(graph, pending, relations, offset, implied);
 
   const CardinalityEstimator estimator;
   std::unique_ptr<JoinTreeNode> tree;
   if (leaves.size() == 2) {
     // Build-side placement only: proceed just when the FROM order would build on the bigger side
-    // (strictly bigger, so equal-size and unknown-size regions keep their current plan). Leaf size
-    // is the catalog row count discounted by FilterPushDown's crude 0.1-per-conjunct selectivity —
-    // enough to see `FROM lineitem, part WHERE part-filters...` build on the filtered part side.
+    // (strictly bigger, so equal-size and unknown-size regions keep their current plan). A filter counts
+    // as very selective here: a range is usually a narrow one (a month of `l_shipdate`), and FilterSelectivity's
+    // 0.5 a side would then build on the other table. An OR or an IN says itself how much it lets through.
+    const auto selectivity = [](const AbstractExpressionRef &filter) {
+      constexpr double NARROW = 0.1;
+      const auto *logic = dynamic_cast<const LogicExpression *>(filter.get());
+      const bool wide = (logic != nullptr && logic->logic_type_ == LogicType::Or) ||
+                        dynamic_cast<const InExpression *>(filter.get()) != nullptr;
+      return wide ? FilterSelectivity(filter) : NARROW;
+    };
     double cards[2];
     for (idx_t i = 0; i < 2; i++) {
       cards[i] = relations[i].cardinality_;
-      for (idx_t k = 0; k < single_filters[i].size(); k++) {
-        cards[i] *= 0.1;
+      for (const auto &f : single_filters[i]) {
+        cards[i] *= selectivity(f);
       }
     }
     if (cards[0] <= cards[1]) {
@@ -582,8 +770,12 @@ auto Optimizer::OptimizeJoinOrder(const AbstractPlanNodeRef &plan) -> AbstractPl
       }
       graph.SetCardinality(i, std::max(1.0, card));
     }
+    const double from_order_cost = LeftDeepCost(graph, estimator);
+    for (const auto &edge : implied) {
+      graph.AddEdge(edge.refs_, edge.pred_, /*is_equi=*/true, edge.ndv_, edge.key_class_, /*closed=*/true);
+    }
     tree = join_order_->Order(graph, estimator);
-    if (tree == nullptr || SumInternalCardinalities(tree.get()) >= LeftDeepCost(graph, estimator)) {
+    if (tree == nullptr || SumInternalCardinalities(tree.get()) >= from_order_cost) {
       return keep_from_order();
     }
   }

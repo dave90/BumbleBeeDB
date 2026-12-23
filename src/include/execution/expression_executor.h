@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -162,6 +163,48 @@ class ExpressionExecutor {
                        const SelectionVector *rows, idx_t row_count, SelectionVector &sel, SelectionVector &scratch)
       -> idx_t;
 
+  /**
+   * @brief `SelectRows` restricted to the rows `rows` (nullptr = all) names, for any predicate.
+   *
+   * An AND passes each term only the rows the previous ones kept, an OR only the rows no previous one
+   * matched, an IN over strings compares each item with the rows still unmatched.
+   *
+   * @param rows The rows to test, ascending, or nullptr.
+   * @param row_count How many rows to test.
+   * @param sel Filled with the matching rows, ascending. May not be `rows`.
+   */
+  auto SelectNarrowed(const AbstractExpression &expr, DataChunk &input, idx_t count, const SelectionVector *rows,
+                      idx_t row_count, SelectionVector &sel) -> idx_t;
+
+  /** @brief `SelectNarrowed` for a predicate without a kernel that takes the rows to test. */
+  auto SelectEvaluated(const AbstractExpression &expr, DataChunk &input, idx_t count, const SelectionVector *rows,
+                       idx_t row_count, SelectionVector &sel) -> idx_t;
+
+  /** @brief A selection with room for `count` rows, borrowed from `spare_selections_` until it goes out of scope. */
+  class BorrowedSelection {
+   public:
+    BorrowedSelection(ExpressionExecutor &owner, idx_t count);
+    ~BorrowedSelection() { owner_.spare_selections_.push_back(std::move(sel_)); }
+    BorrowedSelection(const BorrowedSelection &) = delete;
+    auto operator=(const BorrowedSelection &) -> BorrowedSelection & = delete;
+    auto operator*() -> SelectionVector & { return sel_->sel_; }
+
+    struct Sized {
+      SelectionVector sel_;
+      idx_t size_{0};
+    };
+
+   private:
+    ExpressionExecutor &owner_;
+    std::unique_ptr<Sized> sel_;
+  };
+
+  /** What `SelectEvaluated` needs to run a predicate over some of the rows. */
+  struct ViewState {
+    std::vector<idx_t> columns_;
+    DataChunk view_;
+  };
+
   /** @brief Recursively evaluate `expr` over `input` (`count` rows), returning its column vector. */
   auto Evaluate(const AbstractExpression &expr, DataChunk &input, idx_t count) -> Vector;
 
@@ -176,6 +219,8 @@ class ExpressionExecutor {
   std::unordered_map<const AbstractExpression *, ConstantInList> in_lists_;
   /** The compiled pattern of each regexp_replace node: once per thread, not per chunk. */
   std::unordered_map<const AbstractExpression *, RegexpReplacer> regexp_replacers_;
+  std::vector<std::unique_ptr<BorrowedSelection::Sized>> spare_selections_;
+  std::unordered_map<const AbstractExpression *, ViewState> view_states_;
   /** The state of each CASE node. */
   std::unordered_map<const AbstractExpression *, CaseState> case_states_;
 };

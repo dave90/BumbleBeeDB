@@ -52,6 +52,8 @@ struct RelationSet {
 struct JoinRelation {
   idx_t id_{0};
   double cardinality_{1};
+  /** Rows before any filter: what bounds the distinct values of its keys (0 = unknown). */
+  double unfiltered_rows_{0};
   AbstractPlanNodeRef plan_;  // the leaf subplan (may be null in isolated unit tests)
   idx_t base_col_offset_{0};  // this relation's first column in the region's flat schema
   idx_t col_count_{0};
@@ -70,6 +72,14 @@ struct JoinEdge {
    * among the tables joined transitively on that key (0 = unknown → size-only fallback). This is what
    * lets the estimator see a low-cardinality key (e.g. nationkey ≈ 25) as a near-cross-product. */
   double ndv_{0};
+  /** For an equi edge: which group of columns made equal by the query its key belongs to (-1 = unknown). */
+  int64_t key_class_{-1};
+  /**
+   * True if every two relations with a column in this key's class have an edge between them. Joining two
+   * subtrees then needs only ONE of the class's crossing edges: each subtree already made its own columns
+   * of the class equal.
+   */
+  bool closed_{false};
 
   /** @return True if this predicate first becomes evaluable at the join of `a` and `b`: it references
    * relations on both sides and none outside their union. */
@@ -88,8 +98,9 @@ class JoinGraph {
     return id;
   }
 
-  void AddEdge(RelationSet relations, AbstractExpressionRef predicate, bool is_equi, double ndv = 0) {
-    edges_.push_back(JoinEdge{relations, std::move(predicate), is_equi, ndv});
+  void AddEdge(RelationSet relations, AbstractExpressionRef predicate, bool is_equi, double ndv = 0,
+               int64_t key_class = -1, bool closed = false) {
+    edges_.push_back(JoinEdge{relations, std::move(predicate), is_equi, ndv, key_class, closed});
   }
 
   auto Relations() const -> const std::vector<JoinRelation> & { return relations_; }

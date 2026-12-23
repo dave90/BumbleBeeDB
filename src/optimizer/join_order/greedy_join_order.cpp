@@ -43,7 +43,8 @@ auto GreedyJoinOrder::Order(const JoinGraph &graph, const CardinalityEstimator &
     for (idx_t i = 0; i < subtrees.size(); i++) {
       for (idx_t j = i + 1; j < subtrees.size(); j++) {
         const auto crossing = graph.EdgesCrossing(subtrees[i]->relations_, subtrees[j]->relations_);
-        const double card = estimator.EstimateJoin(subtrees[i]->cardinality_, subtrees[j]->cardinality_, crossing);
+        const double card =
+            estimator.EstimateJoin(subtrees[i]->cardinality_, subtrees[j]->cardinality_, crossing, graph.Relations());
         if (card < best_card) {
           best_card = card;
           best_i = i;
