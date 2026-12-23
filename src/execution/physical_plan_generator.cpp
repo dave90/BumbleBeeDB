@@ -312,8 +312,12 @@ auto PhysicalPlanGenerator::CreateHashJoin(const AbstractPlanNodeRef &plan) -> s
   // lower in-memory, so a build overflow there surfaces the MemoryLimitException instead of retrying.
   const bool semi_or_anti = hj.GetJoinType() == JoinType::SEMI || hj.GetJoinType() == JoinType::ANTI;
   if (UseExternal(plan) && !semi_or_anti) {
-    op = std::make_unique<PhysicalGraceHashJoin>(plan->output_schema_, left_keys, right_keys, hj.GetJoinType(),
-                                                 left_cols, std::move(left), std::move(right));
+    auto grace_join = std::make_unique<PhysicalGraceHashJoin>(
+        plan->output_schema_, left_keys, right_keys, hj.GetJoinType(), left_cols, std::move(left), std::move(right));
+    if (hj.build_live_annotated_) {
+      grace_join->SetLiveColumns(hj.build_live_columns_, hj.probe_live_columns_);
+    }
+    op = std::move(grace_join);
   } else {
     auto hash_join = std::make_unique<PhysicalHashJoin>(plan->output_schema_, left_keys, right_keys, hj.GetJoinType(),
                                                         left_cols, std::move(left), std::move(right));

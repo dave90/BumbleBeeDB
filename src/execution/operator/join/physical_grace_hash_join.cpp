@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <memory>
 #include <mutex>  // NOLINT
+#include <numeric>
 #include <utility>
 #include <vector>
 
@@ -60,21 +61,90 @@ static void EnsurePartitions(std::vector<std::unique_ptr<SpillCollection>> &part
   }
 }
 
+/** @brief The key columns of a spilled chunk, which lead it (see PhysicalGraceHashJoin::build_schema_). */
+static auto KeysOf(DataChunk &chunk, const std::vector<LogicalType> &key_types) -> DataChunk {
+  DataChunk keys;
+  keys.InitializeEmpty(key_types);
+  for (idx_t c = 0; c < key_types.size(); c++) {
+    keys.data_[c].Reference(chunk.data_[c]);
+  }
+  keys.SetCardinality(chunk.GetSize());
+  return keys;
+}
+
 /**
- * @brief Route a chunk into `parts` by the key-hash bits of recursion `depth`.
+ * @brief One task's write buffer in front of a set of shared partitions.
  *
- * Chunk-at-a-time: one vectorized key + hash pass, then one zero-copy slice + spill append per
- * non-empty partition. When `filter_null_keys` is set, NULL-keyed rows are dropped — or diverted to
+ * A chunk split 64 ways leaves a handful of rows per partition, and appending those one by one makes
+ * the tasks queue for the partition's and the buffer pool's latches. Rows are collected here instead
+ * and appended a vector at a time.
+ */
+class PartitionWriter {
+ public:
+  /** @param max_bytes How much to buffer at most: past it everything is appended, full vector or not. */
+  PartitionWriter(std::vector<std::unique_ptr<SpillCollection>> &parts, idx_t max_bytes)
+      : parts_(parts), buffers_(parts.size()), max_bytes_(max_bytes) {}
+
+  /** @brief Buffer a few rows of partition `p` (copied). */
+  void Add(idx_t p, DataChunk &rows) {
+    auto &buffer = buffers_[p];
+    if (buffer == nullptr) {
+      buffer = std::make_unique<DataChunk>();
+      buffer->Initialize(rows.GetTypes());
+    }
+    if (buffer->GetSize() + rows.GetSize() > STANDARD_VECTOR_SIZE) {
+      FlushOne(p);
+    }
+    buffer->Append(rows);
+  }
+
+  /** @brief Account for `bytes` of rows added since the last call. */
+  void AddBytes(idx_t bytes) {
+    bytes_ += bytes;
+    if (bytes_ > max_bytes_) {
+      Flush();
+    }
+  }
+
+  /** @brief Append everything still buffered. Must be called before the partitions are read. */
+  void Flush() {
+    for (idx_t p = 0; p < buffers_.size(); p++) {
+      if (buffers_[p] != nullptr && buffers_[p]->GetSize() > 0) {
+        FlushOne(p);
+      }
+    }
+    bytes_ = 0;
+  }
+
+ private:
+  void FlushOne(idx_t p) {
+    parts_[p]->Append(*buffers_[p]);
+    buffers_[p]->Reset();
+  }
+
+  std::vector<std::unique_ptr<SpillCollection>> &parts_;
+  std::vector<std::unique_ptr<DataChunk>> buffers_;
+  idx_t max_bytes_;
+  idx_t bytes_{0};
+};
+
+/** @brief What one task's write buffer may hold: all of them together, an eighth of the query's memory. */
+static auto WriteBufferBytes(const ClientContext &client) -> idx_t {
+  return client.mem_.Budget() / (8 * std::max<idx_t>(1, client.config_.max_threads_));
+}
+
+/**
+ * @brief Route a spill-format chunk into the partitions of `writer` by the key-hash bits of recursion `depth`.
+ *
+ * Chunk-at-a-time: one vectorized hash pass, then one zero-copy slice + buffered append per non-empty
+ * partition. When `filter_null_keys` is set, NULL-keyed rows are dropped — or diverted to
  * `null_sink` when given (LEFT probe side: those rows are preserved, just never joinable).
  */
-static void AppendPartitioned(DataChunk &chunk, ExpressionExecutor &key_exec, const std::vector<LogicalType> &key_types,
-                              const std::vector<LogicalType> &row_types, idx_t depth, bool filter_null_keys,
-                              std::vector<std::unique_ptr<SpillCollection>> &parts,
-                              SpillCollection *null_sink = nullptr) {
+static void AppendPartitioned(DataChunk &chunk, const std::vector<LogicalType> &key_types, idx_t depth,
+                              bool filter_null_keys, PartitionWriter &writer, SpillCollection *null_sink = nullptr) {
   const idx_t count = chunk.GetSize();
-  DataChunk key_chunk;
-  key_chunk.Initialize(key_types);
-  key_exec.Execute(chunk, key_chunk);
+  const auto row_types = chunk.GetTypes();
+  auto key_chunk = KeysOf(chunk, key_types);
   Vector hashes{LogicalType{LogicalTypeId::UBIGINT}, count};
   key_chunk.Hash(hashes);
   hashes.Normalify(count);
@@ -116,46 +186,58 @@ static void AppendPartitioned(DataChunk &chunk, ExpressionExecutor &key_exec, co
     DataChunk part;
     part.InitializeEmpty(row_types);
     part.Slice(chunk, sel, by_part[p].size());
-    parts[p]->Append(part);
+    writer.Add(p, part);
+  }
+  writer.AddBytes(chunk.EstimatedBytes());
+}
+
+/**
+ * @brief The staged rows: the live build columns, then the live probe columns.
+ *
+ * Only these are joined and staged. The operator's output keeps its full width; every other column
+ * surfaces as a constant NULL nothing reads, the scans' convention for a pruned column.
+ */
+struct OutputLayout {
+  bool left_;                       // LEFT OUTER join?
+  idx_t key_count_;                 // the keys leading a spilled row, ahead of its live columns
+  idx_t build_cols_;                // how many staged columns come from the build side
+  idx_t probe_cols_;                // and from the probe side
+  std::vector<LogicalType> types_;  // of the staged columns
+  std::vector<idx_t> slots_;        // the output column each staged column is
+  std::vector<idx_t> dead_;         // the output columns that are not staged
+};
+
+/** @brief Reference the rows `sel` of the live columns of a spilled `from` in `to`, from column `to_col` on. */
+static void SliceLiveColumns(DataChunk &from, idx_t key_count, const SelectionVector &sel, idx_t n, DataChunk &to,
+                             idx_t to_col, idx_t col_count) {
+  SelCache cache;  // columns under one dictionary share the composed selection
+  for (idx_t c = 0; c < col_count; c++) {
+    to.data_[to_col + c].Reference(from.data_[key_count + c]);
+    to.data_[to_col + c].Slice(sel, n, cache);
   }
 }
 
 /**
  * @brief Append one batch of joined rows to the staging collection.
  *
- * Build columns are gathered from the table rows at `build_offset`; probe columns are sliced from the
- * probe chunk at `probe_offset` (INNER puts the build/left first, LEFT the probe/left first). The
+ * Build columns are gathered from the table rows, probe columns are sliced from the probe chunk. The
  * append deep-copies, so nothing staged outlives its source.
  */
-static void StageMatches(const std::vector<LogicalType> &out_types, DataChunk &probe_chunk,
-                         const SelectionVector &probe_sel, const PRLHashTable &ht, const std::vector<data_ptr_t> &addrs,
-                         idx_t offset, idx_t n, idx_t build_cols, idx_t build_offset, idx_t probe_offset,
+static void StageMatches(const OutputLayout &out, DataChunk &probe_chunk, const SelectionVector &probe_sel,
+                         const PRLHashTable &ht, const std::vector<data_ptr_t> &addrs, idx_t offset, idx_t n,
                          ChunkCollection &staging) {
   DataChunk stage;
-  stage.Initialize(out_types);
+  stage.Initialize(out.types_);
   Vector addr_vec{LogicalType{LogicalTypeId::UBIGINT},
                   reinterpret_cast<data_ptr_t>(const_cast<data_ptr_t *>(addrs.data() + offset))};
   SelectionVector identity;
-  const auto &layout = ht.GetLayout();
-  const idx_t key_count = layout.GetColumnCount() - build_cols;
-  for (idx_t c = 0; c < build_cols; c++) {
-    RowOperations::Gather(layout, addr_vec, identity, stage.data_[build_offset + c], identity, n, key_count + c);
+  for (idx_t c = 0; c < out.build_cols_; c++) {
+    RowOperations::Gather(ht.GetLayout(), addr_vec, identity, stage.data_[c], identity, n, out.key_count_ + c);
   }
-  stage.Slice(probe_chunk, probe_sel, n, probe_offset);
+  SliceLiveColumns(probe_chunk, out.key_count_, probe_sel, n, stage, out.build_cols_, out.probe_cols_);
+  stage.SetCardinality(n);
   staging.Append(stage);
 }
-
-/**
- * @brief Where each side lands in the output: `left ++ right`, so INNER puts the build (left input)
- * columns first while LEFT puts the preserved probe (left input) columns first.
- */
-struct OutputLayout {
-  std::vector<LogicalType> types_;
-  bool left_;           // LEFT OUTER join?
-  idx_t build_cols_;    // how many output columns come from the build side
-  idx_t build_offset_;  // where the build columns land
-  idx_t probe_offset_;  // where the probe columns land
-};
 
 /**
  * @brief LEFT: stage probe rows with the build columns NULL — the unmatched rows of a chunk (when
@@ -176,12 +258,33 @@ static void StageNullPadded(const OutputLayout &out, DataChunk &probe_chunk, con
   DataChunk stage;
   stage.InitializeEmpty(out.types_);
   SelectionVector sel(rows.data());
-  stage.Slice(probe_chunk, sel, rows.size(), out.probe_offset_);
   for (idx_t c = 0; c < out.build_cols_; c++) {
-    stage.data_[out.build_offset_ + c].Reference(Value::Null(out.types_[out.build_offset_ + c]));
+    stage.data_[c].Reference(Value::Null(out.types_[c]));
   }
+  SliceLiveColumns(probe_chunk, out.key_count_, sel, rows.size(), stage, out.build_cols_, out.probe_cols_);
   stage.SetCardinality(rows.size());
   staging.Append(stage);  // deep copy — the local selection may die after this
+}
+
+/** @brief Every column of `schema`. */
+static auto AllColumnsOf(const Schema &schema) -> std::vector<idx_t> {
+  std::vector<idx_t> all(schema.GetColumnCount());
+  std::iota(all.begin(), all.end(), idx_t{0});
+  return all;
+}
+
+/** @brief The schema one side is spilled with: its evaluated keys, then its live columns. */
+static auto SpillSchema(const std::vector<AbstractExpressionRef> &keys, const std::vector<idx_t> &live,
+                        const Schema &input) -> SchemaRef {
+  std::vector<Column> columns;
+  columns.reserve(keys.size() + live.size());
+  for (idx_t k = 0; k < keys.size(); k++) {
+    columns.push_back(keys[k]->GetReturnType().WithColumnName(fmt::format("__key{}", k)));
+  }
+  for (const auto c : live) {
+    columns.push_back(input.GetColumn(c));
+  }
+  return std::make_shared<Schema>(columns);
 }
 
 PhysicalGraceHashJoin::PhysicalGraceHashJoin(SchemaRef output_schema, std::vector<AbstractExpressionRef> left_keys,
@@ -197,8 +300,18 @@ PhysicalGraceHashJoin::PhysicalGraceHashJoin(SchemaRef output_schema, std::vecto
   key_modifiers_.assign(left_keys_.size(), OrderModifiers(OrderType::ASCENDING));
   children_.push_back(std::move(left));   // child 0 = left input
   children_.push_back(std::move(right));  // child 1 = right input
-  build_schema_ = children_[BuildChildIdx()]->output_schema_;
-  probe_schema_ = children_[ProbeChildIdx()]->output_schema_;
+  SetLiveColumns(AllColumnsOf(*children_[BuildChildIdx()]->output_schema_),
+                 AllColumnsOf(*children_[ProbeChildIdx()]->output_schema_));
+}
+
+void PhysicalGraceHashJoin::SetLiveColumns(std::vector<idx_t> build_live, std::vector<idx_t> probe_live) {
+  if (build_live.empty() && probe_live.empty()) {
+    probe_live.push_back(0);  // a COUNT(*) reads no column, but staged rows need one to exist
+  }
+  live_build_columns_ = std::move(build_live);
+  live_probe_columns_ = std::move(probe_live);
+  build_schema_ = SpillSchema(BuildKeys(), live_build_columns_, *children_[BuildChildIdx()]->output_schema_);
+  probe_schema_ = SpillSchema(ProbeKeys(), live_probe_columns_, *children_[ProbeChildIdx()]->output_schema_);
 }
 
 // --------------------------------------------------------------------------------------------------
@@ -223,6 +336,8 @@ struct GraceLocalSinkState : LocalSinkState {
   std::unique_ptr<ExpressionExecutor> probe_exec_;
   std::vector<LogicalType> build_key_types_;
   std::vector<LogicalType> probe_key_types_;
+  /** Over the partitions of the side being sunk (a local state serves one pipeline, so one side). */
+  std::unique_ptr<PartitionWriter> writer_;
 };
 
 auto PhysicalGraceHashJoin::GetGlobalSinkState(ClientContext &context) const -> std::unique_ptr<GlobalSinkState> {
@@ -244,28 +359,56 @@ auto PhysicalGraceHashJoin::GetLocalSinkState(ExecutionContext & /*context*/) co
   return ls;
 }
 
-auto PhysicalGraceHashJoin::Sink(ExecutionContext & /*context*/, DataChunk &input, GlobalSinkState &gstate,
+/** @brief Turn an input chunk of one side into the chunk to spill: its evaluated keys, then its live columns. */
+static void MakeSpillChunk(DataChunk &input, ExpressionExecutor &key_exec, const std::vector<LogicalType> &key_types,
+                           const std::vector<idx_t> &live, const Schema &spill_schema, DataChunk &spilled) {
+  DataChunk keys;
+  keys.InitializeEmpty(key_types);
+  key_exec.Execute(input, keys);
+  spilled.InitializeEmpty(spill_schema.GetTypes());
+  for (idx_t k = 0; k < key_types.size(); k++) {
+    spilled.data_[k].Reference(keys.data_[k]);
+  }
+  for (idx_t c = 0; c < live.size(); c++) {
+    spilled.data_[key_types.size() + c].Reference(input.data_[live[c]]);
+  }
+  spilled.SetCardinality(input.GetSize());
+}
+
+auto PhysicalGraceHashJoin::Sink(ExecutionContext &context, DataChunk &input, GlobalSinkState &gstate,
                                  LocalSinkState &lstate) const -> SinkResultType {
   auto &gs = static_cast<GraceGlobalSinkState &>(gstate);
   auto &ls = static_cast<GraceLocalSinkState &>(lstate);
 
-  if (gs.phase_ == GraceGlobalSinkState::Phase::PARTITION_BUILD) {
+  const bool is_build = gs.phase_ == GraceGlobalSinkState::Phase::PARTITION_BUILD;
+  if (ls.writer_ == nullptr) {
+    ls.writer_ = std::make_unique<PartitionWriter>(is_build ? gs.build_parts_ : gs.probe_parts_,
+                                                   WriteBufferBytes(context.client_));
+  }
+  DataChunk spilled;
+  if (is_build) {
     // A NULL build key can never equi-match: dropped for good.
-    AppendPartitioned(input, *ls.build_exec_, ls.build_key_types_, build_schema_->GetTypes(), 0,
-                      /*filter_null_keys=*/true, gs.build_parts_);
+    MakeSpillChunk(input, *ls.build_exec_, ls.build_key_types_, live_build_columns_, *build_schema_, spilled);
+    AppendPartitioned(spilled, ls.build_key_types_, 0, /*filter_null_keys=*/true, *ls.writer_);
   } else {
     // A NULL probe key never joins either — but a LEFT join must still preserve the row, so it is
     // diverted to the dedicated spill and emitted NULL-padded by the source.
-    AppendPartitioned(input, *ls.probe_exec_, ls.probe_key_types_, probe_schema_->GetTypes(), 0,
-                      /*filter_null_keys=*/true, gs.probe_parts_, gs.null_probe_rows_.get());
+    MakeSpillChunk(input, *ls.probe_exec_, ls.probe_key_types_, live_probe_columns_, *probe_schema_, spilled);
+    AppendPartitioned(spilled, ls.probe_key_types_, 0, /*filter_null_keys=*/true, *ls.writer_,
+                      gs.null_probe_rows_.get());
   }
   return SinkResultType::NEED_MORE_INPUT;
 }
 
 void PhysicalGraceHashJoin::Combine(ExecutionContext & /*context*/, GlobalSinkState & /*gstate*/,
-                                    LocalSinkState & /*lstate*/) const {
-  // Nothing to merge: the sink tasks routed their chunks straight into the shared partitions
-  // (SpillCollection::Append is concurrency-safe); the local state holds only the key executors.
+                                    LocalSinkState &lstate) const {
+  // The sink tasks route their rows straight into the shared partitions (SpillCollection::Append is
+  // concurrency-safe); only what is still buffered is left to do.
+  auto &ls = static_cast<GraceLocalSinkState &>(lstate);
+  if (ls.writer_ != nullptr) {
+    ls.writer_->Flush();
+    ls.writer_.reset();
+  }
 }
 
 auto PhysicalGraceHashJoin::Finalize(ClientContext & /*context*/, GlobalSinkState &gstate, idx_t /*stage*/,
@@ -309,13 +452,15 @@ struct GraceGlobalSourceState : GlobalSourceState {
   GraceGlobalSinkState *sink_{nullptr};
   BufferPoolManager *bpm_{nullptr};
   idx_t total_budget_rows_{0};  // the whole query's resident-row allowance
-  idx_t budget_rows_{0};        // one task's share (set at seeding: total / task fan-out)
+  idx_t write_buffer_bytes_{0};  // see WriteBufferBytes
+  idx_t budget_rows_{0};         // one task's share (set at seeding: total / concurrent tasks)
 
   // Read-only after GetGlobalSourceState — shared by every task without locking.
   std::vector<LogicalType> build_key_types_;
   std::vector<LogicalType> probe_key_types_;
-  std::vector<LogicalType> build_types_;
-  std::vector<LogicalType> probe_types_;
+  std::vector<LogicalType> build_types_;  // of a spilled build row: keys, then live columns
+  std::vector<LogicalType> probe_types_;  // of a spilled probe row
+  OutputLayout out_;
 
   std::mutex mu_;                    // guards everything below
   bool seeded_{false};               // the work list is seeded on the FIRST GetData call: the source state is
@@ -345,9 +490,6 @@ struct GraceGlobalSourceState : GlobalSourceState {
 
 /** @brief One task's private join state: the pair it is draining and its staged output. */
 struct GraceLocalSourceState : LocalSourceState {
-  std::unique_ptr<ExpressionExecutor> build_exec_;
-  std::unique_ptr<ExpressionExecutor> probe_exec_;
-
   // The claimed pair: its resident build table (HT mode) or its build spill (NLJ mode), and a
   // streaming scan over its probe partition.
   bool pair_open_{false};
@@ -365,15 +507,10 @@ struct GraceLocalSourceState : LocalSourceState {
   idx_t staging_cursor_{0};
 };
 
-/** @brief Load one build partition into a fresh resident table: build keys first, build columns after. */
-static auto LoadBuildTable(const GraceGlobalSourceState &src, GraceLocalSourceState &ls, SpillCollection *spill)
-    -> std::unique_ptr<PRLHashTable> {
-  auto layout_types = src.build_key_types_;
-  for (const auto &t : src.build_types_) {
-    layout_types.push_back(t);
-  }
+/** @brief Load one build partition into a fresh resident table, whose rows are laid out like the spilled ones. */
+static auto LoadBuildTable(const GraceGlobalSourceState &src, SpillCollection *spill) -> std::unique_ptr<PRLHashTable> {
   const idx_t count = spill != nullptr ? spill->Count() : 0;
-  auto ht = std::make_unique<PRLHashTable>(layout_types, src.build_key_types_.size(),
+  auto ht = std::make_unique<PRLHashTable>(src.build_types_, src.build_key_types_.size(),
                                            /*null_equal_keys=*/false, count * 2);
   if (spill == nullptr || count == 0) {
     return ht;  // an empty table: every probe row of this pair misses (the LEFT empty-build case)
@@ -383,21 +520,9 @@ static auto LoadBuildTable(const GraceGlobalSourceState &src, GraceLocalSourceSt
   chunk.Initialize(src.build_types_);
   SelectionVector identity;
   while (scan->Next(chunk)) {
-    DataChunk kc;
-    kc.Initialize(src.build_key_types_);
-    ls.build_exec_->Execute(chunk, kc);
-    DataChunk full;
-    full.InitializeEmpty(layout_types);
-    for (idx_t c = 0; c < src.build_key_types_.size(); c++) {
-      full.data_[c].Reference(kc.data_[c]);
-    }
-    for (idx_t c = 0; c < chunk.ColumnCount(); c++) {
-      full.data_[src.build_key_types_.size() + c].Reference(chunk.data_[c]);
-    }
-    full.SetCardinality(chunk.GetSize());
     Vector h{LogicalType{LogicalTypeId::UBIGINT}, chunk.GetSize()};
-    kc.Hash(h);
-    ht->AppendUnbuilt(h, full, identity, chunk.GetSize());
+    KeysOf(chunk, src.build_key_types_).Hash(h);
+    ht->AppendUnbuilt(h, chunk, identity, chunk.GetSize());
     chunk.Reset();
   }
   ht->BuildDirectory();  // one sized-once pass over the whole partition
@@ -408,9 +533,7 @@ static auto LoadBuildTable(const GraceGlobalSourceState &src, GraceLocalSourceSt
 static void JoinProbeChunkHashed(const GraceGlobalSourceState &src, GraceLocalSourceState &ls, DataChunk &probe_chunk,
                                  const OutputLayout &out) {
   const idx_t count = probe_chunk.GetSize();
-  DataChunk keys;
-  keys.Initialize(src.probe_key_types_);
-  ls.probe_exec_->Execute(probe_chunk, keys);
+  auto keys = KeysOf(probe_chunk, src.probe_key_types_);
   Vector hashes{LogicalType{LogicalTypeId::UBIGINT}, count};
   keys.Hash(hashes);
 
@@ -423,8 +546,7 @@ static void JoinProbeChunkHashed(const GraceGlobalSourceState &src, GraceLocalSo
   for (idx_t off = 0; off < rows.size(); off += STANDARD_VECTOR_SIZE) {
     const idx_t n = std::min<idx_t>(STANDARD_VECTOR_SIZE, rows.size() - off);
     SelectionVector probe_sel(rows.data() + off);
-    StageMatches(out.types_, probe_chunk, probe_sel, *ls.ht_, addrs, off, n, out.build_cols_, out.build_offset_,
-                 out.probe_offset_, ls.staging_);
+    StageMatches(out, probe_chunk, probe_sel, *ls.ht_, addrs, off, n, ls.staging_);
   }
   if (out.left_) {
     StageNullPadded(out, probe_chunk, &matched, ls.staging_);
@@ -441,9 +563,7 @@ static void JoinProbeChunkHashed(const GraceGlobalSourceState &src, GraceLocalSo
 static void JoinProbeChunkNestedLoop(const GraceGlobalSourceState &src, GraceLocalSourceState &ls,
                                      DataChunk &probe_chunk, const OutputLayout &out) {
   const idx_t count = probe_chunk.GetSize();
-  DataChunk keys;
-  keys.Initialize(src.probe_key_types_);
-  ls.probe_exec_->Execute(probe_chunk, keys);
+  auto keys = KeysOf(probe_chunk, src.probe_key_types_);
   Vector hashes{LogicalType{LogicalTypeId::UBIGINT}, count};
   keys.Hash(hashes);
   std::vector<uint8_t> matched(out.left_ ? count : 0, 0);
@@ -473,9 +593,7 @@ static void JoinProbeChunkNestedLoop(const GraceGlobalSourceState &src, GraceLoc
   DataChunk chunk;
   chunk.Initialize(src.build_types_);
   while (scan->Next(chunk)) {
-    DataChunk kc;
-    kc.Initialize(src.build_key_types_);
-    ls.build_exec_->Execute(chunk, kc);
+    auto kc = KeysOf(chunk, src.build_key_types_);
     Vector h{LogicalType{LogicalTypeId::UBIGINT}, chunk.GetSize()};
     kc.Hash(h);
     std::vector<data_ptr_t> addrs;  // probe-table rows: hold the probe row number
@@ -497,8 +615,8 @@ static void JoinProbeChunkNestedLoop(const GraceGlobalSourceState &src, GraceLoc
       stage.InitializeEmpty(out.types_);
       SelectionVector build_sel(build_rows.data() + off);
       SelectionVector probe_sel(probe_rows.data());
-      stage.Slice(chunk, build_sel, n, out.build_offset_);
-      stage.Slice(probe_chunk, probe_sel, n, out.probe_offset_);
+      SliceLiveColumns(chunk, out.key_count_, build_sel, n, stage, 0, out.build_cols_);
+      SliceLiveColumns(probe_chunk, out.key_count_, probe_sel, n, stage, out.build_cols_, out.probe_cols_);
       stage.SetCardinality(n);
       ls.staging_.Append(stage);
     }
@@ -520,7 +638,7 @@ static void JoinProbeChunkNestedLoop(const GraceGlobalSourceState &src, GraceLoc
 static void OpenPair(GraceGlobalSourceState &src, GraceLocalSourceState &ls, const PartitionPair &pair) {
   const idx_t build_count = pair.build_ != nullptr ? pair.build_->Count() : 0;
   if (build_count <= src.budget_rows_) {
-    ls.ht_ = LoadBuildTable(src, ls, pair.build_);
+    ls.ht_ = LoadBuildTable(src, pair.build_);
     ls.pair_is_nlj_ = false;
     if (pair.build_ != nullptr) {
       pair.build_->Free();  // fully copied into the resident table — the spill is dead
@@ -532,14 +650,15 @@ static void OpenPair(GraceGlobalSourceState &src, GraceLocalSourceState &ls, con
     for (idx_t p = 0; p < GH_PARTITION_COUNT; p++) {
       sub_build.push_back(std::make_unique<SpillCollection>(src.bpm_, pair.build_->GetSchema()));
     }
+    PartitionWriter build_writer(sub_build, src.write_buffer_bytes_);
     auto scan = pair.build_->MakeScan();
     DataChunk chunk;
     chunk.Initialize(src.build_types_);
     while (scan->Next(chunk)) {
-      AppendPartitioned(chunk, *ls.build_exec_, src.build_key_types_, src.build_types_, pair.depth_ + 1,
-                        /*filter_null_keys=*/false, sub_build);
+      AppendPartitioned(chunk, src.build_key_types_, pair.depth_ + 1, /*filter_null_keys=*/false, build_writer);
       chunk.Reset();
     }
+    build_writer.Flush();
     idx_t max_sub = 0;
     for (const auto &sub : sub_build) {
       max_sub = std::max(max_sub, sub->Count());
@@ -550,14 +669,15 @@ static void OpenPair(GraceGlobalSourceState &src, GraceLocalSourceState &ls, con
       for (idx_t p = 0; p < GH_PARTITION_COUNT; p++) {
         sub_probe.push_back(std::make_unique<SpillCollection>(src.bpm_, pair.probe_->GetSchema()));
       }
+      PartitionWriter probe_writer(sub_probe, src.write_buffer_bytes_);
       auto probe_scan = pair.probe_->MakeScan();
       DataChunk pchunk;
       pchunk.Initialize(src.probe_types_);
       while (probe_scan->Next(pchunk)) {
-        AppendPartitioned(pchunk, *ls.probe_exec_, src.probe_key_types_, src.probe_types_, pair.depth_ + 1,
-                          /*filter_null_keys=*/false, sub_probe);
+        AppendPartitioned(pchunk, src.probe_key_types_, pair.depth_ + 1, /*filter_null_keys=*/false, probe_writer);
         pchunk.Reset();
       }
+      probe_writer.Flush();
       {
         std::lock_guard lock(src.mu_);
         for (idx_t p = 0; p < GH_PARTITION_COUNT; p++) {
@@ -589,10 +709,16 @@ static void OpenPair(GraceGlobalSourceState &src, GraceLocalSourceState &ls, con
 // --- the GetData state machine, one step per function --------------------------------------------
 
 /** @brief Emit the next staged chunk into `output`, if any is pending. */
-static auto EmitStaged(GraceLocalSourceState &ls, DataChunk &output) -> bool {
+static auto EmitStaged(const OutputLayout &out, GraceLocalSourceState &ls, DataChunk &output) -> bool {
   if (ls.staging_cursor_ < ls.staging_.ChunkCount()) {
+    // By reference: the staging lives until the next call, by when the pipeline is done with the chunk.
     auto &chunk = ls.staging_.GetChunk(ls.staging_cursor_++);
-    chunk.Copy(output);
+    for (idx_t c = 0; c < out.slots_.size(); c++) {
+      output.data_[out.slots_[c]].Reference(chunk.data_[c]);
+    }
+    for (const auto c : out.dead_) {
+      output.data_[c].Reference(Value::Null(output.data_[c].GetLogicalType()));
+    }
     output.SetCardinality(chunk.GetSize());
     return true;
   }
@@ -655,16 +781,18 @@ enum class Claim { NULL_ROWS, PAIR, NOTHING };
  * Seeds the work list on first entry (deferred to here: the partitions only exist once both sink
  * pipelines have finished, which is guaranteed before the first GetData). A pair with no probe rows
  * produces nothing, INNER or LEFT alike; a pair with probe rows but no build side still matters to
- * LEFT (all its rows NULL-pad). The per-task resident budget is the total divided by the task
- * fan-out — every task may hold one build table at once.
+ * LEFT (all its rows NULL-pad). The resident budget is shared by the tasks that hold a build table at
+ * the same time: no more than there are workers, however many tasks are queued. (Dividing by all 64
+ * tasks made partitions that easily fit be split and spilled again.)
  */
-static auto ClaimWork(GraceGlobalSinkState &gs, GraceGlobalSourceState &src, GraceLocalSourceState &ls, bool left,
-                      PartitionPair &pair) -> Claim {
+static auto ClaimWork(const ClientContext &client, GraceGlobalSinkState &gs, GraceGlobalSourceState &src,
+                      GraceLocalSourceState &ls, bool left, PartitionPair &pair) -> Claim {
   std::lock_guard lock(src.mu_);
   if (!src.seeded_) {
     src.seeded_ = true;
-    src.budget_rows_ =
-        std::max<idx_t>(STANDARD_VECTOR_SIZE, src.total_budget_rows_ / std::max<idx_t>(1, src.task_count_));
+    src.write_buffer_bytes_ = WriteBufferBytes(client);
+    const idx_t concurrent = std::max<idx_t>(1, std::min(src.task_count_, client.config_.max_threads_));
+    src.budget_rows_ = std::max<idx_t>(STANDARD_VECTOR_SIZE, src.total_budget_rows_ / concurrent);
     for (idx_t p = 0; p < GH_PARTITION_COUNT; p++) {
       SpillCollection *probe = p < gs.probe_parts_.size() ? gs.probe_parts_[p].get() : nullptr;
       if (probe == nullptr || probe->Count() == 0) {
@@ -692,12 +820,31 @@ auto PhysicalGraceHashJoin::GetGlobalSourceState(ClientContext &context, GlobalS
   auto src = std::make_unique<GraceGlobalSourceState>();
   src->sink_ = static_cast<GraceGlobalSinkState *>(own_sink_state);
   src->bpm_ = context.bpm_;
-  std::vector<LogicalType> ignored;
-  ExpressionExecutor throwaway;  // the types are wanted here; each task builds its own executors
-  BuildKeyExec(BuildKeys(), throwaway, src->build_key_types_);
-  BuildKeyExec(ProbeKeys(), throwaway, src->probe_key_types_);
   src->build_types_ = build_schema_->GetTypes();
   src->probe_types_ = probe_schema_->GetTypes();
+  const auto key_count = static_cast<std::ptrdiff_t>(BuildKeys().size());
+  src->build_key_types_.assign(src->build_types_.begin(), src->build_types_.begin() + key_count);
+  src->probe_key_types_.assign(src->probe_types_.begin(), src->probe_types_.begin() + key_count);
+
+  // The output is `left ++ right`: INNER builds on the left input, LEFT on the right one.
+  auto &out = src->out_;
+  out.left_ = IsLeftJoin();
+  out.key_count_ = BuildKeys().size();
+  out.build_cols_ = live_build_columns_.size();
+  out.probe_cols_ = live_probe_columns_.size();
+  out.types_.assign(src->build_types_.begin() + key_count, src->build_types_.end());
+  out.types_.insert(out.types_.end(), src->probe_types_.begin() + key_count, src->probe_types_.end());
+  for (const auto c : live_build_columns_) {
+    out.slots_.push_back(c + (IsLeftJoin() ? left_column_count_ : 0));
+  }
+  for (const auto c : live_probe_columns_) {
+    out.slots_.push_back(c + (IsLeftJoin() ? 0 : left_column_count_));
+  }
+  for (idx_t c = 0; c < output_schema_->GetColumnCount(); c++) {
+    if (std::find(out.slots_.begin(), out.slots_.end(), c) == out.slots_.end()) {
+      out.dead_.push_back(c);
+    }
+  }
   // Plan-time width, so no data to measure: the inline stride per column, plus an assumed average
   // out-of-line payload for variable-size types (strings, lists), plus 16 bytes of row bookkeeping.
   idx_t row_bytes = 16;
@@ -712,32 +859,20 @@ auto PhysicalGraceHashJoin::GetGlobalSourceState(ClientContext &context, GlobalS
 
 auto PhysicalGraceHashJoin::GetLocalSourceState(ExecutionContext & /*context*/, GlobalSourceState & /*gstate*/) const
     -> std::unique_ptr<LocalSourceState> {
-  auto ls = std::make_unique<GraceLocalSourceState>();
-  ls->build_exec_ = std::make_unique<ExpressionExecutor>();
-  std::vector<LogicalType> ignored;
-  BuildKeyExec(BuildKeys(), *ls->build_exec_, ignored);
-  ls->probe_exec_ = std::make_unique<ExpressionExecutor>();
-  ignored.clear();
-  BuildKeyExec(ProbeKeys(), *ls->probe_exec_, ignored);
-  return ls;
+  return std::make_unique<GraceLocalSourceState>();
 }
 
-auto PhysicalGraceHashJoin::GetData(ExecutionContext & /*context*/, DataChunk &output, GlobalSourceState &gstate,
+auto PhysicalGraceHashJoin::GetData(ExecutionContext &context, DataChunk &output, GlobalSourceState &gstate,
                                     LocalSourceState &lstate) const -> SourceResultType {
   auto &src = static_cast<GraceGlobalSourceState &>(gstate);
   auto &ls = static_cast<GraceLocalSourceState &>(lstate);
   auto &gs = *src.sink_;
-  const bool left = IsLeftJoin();
-  const auto out_types = output.GetTypes();
-  const idx_t build_cols = left ? out_types.size() - left_column_count_ : left_column_count_;
-  const OutputLayout out{out_types, left, build_cols,
-                         /*build_offset=*/left ? left_column_count_ : 0,
-                         /*probe_offset=*/left ? 0 : build_cols};
+  const auto &out = src.out_;
 
   // Each step is task-local except ClaimWork; a step that made progress loops back to the top so
   // its staged rows go out one chunk per call (the re-entrancy protocol).
   while (true) {
-    if (EmitStaged(ls, output)) {
+    if (EmitStaged(out, ls, output)) {
       return SourceResultType::HAVE_MORE_OUTPUT;
     }
     if (DrainNullRows(gs, src, ls, out)) {
@@ -747,7 +882,7 @@ auto PhysicalGraceHashJoin::GetData(ExecutionContext & /*context*/, DataChunk &o
       continue;
     }
     PartitionPair pair;
-    switch (ClaimWork(gs, src, ls, left, pair)) {
+    switch (ClaimWork(context.client_, gs, src, ls, out.left_, pair)) {
       case Claim::NULL_ROWS:
         continue;
       case Claim::PAIR:

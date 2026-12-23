@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -43,7 +44,8 @@ auto NullKeyRow(int32_t b) -> TestRow { return {Value::Null(kInt), Value(b)}; }
  * the oversized-pair repartition / block-nested-loop fallbacks in phase 3.
  */
 auto RunJoin(const std::vector<TestRow> &left_rows, const std::vector<TestRow> &right_rows, JoinType join_type,
-             idx_t chunk_size = 16, idx_t budget = MAX_MEMORY) -> std::vector<TestRow> {
+             idx_t chunk_size = 16, idx_t budget = MAX_MEMORY,
+             const std::function<void(PhysicalGraceHashJoin &)> &configure = {}) -> std::vector<TestRow> {
   OperatorHarness h;
   h.client.mem_.SetBudget(budget);
   auto ls = LeftSchema();
@@ -57,6 +59,9 @@ auto RunJoin(const std::vector<TestRow> &left_rows, const std::vector<TestRow> &
   auto join =
       std::make_unique<PhysicalGraceHashJoin>(JoinSchema(), std::move(left_keys), std::move(right_keys), join_type,
                                               /*left_column_count=*/2, std::move(left), std::move(right));
+  if (configure) {
+    configure(*join);
+  }
   RowCollector collector(std::move(join));
   auto rows = h.Run(collector);
   SortRows(rows);
@@ -162,6 +167,39 @@ TEST(PhysicalGraceHashJoinTest, TinyBudgetHotKeyFallsBackToBlockNestedLoop) {
   }
   const auto rows = RunJoin(left, right, JoinType::INNER, 16, /*budget=*/1);
   EXPECT_EQ(rows.size(), 10000U) << "100 x 100 rows on the single hot key";
+}
+
+// Only the live columns are spilled; the others are NULL in the output, which keeps its width (issue #23).
+TEST(PhysicalGraceHashJoinTest, DeadColumnsAreNeitherSpilledNorEmitted) {
+  std::vector<TestRow> left{NullKeyRow(1)};
+  std::vector<TestRow> right{NullKeyRow(2)};
+  for (int i = 0; i < 300; i++) {
+    left.push_back(Row(i, i * 10));
+    right.push_back(Row(i % 200, i));
+  }
+  for (const auto type : {JoinType::INNER, JoinType::LEFT}) {
+    const bool is_left = type == JoinType::LEFT;
+    for (const idx_t budget : {idx_t{1}, idx_t{MAX_MEMORY}}) {
+      const auto full = RunJoin(left, right, type, 64, budget);
+      // Keep the payload column of both sides: columns 1 (l) and 3 (r) of the output.
+      auto expected = full;
+      for (auto &row : expected) {
+        row[0] = Value::Null(kInt);
+        row[2] = Value::Null(kInt);
+      }
+      SortRows(expected);
+      const auto narrow = RunJoin(left, right, type, 64, budget, [](PhysicalGraceHashJoin &join) {
+        join.SetLiveColumns({1}, {1});
+        EXPECT_EQ(join.build_schema_->GetColumnCount(), 2U) << "the key and one column";
+        EXPECT_EQ(join.probe_schema_->GetColumnCount(), 2U);
+      });
+      EXPECT_EQ(Rendered(narrow), Rendered(expected)) << "left " << is_left << " budget " << budget;
+      // Nothing is read at all, as under COUNT(*): the row count is still right.
+      const auto count_only =
+          RunJoin(left, right, type, 64, budget, [](PhysicalGraceHashJoin &join) { join.SetLiveColumns({}, {}); });
+      EXPECT_EQ(count_only.size(), full.size());
+    }
+  }
 }
 
 TEST(PhysicalGraceHashJoinTest, ResultIsIndependentOfInputChunking) {

@@ -170,6 +170,10 @@ class TableHeap : public TableStorage {
   auto AcquireTablePageWriteLock(RID rid) -> WritePageGuard { return bpm_->WritePage(rid.GetPageId()); }
 
  private:
+  /** @brief AppendRowBytes with `latch_` held and `guard` on the last page. Moves `guard` on when that fills up. */
+  auto AppendRowLocked(WritePageGuard &guard, const TupleMeta &meta, const_data_ptr_t row_data, uint16_t row_size)
+      -> RID;
+
   BufferPoolManager *bpm_;
   SchemaRef schema_;
   RowLayout layout_;
