@@ -1,0 +1,136 @@
+{
+  "engine": "sqlite",
+  "db": "data/db/sqlite_tpch_stored.db",
+  "reset_db": true,
+  "setup": [
+    "data/setup/sqlite_tpch_stored.sql"
+  ],
+  "setup_timeout": 3600,
+  "setup_cmd": "${SQLITE_BIN:-sqlite3} $DB < $FILE",
+  "run_cmd": "${SQLITE_BIN:-sqlite3} -cmd \"PRAGMA cache_size=-$((${BENCH_CACHE_MB:-512} * 1024))\" -separator ' ' $DB \"$(cat $FILE)\"",
+  "session_cmd": "exec ${SQLITE_BIN:-sqlite3} -cmd \"PRAGMA cache_size=-$((${BENCH_CACHE_MB:-512} * 1024))\" -separator ' ' $DB",
+  "session_echo": ".print",
+  "driver": "session",
+  "_cache_note": "BENCH_CACHE_MB sets the page cache of both engines. 512 is the BumbleBeeDB default; with its own default of 2, SQLite spends half of its time copying pages from the OS cache.",
+  "query_dir": "queries/olap",
+  "previous_comparison": true,
+  "tests": [
+    {
+      "test": "tpch_open",
+      "file": "tpch/open.sql",
+      "timeout": 300,
+      "note": "a 5-row table, in a new process: the time to start and open the database. The other tests exclude it",
+      "driver": "run"
+    },
+    {
+      "test": "tpch_q01",
+      "file": "tpch/q01.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q02",
+      "file": "tpch/q02.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q03",
+      "file": "tpch/q03.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q04",
+      "file": "tpch/q04.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q05",
+      "file": "tpch/q05.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q06",
+      "file": "tpch/q06.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q07",
+      "file": "tpch_sqlite/q07.sql",
+      "timeout": 300,
+      "note": "SQLite spelling of tpch/q07.sql: it has no extract()"
+    },
+    {
+      "test": "tpch_q08",
+      "file": "tpch_sqlite/q08.sql",
+      "timeout": 300,
+      "note": "SQLite spelling of tpch/q08.sql: it has no extract()"
+    },
+    {
+      "test": "tpch_q09",
+      "file": "tpch_sqlite/q09.sql",
+      "timeout": 300,
+      "note": "SQLite spelling of tpch/q09.sql: it has no extract()"
+    },
+    {
+      "test": "tpch_q10",
+      "file": "tpch/q10.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q11",
+      "file": "tpch/q11.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q12",
+      "file": "tpch/q12.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q13",
+      "file": "tpch/q13.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q14",
+      "file": "tpch_sqlite/q14.sql",
+      "timeout": 300,
+      "note": "tpch/q14.sql with NOT INDEXED on lineitem: SQLite picks the l_partkey index, which is over 10x slower than a scan"
+    },
+    {
+      "test": "tpch_q15",
+      "file": "tpch/q15.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q16",
+      "file": "tpch/q16.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q17",
+      "file": "tpch/q17.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q18",
+      "file": "tpch/q18.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q19",
+      "file": "tpch/q19.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q22",
+      "file": "tpch_sqlite/q22.sql",
+      "timeout": 300,
+      "note": "SQLite spelling of tpch/q22.sql: it has no regexp_replace()"
+    },
+    {
+      "test": "tpch_mq07",
+      "file": "tpch/mq07.sql",
+      "timeout": 300
+    }
+  ]
+}

@@ -1,0 +1,131 @@
+{
+  "engine": "bumblebeedb",
+  "db": "data/db/bbdb_tpch_parquet.db",
+  "reset_db": true,
+  "setup": [
+    "data/setup/bumblebeedb_tpch_parquet.sql"
+  ],
+  "setup_timeout": 3600,
+  "setup_cmd": "${BBDB_BIN:-../build/BumbleBee} --db $DB --no-seed --test-protocol --max-memory 8589934592 < $FILE",
+  "run_cmd": "${BBDB_BIN:-../build/BumbleBee} --db $DB --no-seed --frames $((${BENCH_CACHE_MB:-512} * 128)) --test-protocol --max-memory 8589934592 -c \"$(cat $FILE)\"",
+  "session_cmd": "exec ${BBDB_BIN:-../build/BumbleBee} --db $DB --no-seed --frames $((${BENCH_CACHE_MB:-512} * 128)) --test-protocol --max-memory 8589934592",
+  "session_echo": "\\echo",
+  "driver": "session",
+  "comparison_config": "configs/sqlite_tpch_stored.json",
+  "query_dir": "queries/olap",
+  "previous_comparison": true,
+  "tests": [
+    {
+      "test": "tpch_open",
+      "file": "tpch/open.sql",
+      "timeout": 300,
+      "note": "a 5-row table, in a new process: the time to start and open the database. The other tests exclude it",
+      "driver": "run"
+    },
+    {
+      "test": "tpch_q01",
+      "file": "tpch/q01.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q02",
+      "file": "tpch/q02.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q03",
+      "file": "tpch/q03.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q04",
+      "file": "tpch/q04.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q05",
+      "file": "tpch/q05.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q06",
+      "file": "tpch/q06.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q07",
+      "file": "tpch/q07.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q08",
+      "file": "tpch/q08.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q09",
+      "file": "tpch/q09.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q10",
+      "file": "tpch/q10.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q11",
+      "file": "tpch/q11.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q12",
+      "file": "tpch/q12.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q13",
+      "file": "tpch/q13.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q14",
+      "file": "tpch/q14.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q15",
+      "file": "tpch/q15.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q16",
+      "file": "tpch/q16.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q17",
+      "file": "tpch/q17.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q18",
+      "file": "tpch/q18.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q19",
+      "file": "tpch/q19.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_q22",
+      "file": "tpch/q22.sql",
+      "timeout": 300
+    },
+    {
+      "test": "tpch_mq07",
+      "file": "tpch/mq07.sql",
+      "timeout": 300
+    }
+  ]
+}
