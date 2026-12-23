@@ -14,7 +14,9 @@
 
 #include <algorithm>
 #include <memory>
+#include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "catalog/column.h"
@@ -85,6 +87,74 @@ TEST(BPlusTreeTest, ForceSplitsKeepsAllKeys) {
     std::vector<RID> res;
     ASSERT_TRUE(f.tree->GetValue(MakeKey(i), &res)) << "missing key " << i;
     EXPECT_EQ(res[0].Get(), RID(i, i).Get());
+  }
+}
+
+using Entries = std::vector<std::pair<Key, RID>>;
+
+// Sorted batches of every size, over a tree of tiny pages: batches that end inside a leaf, cross
+// leaves, split them, and fall between existing keys must build the same tree as single inserts.
+TEST(BPlusTreeTest, InsertSortedMatchesSingleInserts) {
+  for (const int leaf_max : {2, 3, 4, 7}) {
+    TreeFixture f(leaf_max, 4);
+    std::vector<int64_t> keys(600);
+    std::iota(keys.begin(), keys.end(), 0);
+    std::mt19937 rng(leaf_max);
+    std::shuffle(keys.begin(), keys.end(), rng);
+    for (size_t at = 0; at < keys.size();) {
+      const auto n = std::min<size_t>(1 + rng() % 90, keys.size() - at);
+      std::sort(keys.begin() + at, keys.begin() + at + n);
+      Entries batch;
+      for (size_t i = at; i < at + n; i++) {
+        batch.emplace_back(MakeKey(keys[i]), RID(static_cast<page_id_t>(keys[i]), 1));
+      }
+      ASSERT_TRUE(f.tree->InsertSorted(batch));
+      at += n;
+    }
+
+    int64_t expected = 0;
+    for (auto it = f.tree->Begin(); !it.IsEnd(); ++it) {
+      EXPECT_EQ((*it).first.GetAsInteger(), expected);
+      EXPECT_EQ((*it).second.GetPageId(), expected);
+      expected++;
+    }
+    EXPECT_EQ(expected, 600);
+
+    // Every key is found from the root too, each at its own position; keys outside are left alone.
+    std::vector<std::pair<Key, idx_t>> wanted;
+    for (int64_t k = -5; k < 605; k++) {
+      wanted.emplace_back(MakeKey(k), static_cast<idx_t>(604 - k));
+    }
+    std::vector<RID> found(wanted.size());
+    f.tree->FindSorted(wanted, found);
+    for (int64_t k = -5; k < 605; k++) {
+      EXPECT_EQ(found[604 - k], (k >= 0 && k < 600) ? RID(static_cast<page_id_t>(k), 1) : RID{}) << k;
+    }
+  }
+}
+
+TEST(BPlusTreeTest, InsertSortedStopsAtADuplicate) {
+  TreeFixture f;
+  EXPECT_TRUE(f.tree->InsertSorted(Entries{}));
+  EXPECT_TRUE(f.tree->IsEmpty());
+  std::vector<RID> none(1);
+  f.tree->FindSorted(std::vector<std::pair<Key, idx_t>>{{MakeKey(1), 0}}, none);
+  EXPECT_EQ(none[0], RID{});
+
+  // The same key twice in one batch, first against an empty tree and then against a filled one.
+  EXPECT_FALSE(f.tree->InsertSorted(Entries{{MakeKey(1), RID(1, 0)}, {MakeKey(1), RID(2, 0)}}));
+  EXPECT_FALSE(f.tree->InsertSorted(Entries{{MakeKey(5), RID(5, 0)}, {MakeKey(5), RID(6, 0)}}));
+  // A key already in the tree, including one whose leaf is full by then.
+  for (int64_t k = 10; k < 40; k++) {
+    ASSERT_TRUE(f.tree->Insert(MakeKey(k), RID(static_cast<page_id_t>(k), 0)));
+  }
+  for (int64_t k = 10; k < 40; k++) {
+    EXPECT_FALSE(f.tree->InsertSorted(Entries{{MakeKey(k), RID(99, 0)}}));
+  }
+  for (const int64_t k : {1, 5, 10, 39}) {
+    std::vector<RID> res;
+    ASSERT_TRUE(f.tree->GetValue(MakeKey(k), &res));
+    EXPECT_EQ(res[0].GetPageId(), k) << "the first entry of a key wins";
   }
 }
 

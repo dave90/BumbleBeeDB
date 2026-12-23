@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>  // NOLINT
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "catalog/schema.h"
@@ -176,8 +177,16 @@ class TableHeap : public TableStorage {
   /** @brief Scatter every row of `chunk` into a contiguous RowLayout byte buffer (one SIMD pass). */
   auto ScatterChunk(DataChunk &chunk) -> ScatteredRows;
 
-  /** @brief Insert one row's bytes into the heap, extending it if needed, returning its RID. */
-  auto AppendRowBytes(const TupleMeta &meta, const_data_ptr_t row_data, uint16_t row_size) -> RID;
+  /**
+   * @brief Append the `rows` picked by `picked`, all with the same `meta`, extending the heap as needed.
+   *
+   * One heap latch and one page guard for the whole batch: taken per row, they are what parallel writers
+   * spend their time on.
+   * @param out_rids Receives each row's RID as soon as the row is on its page, so that after an exception it
+   *        still names every row written.
+   */
+  void AppendRows(const TupleMeta &meta, const ScatteredRows &rows, std::span<const idx_t> picked,
+                  std::vector<RID> &out_rids);
 
   /** @brief Acquire the read latch on the page holding `rid` (the MVCC atomicity anchor for reads). */
   auto AcquireTablePageReadLock(RID rid) -> ReadPageGuard { return bpm_->ReadPage(rid.GetPageId()); }
@@ -185,7 +194,7 @@ class TableHeap : public TableStorage {
   auto AcquireTablePageWriteLock(RID rid) -> WritePageGuard { return bpm_->WritePage(rid.GetPageId()); }
 
  private:
-  /** @brief AppendRowBytes with `latch_` held and `guard` on the last page. Moves `guard` on when that fills up. */
+  /** @brief Append one row with `latch_` held and `guard` on the last page. Moves `guard` on when that fills up. */
   auto AppendRowLocked(WritePageGuard &guard, const TupleMeta &meta, const_data_ptr_t row_data, uint16_t row_size)
       -> RID;
 

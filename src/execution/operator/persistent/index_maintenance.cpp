@@ -13,6 +13,7 @@
 #include "execution/operator/persistent/index_maintenance.h"
 
 #include <cstring>
+#include <numeric>
 #include <optional>
 #include <vector>
 
@@ -118,39 +119,45 @@ void InsertOrRevive(TransactionManager *txn_mgr, Transaction *txn, table_oid_t o
   auto keys = GatherKeys(pk, chunk);
   auto scattered = heap.ScatterChunk(chunk);
   auto *index = pk.index_.get();
-  const auto temp_ts = txn->GetTransactionTempTs();
   auto *rid_out = FlatVector::GetData<int64_t>(out_rids);
+  const IndexKeys index_keys{keys.bytes.data(), keys.stride, keys.width};
 
-  std::vector<RID> found;  // reused across rows
-  for (idx_t i = 0; i < count; i++) {
-    auto *key = keys.KeyAt(i);
-    found.clear();
-    if (!keys_are_fresh) {
-      index->ScanKey(key, keys.width, &found);
-    }
-    if (found.empty()) {
-      // A key the directory has never seen: append a fresh tuple and register it.
-      RID rid =
-          heap.AppendRowBytes(TupleMeta{temp_ts, false}, scattered.RowAt(i), static_cast<uint16_t>(scattered.sizes[i]));
-      txn->AppendWriteSet(oid, rid);
-      // The B+ tree checks and publishes under its leaf write latch. A concurrent winner makes this
-      // return false; the caller aborts the transaction and MVCC tombstones this provisional row.
-      if (!index->InsertEntry(key, keys.width, rid)) {
+  // Rows whose key the directory has never seen are collected in `fresh` and written together below.
+  std::vector<idx_t> fresh;
+  fresh.reserve(count);
+  if (keys_are_fresh) {
+    fresh.resize(count);
+    std::iota(fresh.begin(), fresh.end(), 0);
+  } else {
+    std::vector<RID> found(count);
+    index->ScanKeys(index_keys, found);
+    for (idx_t i = 0; i < count; i++) {
+      const RID rid = found[i];
+      if (rid == RID{}) {
+        fresh.push_back(i);
+        continue;
+      }
+      // The directory already points somewhere for this key; the tuple decides whether it is a duplicate.
+      if (CollectVisibleVersion(txn_mgr, txn, heap, rid).has_value()) {
         throw ConflictException(fmt::format("duplicate key violates primary key '{}'", pk.name_));
       }
+      // Deleted / not-visible-to-me: revive the slot in place (ApplyMvccModify handles write-write conflicts
+      // and versions the deleted pre-image, so an abort tombstones it again).
+      ApplyMvccModify(txn_mgr, txn, oid, heap, rid, /*is_delete=*/false, scattered.RowAt(i),
+                      static_cast<uint16_t>(scattered.sizes[i]));
       rid_out[i] = rid.Get();
-      continue;
     }
-    // The directory already points somewhere for this key; the tuple decides whether it is a duplicate.
-    const RID rid = found.front();
-    if (CollectVisibleVersion(txn_mgr, txn, heap, rid).has_value()) {
-      throw ConflictException(fmt::format("duplicate key violates primary key '{}'", pk.name_));
-    }
-    // Deleted / not-visible-to-me: revive the slot in place (ApplyMvccModify handles write-write conflicts
-    // and versions the deleted pre-image, so an abort tombstones it again).
-    ApplyMvccModify(txn_mgr, txn, oid, heap, rid, /*is_delete=*/false, scattered.RowAt(i),
-                    static_cast<uint16_t>(scattered.sizes[i]));
-    rid_out[i] = rid.Get();
+  }
+
+  const auto rids = MvccAppendRows(txn, oid, heap, scattered, fresh);
+  for (idx_t i = 0; i < fresh.size(); i++) {
+    rid_out[fresh[i]] = rids[i].Get();
+  }
+  // The B+ tree checks and publishes each key under its leaf write latch. A concurrent winner, or the same
+  // key twice in this chunk, makes this return false; the caller aborts the transaction and MVCC
+  // tombstones these provisional rows. No heap page is latched here.
+  if (!index->InsertEntries(index_keys, fresh, rids)) {
+    throw ConflictException(fmt::format("duplicate key violates primary key '{}'", pk.name_));
   }
 }
 

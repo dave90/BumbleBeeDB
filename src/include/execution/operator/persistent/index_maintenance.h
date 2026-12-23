@@ -30,7 +30,7 @@ class TransactionManager;
 //  - a tombstoned slot          -> revived in place (no new index entry);
 //  - no entry at all            -> a fresh tuple is appended and (key -> RID) registered.
 // DELETE only tombstones the tuple (no index change). Abort needs NO index undo: reverting the tuple (the
-// existing heap rollback) restores each key's liveness. The B+ tree's atomic InsertEntry result
+// existing heap rollback) restores each key's liveness. The B+ tree's atomic insert result
 // arbitrates concurrent first publication: the loser aborts and its provisional heap row is
 // tombstoned. Once a directory entry exists, normal MVCC write-conflict handling arbitrates
 // concurrent attempts to revive that key.
@@ -56,7 +56,7 @@ auto InsertTableChunk(Catalog &catalog, TransactionManager *txn_mgr, Transaction
  *        lookup that classifies duplicate/revive/new cannot possibly hit. TRUE ONLY for an auto
  *        `_id`, whose values come from `TableInfo::next_id_` — a monotonic, persisted high-water
  *        mark that is never decremented and never reissued, so a deleted row's id is gone for good.
- *        It halves the B+tree work per row (one descent to insert, instead of a probe then an
+ *        It halves the B+tree work (one pass to insert, instead of a probe then an
  *        insert), which is ~6% of a single-row INSERT statement. A user-supplied key (a declared PK,
  *        or a key-changing UPDATE) must leave this false — there the lookup is the correctness check.
  */

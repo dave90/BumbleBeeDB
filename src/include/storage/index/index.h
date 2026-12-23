@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,15 @@ class IndexMetadata {
   std::vector<uint32_t> key_attrs_;
 };
 
+/** @brief `count` keys of `width` bytes each, starting `stride` bytes apart. */
+struct IndexKeys {
+  const_data_ptr_t data_;
+  size_t stride_;
+  uint32_t width_;
+
+  auto At(idx_t row) const -> const_data_ptr_t { return data_ + row * stride_; }
+};
+
 /**
  * @brief The abstract interface every index implements.
  *
@@ -69,6 +79,19 @@ class Index {
    * @return True when this call published the key; false when the key already exists.
    */
   [[nodiscard]] virtual auto InsertEntry(const_data_ptr_t key, uint32_t key_len, RID rid) -> bool = 0;
+
+  /**
+   * @brief Insert the entries (`keys` row `rows[i]`, `rids[i]`), in any order.
+   *
+   * Each entry is published atomically, as by `InsertEntry`; the batch as a whole is not. After a
+   * false return any subset of the entries may be in the index.
+   * @return False when one of the keys already exists, or is in the batch twice.
+   */
+  [[nodiscard]] virtual auto InsertEntries(const IndexKeys &keys, std::span<const idx_t> rows,
+                                           std::span<const RID> rids) -> bool = 0;
+
+  /** @brief Look up the first `rids.size()` keys; a key the index does not hold gets a default `RID`. */
+  virtual void ScanKeys(const IndexKeys &keys, std::span<RID> rids) = 0;
 
   /** @brief Delete the entry for `key`. */
   virtual void DeleteEntry(const_data_ptr_t key, uint32_t key_len, RID rid) = 0;

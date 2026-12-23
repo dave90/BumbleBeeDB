@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "catalog/column.h"
@@ -80,6 +81,43 @@ TEST(BPlusTreeConcurrentTest, ConcurrentInsertDisjoint) {
     ASSERT_TRUE(f.tree->GetValue(MakeKey(k), &res)) << "missing key " << k;
     EXPECT_EQ(res[0].Get(), RID(k, k).Get());
   }
+}
+
+// Batches from several threads interleave leaf by leaf, as the inserts of a parallel INSERT ... SELECT do,
+// while other keys are inserted one at a time and looked up in batches.
+TEST(BPlusTreeConcurrentTest, ConcurrentSortedBatches) {
+  ConcurrentTreeFixture f;
+  constexpr int kThreads = 4;
+  constexpr int kBatches = 12;
+  constexpr int kBatchSize = 20;
+  LaunchParallelTest(kThreads, [&](uint64_t tid) {
+    for (int b = 0; b < kBatches; b++) {
+      std::vector<std::pair<Key, RID>> batch;
+      std::vector<std::pair<Key, idx_t>> wanted;
+      for (int i = 0; i < kBatchSize; i++) {
+        const int k = (b * kBatchSize + i) * kThreads + static_cast<int>(tid);
+        batch.emplace_back(MakeKey(k), RID(k, 7));
+        wanted.emplace_back(MakeKey(k), static_cast<idx_t>(i));
+      }
+      if (tid == 0) {
+        for (const auto &[key, rid] : batch) {
+          EXPECT_TRUE(f.tree->Insert(key, rid));
+        }
+      } else {
+        EXPECT_TRUE(f.tree->InsertSorted(batch));
+      }
+      std::vector<RID> found(kBatchSize);
+      f.tree->FindSorted(wanted, found);
+      for (int i = 0; i < kBatchSize; i++) {
+        EXPECT_EQ(found[i], batch[i].second);
+      }
+    }
+  });
+  int expected = 0;
+  for (auto it = f.tree->Begin(); !it.IsEnd(); ++it) {
+    EXPECT_EQ((*it).first.GetAsInteger(), expected++);
+  }
+  EXPECT_EQ(expected, kThreads * kBatches * kBatchSize);
 }
 
 // Concurrent lookups while a single writer inserts: readers must never crash and either see the key
