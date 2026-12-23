@@ -90,13 +90,16 @@ jobs:
 
   # Build an actual wheel for every first-release CPython/platform pair, install that artifact, and
   # run the public API plus the in-process SQL corpus. Linux 3.12 also runs the durable/restart mode.
+  # Pull requests build only the Linux wheels: hosted macOS runners are scarce, and their jobs wait in
+  # the queue or are cancelled before starting. macOS wheels are built on every push to main, and
+  # publish.yml builds them again for a release.
   python-wheel:
     name: wheel (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-15"]') }}
         python: ['3.10', '3.11', '3.12', '3.13']
     steps:
       - uses: actions/checkout@v4
