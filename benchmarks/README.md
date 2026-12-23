@@ -90,11 +90,22 @@ does not implement yet: the harness still runs and times it, but an error is exp
 not a regression. When the marker turns into `xfail-PASS`, the feature works — remove
 the marker. **No test carries one today**: every ported TPC-H and ClickBench query runs.
 
-## Results (2026-12-22, Release, best of runs)
+## Results (2026-12-23, Release, best of runs)
 
-Apple M4 (10 cores, 16 GB), DuckDB v1.4.1 run in the same sitting. Ratio = BumbleBeeDB ÷ DuckDB:
-below 1 is faster. Geometric means: **ClickBench 1.27x** (42 queries), **TPC-H 1.87x** (18 queries);
-**DML 1.91x** SQLite (12 tests, measured 2026-12-23).
+Apple M4 (10 cores, 16 GB), DuckDB v1.4.1 and SQLite 3.45.3 run in the same sitting. Ratio = BumbleBeeDB ÷ the other
+engine: below 1 is faster.
+
+| Benchmark | Compared with | Geometric mean | Total time | Faster in | Previous run (2026-12-22) |
+|---|---|---:|---:|---:|---:|
+| ClickBench, 42 queries | DuckDB | **1.25x** | 39.8 s vs 31.7 s | 10 | 1.27x |
+| TPC-H, 21 queries | DuckDB | **1.57x** | 5.0 s vs 3.1 s | 0 | 1.87x (18 queries) |
+| DML, 12 tests | SQLite | **1.91x** | 0.38 s vs 0.34 s | 1 | 1.91x |
+
+Every result matches DuckDB's except ClickBench q03, a known overflow in `AVG(UserID)`.
+
+TPC-H **q09, q13 and q19** are new: they used to take from 20 seconds to over a minute, and now take 0.46 s, 0.28 s and
+0.26 s. ClickBench **q36** was removed: it compared `EventDate`, a day number in this file, with a date string, which
+DuckDB rejects and BumbleBeeDB answers with no rows, so its times measured nothing. It was never part of the averages.
 
 ### ClickBench vs DuckDB
 

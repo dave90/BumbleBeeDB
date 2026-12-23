@@ -25,53 +25,53 @@
 <text x="670.0" y="516" font-size="11" fill="#666666" text-anchor="middle">0.5 s</text>
 <text x="390.0" y="534" font-size="11" fill="#666666" text-anchor="middle">time (s, log scale)</text>
 <text x="100" y="112.0" font-size="12" fill="#191919" text-anchor="end">load</text>
-<path d="M110.0,97.0 H401.1 A4,4 0 0 1 405.1,101.0 V104.0 A4,4 0 0 1 401.1,108.0 H110.0 Z" fill="#257de0"><title>load SQLite: 0.026 s</title></path>
-<path d="M110.0,110.0 H495.3 A4,4 0 0 1 499.3,114.0 V117.0 A4,4 0 0 1 495.3,121.0 H110.0 Z" fill="#f47230"><title>load BumbleBeeDB: 0.075 s</title></path>
-<text x="740" y="112.0" font-size="12" fill="#191919" text-anchor="end">2.85x</text>
+<path d="M110.0,97.0 H392.4 A4,4 0 0 1 396.4,101.0 V104.0 A4,4 0 0 1 392.4,108.0 H110.0 Z" fill="#257de0"><title>load SQLite: 0.024 s</title></path>
+<path d="M110.0,110.0 H482.2 A4,4 0 0 1 486.2,114.0 V117.0 A4,4 0 0 1 482.2,121.0 H110.0 Z" fill="#f47230"><title>load BumbleBeeDB: 0.065 s</title></path>
+<text x="740" y="112.0" font-size="12" fill="#191919" text-anchor="end">2.71x</text>
 <text x="100" y="146.0" font-size="12" fill="#191919" text-anchor="end">update_pred</text>
-<path d="M110.0,131.0 H326.0 A4,4 0 0 1 330.0,135.0 V138.0 A4,4 0 0 1 326.0,142.0 H110.0 Z" fill="#257de0"><title>update_pred SQLite: 0.011 s</title></path>
-<path d="M110.0,144.0 H418.0 A4,4 0 0 1 422.0,148.0 V151.0 A4,4 0 0 1 418.0,155.0 H110.0 Z" fill="#f47230"><title>update_pred BumbleBeeDB: 0.032 s</title></path>
-<text x="740" y="146.0" font-size="12" fill="#191919" text-anchor="end">2.78x</text>
+<path d="M110.0,131.0 H313.5 A4,4 0 0 1 317.5,135.0 V138.0 A4,4 0 0 1 313.5,142.0 H110.0 Z" fill="#257de0"><title>update_pred SQLite: 0.010 s</title></path>
+<path d="M110.0,144.0 H399.6 A4,4 0 0 1 403.6,148.0 V151.0 A4,4 0 0 1 399.6,155.0 H110.0 Z" fill="#f47230"><title>update_pred BumbleBeeDB: 0.026 s</title></path>
+<text x="740" y="146.0" font-size="12" fill="#191919" text-anchor="end">2.60x</text>
 <text x="100" y="180.0" font-size="12" fill="#191919" text-anchor="end">point_range</text>
-<path d="M110.0,165.0 H315.0 A4,4 0 0 1 319.0,169.0 V172.0 A4,4 0 0 1 315.0,176.0 H110.0 Z" fill="#257de0"><title>point_range SQLite: 0.010 s</title></path>
-<path d="M110.0,178.0 H377.2 A4,4 0 0 1 381.2,182.0 V185.0 A4,4 0 0 1 377.2,189.0 H110.0 Z" fill="#f47230"><title>point_range BumbleBeeDB: 0.020 s</title></path>
-<text x="740" y="180.0" font-size="12" fill="#191919" text-anchor="end">1.99x</text>
+<path d="M110.0,165.0 H293.4 A4,4 0 0 1 297.4,169.0 V172.0 A4,4 0 0 1 293.4,176.0 H110.0 Z" fill="#257de0"><title>point_range SQLite: 0.008 s</title></path>
+<path d="M110.0,178.0 H361.3 A4,4 0 0 1 365.3,182.0 V185.0 A4,4 0 0 1 361.3,189.0 H110.0 Z" fill="#f47230"><title>point_range BumbleBeeDB: 0.017 s</title></path>
+<text x="740" y="180.0" font-size="12" fill="#191919" text-anchor="end">2.12x</text>
 <text x="100" y="214.0" font-size="12" fill="#191919" text-anchor="end">point_in</text>
-<path d="M110.0,199.0 H318.3 A4,4 0 0 1 322.3,203.0 V206.0 A4,4 0 0 1 318.3,210.0 H110.0 Z" fill="#257de0"><title>point_in SQLite: 0.011 s</title></path>
-<path d="M110.0,212.0 H383.3 A4,4 0 0 1 387.3,216.0 V219.0 A4,4 0 0 1 383.3,223.0 H110.0 Z" fill="#f47230"><title>point_in BumbleBeeDB: 0.022 s</title></path>
-<text x="740" y="214.0" font-size="12" fill="#191919" text-anchor="end">2.06x</text>
+<path d="M110.0,199.0 H293.4 A4,4 0 0 1 297.4,203.0 V206.0 A4,4 0 0 1 293.4,210.0 H110.0 Z" fill="#257de0"><title>point_in SQLite: 0.008 s</title></path>
+<path d="M110.0,212.0 H366.5 A4,4 0 0 1 370.5,216.0 V219.0 A4,4 0 0 1 366.5,223.0 H110.0 Z" fill="#f47230"><title>point_in BumbleBeeDB: 0.018 s</title></path>
+<text x="740" y="214.0" font-size="12" fill="#191919" text-anchor="end">2.25x</text>
 <text x="100" y="248.0" font-size="12" fill="#191919" text-anchor="end">delete_pred</text>
-<path d="M110.0,233.0 H318.0 A4,4 0 0 1 322.0,237.0 V240.0 A4,4 0 0 1 318.0,244.0 H110.0 Z" fill="#257de0"><title>delete_pred SQLite: 0.011 s</title></path>
-<path d="M110.0,246.0 H390.5 A4,4 0 0 1 394.5,250.0 V253.0 A4,4 0 0 1 390.5,257.0 H110.0 Z" fill="#f47230"><title>delete_pred BumbleBeeDB: 0.024 s</title></path>
-<text x="740" y="248.0" font-size="12" fill="#191919" text-anchor="end">2.24x</text>
+<path d="M110.0,233.0 H304.0 A4,4 0 0 1 308.0,237.0 V240.0 A4,4 0 0 1 304.0,244.0 H110.0 Z" fill="#257de0"><title>delete_pred SQLite: 0.009 s</title></path>
+<path d="M110.0,246.0 H375.9 A4,4 0 0 1 379.9,250.0 V253.0 A4,4 0 0 1 375.9,257.0 H110.0 Z" fill="#f47230"><title>delete_pred BumbleBeeDB: 0.020 s</title></path>
+<text x="740" y="248.0" font-size="12" fill="#191919" text-anchor="end">2.22x</text>
 <text x="100" y="282.0" font-size="12" fill="#191919" text-anchor="end">txn_autocommit</text>
-<path d="M110.0,267.0 H588.3 A4,4 0 0 1 592.3,271.0 V274.0 A4,4 0 0 1 588.3,278.0 H110.0 Z" fill="#257de0"><title>txn_autocommit SQLite: 0.211 s</title></path>
-<path d="M110.0,280.0 H428.3 A4,4 0 0 1 432.3,284.0 V287.0 A4,4 0 0 1 428.3,291.0 H110.0 Z" fill="#f47230"><title>txn_autocommit BumbleBeeDB: 0.036 s</title></path>
-<text x="740" y="282.0" font-size="12" fill="#191919" text-anchor="end">0.17x</text>
+<path d="M110.0,267.0 H583.0 A4,4 0 0 1 587.0,271.0 V274.0 A4,4 0 0 1 583.0,278.0 H110.0 Z" fill="#257de0"><title>txn_autocommit SQLite: 0.199 s</title></path>
+<path d="M110.0,280.0 H415.4 A4,4 0 0 1 419.4,284.0 V287.0 A4,4 0 0 1 415.4,291.0 H110.0 Z" fill="#f47230"><title>txn_autocommit BumbleBeeDB: 0.031 s</title></path>
+<text x="740" y="282.0" font-size="12" fill="#191919" text-anchor="end">0.16x</text>
 <text x="100" y="316.0" font-size="12" fill="#191919" text-anchor="end">txn_single</text>
-<path d="M110.0,301.0 H317.3 A4,4 0 0 1 321.3,305.0 V308.0 A4,4 0 0 1 317.3,312.0 H110.0 Z" fill="#257de0"><title>txn_single SQLite: 0.010 s</title></path>
-<path d="M110.0,314.0 H427.1 A4,4 0 0 1 431.1,318.0 V321.0 A4,4 0 0 1 427.1,325.0 H110.0 Z" fill="#f47230"><title>txn_single BumbleBeeDB: 0.035 s</title></path>
-<text x="740" y="316.0" font-size="12" fill="#191919" text-anchor="end">3.38x</text>
+<path d="M110.0,301.0 H304.0 A4,4 0 0 1 308.0,305.0 V308.0 A4,4 0 0 1 304.0,312.0 H110.0 Z" fill="#257de0"><title>txn_single SQLite: 0.009 s</title></path>
+<path d="M110.0,314.0 H412.5 A4,4 0 0 1 416.5,318.0 V321.0 A4,4 0 0 1 412.5,325.0 H110.0 Z" fill="#f47230"><title>txn_single BumbleBeeDB: 0.030 s</title></path>
+<text x="740" y="316.0" font-size="12" fill="#191919" text-anchor="end">3.33x</text>
 <text x="100" y="350.0" font-size="12" fill="#191919" text-anchor="end">insert_join</text>
-<path d="M110.0,335.0 H359.4 A4,4 0 0 1 363.4,339.0 V342.0 A4,4 0 0 1 359.4,346.0 H110.0 Z" fill="#257de0"><title>insert_join SQLite: 0.017 s</title></path>
-<path d="M110.0,348.0 H457.6 A4,4 0 0 1 461.6,352.0 V355.0 A4,4 0 0 1 457.6,359.0 H110.0 Z" fill="#f47230"><title>insert_join BumbleBeeDB: 0.050 s</title></path>
-<text x="740" y="350.0" font-size="12" fill="#191919" text-anchor="end">2.98x</text>
+<path d="M110.0,335.0 H343.8 A4,4 0 0 1 347.8,339.0 V342.0 A4,4 0 0 1 343.8,346.0 H110.0 Z" fill="#257de0"><title>insert_join SQLite: 0.014 s</title></path>
+<path d="M110.0,348.0 H451.0 A4,4 0 0 1 455.0,352.0 V355.0 A4,4 0 0 1 451.0,359.0 H110.0 Z" fill="#f47230"><title>insert_join BumbleBeeDB: 0.046 s</title></path>
+<text x="740" y="350.0" font-size="12" fill="#191919" text-anchor="end">3.29x</text>
 <text x="100" y="384.0" font-size="12" fill="#191919" text-anchor="end">update_join</text>
-<path d="M110.0,369.0 H363.7 A4,4 0 0 1 367.7,373.0 V376.0 A4,4 0 0 1 363.7,380.0 H110.0 Z" fill="#257de0"><title>update_join SQLite: 0.017 s</title></path>
-<path d="M110.0,382.0 H446.3 A4,4 0 0 1 450.3,386.0 V389.0 A4,4 0 0 1 446.3,393.0 H110.0 Z" fill="#f47230"><title>update_join BumbleBeeDB: 0.044 s</title></path>
-<text x="740" y="384.0" font-size="12" fill="#191919" text-anchor="end">2.50x</text>
+<path d="M110.0,369.0 H350.0 A4,4 0 0 1 354.0,373.0 V376.0 A4,4 0 0 1 350.0,380.0 H110.0 Z" fill="#257de0"><title>update_join SQLite: 0.015 s</title></path>
+<path d="M110.0,382.0 H431.4 A4,4 0 0 1 435.4,386.0 V389.0 A4,4 0 0 1 431.4,393.0 H110.0 Z" fill="#f47230"><title>update_join BumbleBeeDB: 0.037 s</title></path>
+<text x="740" y="384.0" font-size="12" fill="#191919" text-anchor="end">2.47x</text>
 <text x="100" y="418.0" font-size="12" fill="#191919" text-anchor="end">delete_join</text>
-<path d="M110.0,403.0 H360.8 A4,4 0 0 1 364.8,407.0 V410.0 A4,4 0 0 1 360.8,414.0 H110.0 Z" fill="#257de0"><title>delete_join SQLite: 0.017 s</title></path>
-<path d="M110.0,416.0 H447.5 A4,4 0 0 1 451.5,420.0 V423.0 A4,4 0 0 1 447.5,427.0 H110.0 Z" fill="#f47230"><title>delete_join BumbleBeeDB: 0.044 s</title></path>
-<text x="740" y="418.0" font-size="12" fill="#191919" text-anchor="end">2.62x</text>
+<path d="M110.0,403.0 H343.8 A4,4 0 0 1 347.8,407.0 V410.0 A4,4 0 0 1 343.8,414.0 H110.0 Z" fill="#257de0"><title>delete_join SQLite: 0.014 s</title></path>
+<path d="M110.0,416.0 H433.8 A4,4 0 0 1 437.8,420.0 V423.0 A4,4 0 0 1 433.8,427.0 H110.0 Z" fill="#f47230"><title>delete_join BumbleBeeDB: 0.038 s</title></path>
+<text x="740" y="418.0" font-size="12" fill="#191919" text-anchor="end">2.71x</text>
 <text x="100" y="452.0" font-size="12" fill="#191919" text-anchor="end">update_join_in</text>
-<path d="M110.0,437.0 H356.9 A4,4 0 0 1 360.9,441.0 V444.0 A4,4 0 0 1 356.9,448.0 H110.0 Z" fill="#257de0"><title>update_join_in SQLite: 0.016 s</title></path>
-<path d="M110.0,450.0 H406.3 A4,4 0 0 1 410.3,454.0 V457.0 A4,4 0 0 1 406.3,461.0 H110.0 Z" fill="#f47230"><title>update_join_in BumbleBeeDB: 0.028 s</title></path>
-<text x="740" y="452.0" font-size="12" fill="#191919" text-anchor="end">1.73x</text>
+<path d="M110.0,437.0 H343.8 A4,4 0 0 1 347.8,441.0 V444.0 A4,4 0 0 1 343.8,448.0 H110.0 Z" fill="#257de0"><title>update_join_in SQLite: 0.014 s</title></path>
+<path d="M110.0,450.0 H392.4 A4,4 0 0 1 396.4,454.0 V457.0 A4,4 0 0 1 392.4,461.0 H110.0 Z" fill="#f47230"><title>update_join_in BumbleBeeDB: 0.024 s</title></path>
+<text x="740" y="452.0" font-size="12" fill="#191919" text-anchor="end">1.71x</text>
 <text x="100" y="486.0" font-size="12" fill="#191919" text-anchor="end">delete_join_in</text>
-<path d="M110.0,471.0 H358.3 A4,4 0 0 1 362.3,475.0 V478.0 A4,4 0 0 1 358.3,482.0 H110.0 Z" fill="#257de0"><title>delete_join_in SQLite: 0.016 s</title></path>
-<path d="M110.0,484.0 H405.6 A4,4 0 0 1 409.6,488.0 V491.0 A4,4 0 0 1 405.6,495.0 H110.0 Z" fill="#f47230"><title>delete_join_in BumbleBeeDB: 0.028 s</title></path>
-<text x="740" y="486.0" font-size="12" fill="#191919" text-anchor="end">1.69x</text>
+<path d="M110.0,471.0 H343.8 A4,4 0 0 1 347.8,475.0 V478.0 A4,4 0 0 1 343.8,482.0 H110.0 Z" fill="#257de0"><title>delete_join_in SQLite: 0.014 s</title></path>
+<path d="M110.0,484.0 H388.5 A4,4 0 0 1 392.5,488.0 V491.0 A4,4 0 0 1 388.5,495.0 H110.0 Z" fill="#f47230"><title>delete_join_in BumbleBeeDB: 0.023 s</title></path>
+<text x="740" y="486.0" font-size="12" fill="#191919" text-anchor="end">1.64x</text>
 <line x1="110" x2="110" y1="88" y2="500" stroke="#9c9c9c"/>
 <text x="20" y="550" font-size="11" fill="#666666">Shorter bars are better; ratio = BumbleBeeDB ÷ SQLite.</text>
 </svg>
