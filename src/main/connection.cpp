@@ -39,6 +39,7 @@
 #include "common/util/string_util.h"
 #include "execution/operator/helper/physical_result_collector.h"
 #include "execution/operator/persistent/index_maintenance.h"
+#include "execution/operator/persistent/literal_insert.h"
 #include "execution/physical_plan_generator.h"
 #include "execution/plans/abstract_plan.h"
 #include "execution/plans/limit_plan.h"
@@ -944,7 +945,53 @@ auto Connection::EvalScalarSubquery(const AbstractPlanNodeRef &subplan) -> Value
   }
 }
 
+auto Connection::TryInsertLiterals(const InsertStatement &statement) -> std::optional<QueryResult> {
+  auto table = catalog_->GetTable(statement.table_->oid_);
+  if (table == NULL_TABLE_INFO || table->storage_ == nullptr || table->storage_->GetFormat() != StorageFormat::ROW) {
+    return std::nullopt;
+  }
+  // As for a planned statement, values that do not fit the table are refused before a transaction is touched.
+  const auto insert = LiteralInsert::TryCreate(statement);
+  if (!insert.has_value()) {
+    return std::nullopt;
+  }
+
+  // The transaction discipline of ExecuteStatement: join the session's transaction, or commit one of our own.
+  const bool autocommit = ActiveTxn() == nullptr;
+  auto txn = autocommit ? txn_mgr_->BeginShared() : ActiveTxn();
+  TransactionActivityGuard activity(txn);
+  try {
+    const auto count = static_cast<int64_t>(insert->Execute(*catalog_, txn_mgr_, txn.get(), *table));
+    const auto schema = Planner::MakeDmlResultSchema(Planner::INSERT_COUNT_COLUMN);
+    auto row = std::make_unique<DataChunk>();
+    row->Initialize(std::vector<LogicalType>{schema->GetColumn(0).GetType()}, 1);
+    row->SetValue(0, 0, Value(count).CastAs(schema->GetColumn(0).GetType()));
+    row->SetCardinality(1);
+    data_chunk_vector_t chunks;
+    chunks.push_back(std::move(row));
+    auto result = QueryResult::Rows(*schema, std::move(chunks), statement.type_);
+    txn->ThrowIfCancellationRequested();
+    if (autocommit) {
+      txn_mgr_->Commit(txn.get());
+    }
+    return result;
+  } catch (...) {
+    if (autocommit) {
+      txn_mgr_->Abort(txn.get());
+    } else {
+      AbortActiveTransaction();
+    }
+    throw;
+  }
+}
+
 auto Connection::ExecuteStatement(const BoundStatement &statement) -> QueryResult {
+  if (statement.type_ == StatementType::INSERT_STATEMENT) {
+    if (auto result = TryInsertLiterals(dynamic_cast<const InsertStatement &>(statement)); result.has_value()) {
+      return std::move(*result);
+    }
+  }
+
   // Optimize ONCE; only lowering (below) decides in-memory vs external, so the logical tree is a stable
   // set of nodes across retries and each node is identified by its pointer. Scalar subqueries are
   // pre-executed during planning (via the eval hook) for the same reason: substituting them later

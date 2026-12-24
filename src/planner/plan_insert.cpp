@@ -36,8 +36,7 @@
 
 namespace bumblebee {
 
-/** @brief The schema of a DML statement's result: how many rows it touched. */
-static auto MakeDmlResultSchema(const char *column_name) -> SchemaRef {
+auto Planner::MakeDmlResultSchema(const char *column_name) -> SchemaRef {
   return std::make_shared<Schema>(std::vector{Column{column_name, LogicalType(LogicalTypeId::INTEGER)}});
 }
 
@@ -78,37 +77,51 @@ static auto CanAssign(const LogicalType &from, const LogicalType &to) -> bool {
          (IsNumericType(from) && IsNumericType(to) && LogicalType::CommonType(from, to) == to);
 }
 
-auto Planner::PlanInsert(const InsertStatement &statement) -> AbstractPlanNodeRef {
-  auto select = PlanSelect(*statement.select_);
-
+auto Planner::InsertTargetTypes(const InsertStatement &statement, const std::vector<LogicalType> &from)
+    -> std::vector<LogicalType> {
   // The rows being inserted must line up with the table, column for column — except the auto-generated
   // `_id` primary key (column 0), which the INSERT executor fills, so the VALUES supply the rest.
   const auto &table_columns = statement.table_->schema_.GetColumns();
-  const auto &child_columns = select->OutputSchema().GetColumns();
   const bool auto_id = !table_columns.empty() && table_columns.front().GetName() == AUTO_ID_COLUMN;
   const size_t offset = auto_id ? 1 : 0;
 
-  if (child_columns.size() != table_columns.size() - offset) {
+  // Each supplied column must match its target column's type or widen losslessly to it.
+  bool fits = from.size() == table_columns.size() - offset;
+  std::vector<LogicalType> to;
+  to.reserve(from.size());
+  for (size_t c = 0; fits && c < from.size(); c++) {
+    to.push_back(table_columns[c + offset].GetType());
+    fits = CanAssign(from[c], to.back());
+  }
+  if (!fits) {
     throw PlannerException(fmt::format("the values do not match the schema of table {}", statement.table_->table_));
   }
+  return to;
+}
 
-  // Each supplied column must match its target column's type or widen losslessly to it. Where a widening
-  // is needed (e.g. an INT literal into a BIGINT column), project the value through a CastExpression so
-  // the row reaches the heap at the column's physical width; matching columns pass through untouched.
+auto Planner::PlanInsert(const InsertStatement &statement) -> AbstractPlanNodeRef {
+  auto select = PlanSelect(*statement.select_);
+
+  const auto &child_columns = select->OutputSchema().GetColumns();
+  std::vector<LogicalType> from_types;
+  from_types.reserve(child_columns.size());
+  for (const auto &column : child_columns) {
+    from_types.push_back(column.GetType());
+  }
+  const auto to_types = InsertTargetTypes(statement, from_types);
+
+  // Where a widening is needed (e.g. an INT literal into a BIGINT column), project the value through a
+  // CastExpression so the row reaches the heap at the column's physical width; matching columns pass
+  // through untouched.
   std::vector<AbstractExpressionRef> proj_exprs;
   proj_exprs.reserve(child_columns.size());
   bool needs_cast = false;
   for (size_t c = 0; c < child_columns.size(); c++) {
-    const auto &from = child_columns[c].GetType();
-    const auto &to = table_columns[c + offset].GetType();
-    if (!CanAssign(from, to)) {
-      throw PlannerException(fmt::format("the values do not match the schema of table {}", statement.table_->table_));
-    }
     AbstractExpressionRef col = std::make_shared<ColumnValueExpression>(0, static_cast<uint32_t>(c), child_columns[c]);
-    if (from != to) {
+    if (from_types[c] != to_types[c]) {
       // Strict: the allowed coercions either cannot fail (lossless widenings, NULL broadcast) or
       // must error loudly when they do (string -> DATE/TIMESTAMP parses).
-      col = std::make_shared<CastExpression>(std::move(col), to, /*strict=*/true);
+      col = std::make_shared<CastExpression>(std::move(col), to_types[c], /*strict=*/true);
       needs_cast = true;
     }
     proj_exprs.push_back(std::move(col));
@@ -118,7 +131,7 @@ auto Planner::PlanInsert(const InsertStatement &statement) -> AbstractPlanNodeRe
     select = std::make_shared<ProjectionPlanNode>(std::move(proj_schema), std::move(proj_exprs), std::move(select));
   }
 
-  return std::make_shared<InsertPlanNode>(MakeDmlResultSchema("__bumblebee_internal.insert_rows"), std::move(select),
+  return std::make_shared<InsertPlanNode>(MakeDmlResultSchema(INSERT_COUNT_COLUMN), std::move(select),
                                           statement.table_->oid_);
 }
 

@@ -37,6 +37,7 @@ class ClientContext;
 class CreateStatement;
 class DropStatement;
 class ExplainStatement;
+class InsertStatement;
 class TransactionStatement;
 
 /** @brief One column in a detached catalog description returned by Connection helpers. */
@@ -166,6 +167,8 @@ class Connection {
   auto HandleTransactionStatement(const TransactionStatement &stmt) -> QueryResult;
   auto HandleExplainStatement(const ExplainStatement &stmt) -> QueryResult;
   auto ExecuteStatement(const BoundStatement &statement) -> QueryResult;
+  /** @brief Run an INSERT of literal rows without a plan. @return The result, or nullopt if it needs one. */
+  auto TryInsertLiterals(const InsertStatement &statement) -> std::optional<QueryResult>;
   auto EvalScalarSubquery(const AbstractPlanNodeRef &subplan) -> Value;
   void ApplyConfig(ClientContext &client) const;
 
