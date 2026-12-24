@@ -16,6 +16,7 @@
 #include <mutex>  // NOLINT
 #include <utility>
 
+#include "storage/common/spin_then_lock.h"
 #include "common/macros.h"
 #include "storage/buffer/buffer_pool_manager.h"
 
@@ -82,7 +83,7 @@ void ReadPageGuard::Drop() {
   }
   is_valid_ = false;
   frame_->rwlatch_.unlock_shared();
-  std::lock_guard lk(*bpm_latch_);
+  auto lk = SpinThenLock(*bpm_latch_);
   auto pin = frame_->pin_count_.fetch_sub(1);
   BUMBLEBEE_ASSERT(pin > 0, "Pin underflow");
   if (pin == 1) {
@@ -176,7 +177,7 @@ void WritePageGuard::Drop() {
   }
   is_valid_ = false;
   frame_->rwlatch_.unlock();
-  std::lock_guard lk(*bpm_latch_);
+  auto lk = SpinThenLock(*bpm_latch_);
   auto pin = frame_->pin_count_.fetch_sub(1);
   BUMBLEBEE_ASSERT(pin > 0, "Pin underflow");
   if (pin == 1) {

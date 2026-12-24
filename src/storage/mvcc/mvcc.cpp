@@ -81,7 +81,24 @@ static void ModifyPage(TransactionManager *txn_mgr, Transaction *txn, TableHeap 
   const auto temp_ts = txn->GetTransactionTempTs();
   const bool is_delete = new_rows == nullptr;
 
-  for (const auto position : positions) {
+  // The pre-images of the rows this txn writes for the first time, published together: tasks of one
+  // statement share the transaction's latch, and a turn at it per row costs more than the write itself.
+  std::vector<UndoLog> logs;
+  std::vector<UndoLink *> heads;  // elements of a node-based map: later insertions do not move them
+  logs.reserve(positions.size());
+  heads.reserve(positions.size());
+  const auto publish = [&] {
+    if (logs.empty()) {
+      return;
+    }
+    auto link = txn->AppendUndoLogs(logs);
+    for (auto *head : heads) {
+      *head = link;
+      link.prev_log_idx_++;
+    }
+  };
+
+  const auto modify = [&](idx_t position) {
     const auto slot = static_cast<uint16_t>(rids[position].GetSlotNum());
     auto [meta, old_ptr, old_size] = page->GetRow(slot);
     if (meta.ts_ != temp_ts && meta.ts_ > read_ts) {
@@ -116,10 +133,21 @@ static void ModifyPage(TransactionManager *txn_mgr, Transaction *txn, TableHeap 
     if (first_write) {
       auto &head = versions->prev_links_[slot];  // an invalid link when the row had no older version
       log.prev_version_ = head;
-      head = txn->AppendUndoLog(std::move(log));
+      logs.push_back(std::move(log));
+      heads.push_back(&head);
       written.push_back(rids[position]);
     }
+  };
+
+  try {
+    for (const auto position : positions) {
+      modify(position);
+    }
+  } catch (...) {
+    publish();  // the rows written before the failure are rolled back from their undo logs
+    throw;
   }
+  publish();
 }
 
 void MvccModify(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, TableHeap &heap,

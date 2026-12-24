@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/macros.h"
+#include "storage/common/spin_then_lock.h"
 
 namespace bumblebee {
 
@@ -93,7 +94,7 @@ auto BufferPoolManager::NewPage() -> page_id_t {
   if (page_id == INVALID_PAGE_ID) {
     page_id = next_page_id_.fetch_add(1);
   }
-  std::lock_guard lk(latch_);
+  auto lk = SpinThenLock(latch_);
   fresh_pages_.insert(page_id);
   return page_id;
 }
@@ -124,7 +125,7 @@ void BufferPoolManager::SetFreePages(std::vector<page_id_t> free_pages) {
 
 auto BufferPoolManager::DeletePage(page_id_t page_id) -> bool {
   {
-    std::lock_guard lk(latch_);
+    auto lk = SpinThenLock(latch_);
     auto it = page_table_.find(page_id);
     if (it == page_table_.end()) {
       fresh_pages_.erase(page_id);  // allocated but never used
@@ -206,7 +207,7 @@ auto BufferPoolManager::CheckedPage(page_id_t page_id, AccessType access_type) -
     bool needs_read = false;
     bool is_fresh = false;
     {
-      std::unique_lock<std::mutex> lk(latch_);
+      auto lk = SpinThenLock(latch_);
       // A loading page is already mapped to its reserved frame, but its bytes are not readable yet.
       // An evicted page remains unavailable until its dirty write-back has completed.
       page_io_cv_.wait(
@@ -254,7 +255,7 @@ auto BufferPoolManager::CheckedPage(page_id_t page_id, AccessType access_type) -
       frame->rwlatch_.unlock();
 
       {
-        std::lock_guard lk(latch_);
+        auto lk = SpinThenLock(latch_);
         loading_.erase(page_id);
       }
       page_io_cv_.notify_all();
@@ -302,7 +303,7 @@ auto BufferPoolManager::TryWritePage(page_id_t page_id, AccessType access_type) 
 
   // CheckedPage pinned the frame before the non-blocking latch attempt. Undo that pin on failure so
   // a retry does not leak pins or make the frame permanently ineligible for eviction.
-  std::lock_guard lk(latch_);
+  auto lk = SpinThenLock(latch_);
   auto pin = frame->pin_count_.fetch_sub(1);
   BUMBLEBEE_ASSERT(pin > 0, "Pin underflow");
   if (pin == 1) {
@@ -323,7 +324,7 @@ auto BufferPoolManager::ReadPage(page_id_t page_id, AccessType access_type) -> R
 auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool {
   std::shared_ptr<FrameHeader> frame;
   {
-    std::unique_lock<std::mutex> lk(latch_);
+    auto lk = SpinThenLock(latch_);
     page_io_cv_.wait(lk, [&] { return loading_.find(page_id) == loading_.end(); });
     auto it = page_table_.find(page_id);
     if (it == page_table_.end()) {
@@ -347,7 +348,7 @@ auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool {
   auto pin = frame->pin_count_.fetch_sub(1);
   BUMBLEBEE_ASSERT(pin > 0, "Pin underflow");
   if (pin == 1) {
-    std::lock_guard lk(latch_);
+    auto lk = SpinThenLock(latch_);
     if (frame->pin_count_ == 0) {
       replacer_->SetEvictable(frame->frame_id_, true);
     }
@@ -357,7 +358,7 @@ auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool {
 
 auto BufferPoolManager::GetAllPages() -> std::vector<page_id_t> {
   std::vector<page_id_t> pages;
-  std::lock_guard lk(latch_);
+  auto lk = SpinThenLock(latch_);
   pages.reserve(page_table_.size());
   for (auto &[pid, _] : page_table_) {
     pages.push_back(pid);
@@ -372,7 +373,7 @@ void BufferPoolManager::FlushAllPages() {
 }
 
 auto BufferPoolManager::GetPinCount(page_id_t page_id) -> std::optional<size_t> {
-  std::lock_guard lk(latch_);
+  auto lk = SpinThenLock(latch_);
   auto it = page_table_.find(page_id);
   if (it == page_table_.end()) {
     return std::nullopt;
