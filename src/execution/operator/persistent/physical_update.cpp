@@ -95,7 +95,7 @@ auto PhysicalUpdate::Sink(ExecutionContext & /*context*/, DataChunk &input, Glob
   const idx_t count = input.GetSize();
 
   DataChunk computed;
-  computed.Initialize(new_types_);
+  computed.InitializeEmpty(new_types_);  // the executor brings the vectors, so do not allocate any
   ls.executor_->Execute(input, computed);
 
   UpdateBatch batch;
@@ -121,7 +121,7 @@ auto PhysicalUpdate::Sink(ExecutionContext & /*context*/, DataChunk &input, Glob
 
 // A flat BIGINT RID vector filled from `src[0..n)`.
 static auto MakeRidVector(const std::vector<int64_t> &src, idx_t n) -> Vector {
-  Vector rids{LogicalType{LogicalTypeId::BIGINT}};
+  Vector rids{LogicalType{LogicalTypeId::BIGINT}, n};
   auto *out = FlatVector::GetData<int64_t>(rids);
   for (idx_t i = 0; i < n; i++) {
     out[i] = src[i];

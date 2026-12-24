@@ -16,7 +16,6 @@
 #include <chrono>  // NOLINT
 #include <cstdint>
 #include <functional>
-#include <iterator>
 #include <mutex>  // NOLINT
 #include <span>
 #include <unordered_map>
@@ -53,7 +52,7 @@ struct UndoLink {
 };
 
 /**
- * @brief One historical version of a row, kept in the writing transaction's undo buffer.
+ * @brief One historical version of a row, copied out of the writing transaction's undo buffer.
  *
  * Stores the FULL pre-image row bytes (RowLayout format), not a per-column delta — our rows are
  * self-contained, so a version's bytes are directly usable when reconstructing what a snapshot sees.
@@ -66,6 +65,18 @@ struct UndoLog {
   /** The commit timestamp of this historical version. */
   timestamp_t ts_{0};
   /** Link to the still-older version. */
+  UndoLink prev_version_{};
+};
+
+/**
+ * @brief An UndoLog as the undo buffer holds it: the row's bytes lie in a buffer shared with the other
+ * rows of its page, because one allocation per row costs more than the write it is for.
+ */
+struct UndoRecord {
+  const char *row_{nullptr};
+  uint32_t size_{0};
+  bool is_deleted_{false};
+  timestamp_t ts_{0};
   UndoLink prev_version_{};
 };
 
@@ -142,30 +153,28 @@ class Transaction {
   /** @return True if the txn has been alive at least `timeout` as of `now` (a timeout candidate). */
   auto IsExpired(duration_t timeout, time_point_t now) const -> bool { return now - start_time_ >= timeout; }
 
-  /** @brief Overwrite one of this txn's undo logs in place. */
-  void ModifyUndoLog(int log_idx, UndoLog new_log) {
-    std::scoped_lock lock(latch_);
-    undo_logs_[log_idx] = std::move(new_log);
-  }
-
   /**
-   * @brief Append several undo logs with consecutive indexes, taking the latch once. Logs are never removed
-   * (links reference them).
+   * @brief Append several undo records with consecutive indexes, taking the latch once. Records are never
+   * removed (links reference them).
    *
-   * @param logs The logs, which are moved from.
+   * @param records The records; their `row_` points into `rows`.
+   * @param rows The pre-images of all the records, one after the other.
    * @return The link of the first one; the others follow with `prev_log_idx_ + 1`, `+ 2`, ...
    */
-  auto AppendUndoLogs(std::span<UndoLog> logs) -> UndoLink {
+  auto AppendUndoLogs(std::span<const UndoRecord> records, std::vector<char> rows) -> UndoLink {
     std::scoped_lock lock(latch_);
-    const UndoLink first{txn_id_, static_cast<int>(undo_logs_.size())};
-    undo_logs_.insert(undo_logs_.end(), std::make_move_iterator(logs.begin()), std::make_move_iterator(logs.end()));
+    const UndoLink first{txn_id_, static_cast<int>(undo_records_.size())};
+    undo_rows_.push_back(std::move(rows));  // moving a vector leaves its bytes in place
+    undo_records_.insert(undo_records_.end(), records.begin(), records.end());
     return first;
   }
 
   /** @brief Get a copy of one of this txn's undo logs. */
   auto GetUndoLog(size_t log_id) -> UndoLog {
     std::scoped_lock lock(latch_);
-    return undo_logs_[log_id];
+    const auto &record = undo_records_[log_id];
+    return {record.is_deleted_, std::vector<char>(record.row_, record.row_ + record.size_), record.ts_,
+            record.prev_version_};
   }
 
   /**
@@ -228,8 +237,10 @@ class Transaction {
   /** Serializes cancellation admission with commit/rollback finalization. */
   std::mutex finalize_mutex_;
 
-  std::mutex latch_;  // protects undo_logs_, write_set_, scan_predicates_
-  std::vector<UndoLog> undo_logs_;
+  std::mutex latch_;  // protects undo_records_, undo_rows_, write_set_, scan_predicates_
+  std::vector<UndoRecord> undo_records_;
+  /** The buffers the records' `row_` point into, one per page written by a chunk. */
+  std::vector<std::vector<char>> undo_rows_;
   /** The rows written per table, each once, in the order of their first write. */
   std::unordered_map<table_oid_t, std::vector<RID>> write_set_;
   std::unordered_map<table_oid_t, std::vector<ScanPredicate>> scan_predicates_;

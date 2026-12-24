@@ -355,11 +355,8 @@ auto TransactionManager::GetUndoLink(RID rid) -> std::optional<UndoLink> {
     return std::nullopt;
   }
   std::shared_lock page_lock(page_info->mutex_);
-  auto it = page_info->prev_links_.find(rid.GetSlotNum());
-  if (it == page_info->prev_links_.end()) {
-    return std::nullopt;
-  }
-  return it->second;
+  const auto link = page_info->Get(rid.GetSlotNum());
+  return link.IsValid() ? std::optional(link) : std::nullopt;
 }
 
 auto TransactionManager::UpdateUndoLink(RID rid, std::optional<UndoLink> prev_link,
@@ -367,20 +364,12 @@ auto TransactionManager::UpdateUndoLink(RID rid, std::optional<UndoLink> prev_li
   auto page_info = GetPageVersions(rid.GetPageId(), /*create=*/true);
   std::unique_lock page_lock(page_info->mutex_);
   if (check != nullptr) {
-    std::optional<UndoLink> current;
-    auto it = page_info->prev_links_.find(rid.GetSlotNum());
-    if (it != page_info->prev_links_.end()) {
-      current = it->second;
-    }
-    if (!check(current)) {
+    const auto current = page_info->Get(rid.GetSlotNum());
+    if (!check(current.IsValid() ? std::optional(current) : std::nullopt)) {
       return false;
     }
   }
-  if (prev_link.has_value()) {
-    page_info->prev_links_[rid.GetSlotNum()] = *prev_link;
-  } else {
-    page_info->prev_links_.erase(rid.GetSlotNum());
-  }
+  page_info->Set(rid.GetSlotNum(), prev_link.value_or(UndoLink{}));
   return true;
 }
 

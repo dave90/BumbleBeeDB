@@ -39,7 +39,22 @@ class Catalog;
  */
 struct PageVersionInfo {
   std::shared_mutex mutex_;
-  std::unordered_map<uint32_t, UndoLink> prev_links_;
+  /** Indexed by slot. An invalid link, or a slot past the end, has no version chain. */
+  std::vector<UndoLink> prev_links_;
+
+  /** @return The head link of `slot`, invalid if it has no version chain. */
+  auto Get(uint32_t slot) const -> UndoLink { return slot < prev_links_.size() ? prev_links_[slot] : UndoLink{}; }
+
+  /** @brief Set the head link of `slot`; an invalid link removes its version chain. */
+  void Set(uint32_t slot, UndoLink link) {
+    if (slot >= prev_links_.size()) {
+      if (!link.IsValid()) {
+        return;
+      }
+      prev_links_.resize(slot + 1);
+    }
+    prev_links_[slot] = link;
+  }
 };
 
 /**
