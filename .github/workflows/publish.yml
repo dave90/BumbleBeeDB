@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14]
+        os: [ubuntu-24.04, macos-15]
 
     steps:
       - uses: actions/checkout@v4
@@ -62,18 +62,12 @@ jobs:
             auditwheel repair -w {dest_dir} {wheel}
           CIBW_MANYLINUX_X86_64_IMAGE: "quay.io/pypa/manylinux_2_34_x86_64"
 
-          CIBW_BEFORE_ALL_MACOS: >
-            brew install llvm@20 &&
-            /opt/homebrew/opt/llvm@20/bin/clang --version
+          # Built with the runner's Apple Clang (CMakeLists.txt selects it) against the system libc++.
+          # Do not switch to a Homebrew LLVM: its libc++ would be bundled into the wheel, and it is
+          # built for the runner's own macOS, not for the older deployment target set here.
           CIBW_BEFORE_BUILD_MACOS: "python -m pip install pybind11"
           CIBW_ENVIRONMENT_MACOS: >
             MACOSX_DEPLOYMENT_TARGET=14.0
-            SDKROOT=$(xcrun --show-sdk-path)
-            CC=/opt/homebrew/opt/llvm@20/bin/clang
-            CXX=/opt/homebrew/opt/llvm@20/bin/clang++
-            CXXFLAGS="-stdlib=libc++"
-            LDFLAGS="-stdlib=libc++ -L/opt/homebrew/opt/llvm@20/lib/c++ -Wl,-rpath,/opt/homebrew/opt/llvm@20/lib/c++"
-            CMAKE_ARGS="-DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm@20/bin/clang -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm@20/bin/clang++"
             CMAKE_BUILD_PARALLEL_LEVEL=2
 
           CIBW_TEST_COMMAND: >-
