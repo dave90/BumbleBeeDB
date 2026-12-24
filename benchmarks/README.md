@@ -114,13 +114,13 @@ the marker. **No test carries one today**: every ported TPC-H and ClickBench que
 ## Results (2026-12-23, Release, best of runs)
 
 Apple M4 (10 cores, 16 GB), DuckDB v1.4.1 and SQLite 3.45.3, each run in the same sitting as BumbleBeeDB. Ratio =
-BumbleBeeDB ÷ the other engine: below 1 is faster. DML was measured again on 2026-12-24, after #50 to #54.
+BumbleBeeDB ÷ the other engine: below 1 is faster. DML was measured again on 2026-12-24, after #72.
 
 | Benchmark | Compared with | Geometric mean | Total time | Faster in | Previous run (2026-12-22) |
 |---|---|---:|---:|---:|---:|
 | ClickBench, 42 queries | DuckDB | **1.25x** | 39.8 s vs 31.7 s | 10 | 1.27x |
 | TPC-H, 21 queries | DuckDB | **1.57x** | 5.0 s vs 3.1 s | 0 | 1.87x (18 queries) |
-| DML, 12 tests | SQLite | **0.79x** | 0.15 s vs 0.30 s | 9 | 1.91x |
+| DML, 12 tests | SQLite | **0.62x** | 0.11 s vs 0.31 s | 10 | 1.91x |
 
 Every result matches DuckDB's except ClickBench q03, a known overflow in `AVG(UserID)`.
 
@@ -237,23 +237,25 @@ both engines from the same files:
 **Data:** TPC-H at **scale factor 1** (8.7M rows, 6,001,215 in `lineitem`), loaded into each engine's own
 tables, and the same rows as parquet (345 MB).
 
-These numbers come from a different machine than the ones above: a 4-core Linux cloud VM (Xeon 2.3 GHz, 16 GB),
-SQLite 3.45.1, all measured in the same sitting on 2026-12-23. Compare them with each other only. Best of 3 runs per
+These numbers come from a different machine than the ones above: a 4-core Linux cloud VM (Xeon 2.1 GHz, 16 GB),
+SQLite 3.45.1, all measured in the same sitting on 2026-12-24. Compare them with each other only. Best of 3 runs per
 query, all of them returning SQLite's rows.
 
 Both engines have a 2 GB page cache, which holds all the tables.
 
 | | BumbleBeeDB stored | SQLite stored | BumbleBeeDB parquet |
 |---|---:|---:|---:|
-| Total, 21 queries | 11.4 s | 39.0 s | 2.0 s |
-| BumbleBeeDB stored ÷ the other (geometric mean) | | **0.70x** | **5.82x** |
+| Total, 21 queries | 10.1 s | 48.4 s | 2.5 s |
+| BumbleBeeDB stored ÷ the other (geometric mean) | | **0.49x** | **3.88x** |
 
+* **The previous sitting** (2026-12-23) gave 0.70x SQLite, 11.4 s vs 39.0 s. It ran on a faster VM (Xeon 2.3 GHz):
+  SQLite and the parquet queries take about a quarter longer now, so compare the ratios and not the times.
 * **Stored vs parquet** is the cost of our row storage: same engine, same queries, same rows.
-* **The cache has to hold the tables.** With BumbleBeeDB's default of 512 MB, the same queries take 29.9 s in total,
-  1.37x SQLite with the same cache (geometric mean).
-* **Opening** the stored database takes 0.007 s (SQLite: 0.004 s). It is the `open` row, which the other rows and the
+* **The cache has to hold the tables.** With BumbleBeeDB's default of 512 MB, the same queries take 21.2 s in total,
+  0.78x SQLite with the same cache (geometric mean).
+* **Opening** the stored database takes 0.008 s (SQLite: 0.005 s). It is the `open` row, which the other rows and the
   averages leave out.
-* **Loading** takes 5.4 s, against 18.6 s for SQLite. Each uses its own default cache here, and BumbleBeeDB reads parquet
+* **Loading** takes 6.0 s, against 22.1 s for SQLite. Each uses its own default cache here, and BumbleBeeDB reads parquet
   while SQLite reads CSV, so this is a rough comparison.
 
 <details>
@@ -261,30 +263,30 @@ Both engines have a 2 GB page cache, which holds all the tables.
 
 | Query | BumbleBeeDB stored (s) | SQLite stored (s) | vs SQLite | BumbleBeeDB parquet (s) | stored vs parquet |
 |---|---:|---:|---:|---:|---:|
-| open | 0.007 | 0.004 | 1.74x | 0.004 | 1.57x |
-| q01 | 0.644 | 4.140 | 0.16x | 0.148 | 4.34x |
-| q02 | 0.114 | 0.019 | 6.04x | 0.020 | 5.83x |
-| q03 | 0.503 | 1.172 | 0.43x | 0.081 | 6.18x |
-| q04 | 0.570 | 0.263 | 2.17x | 0.064 | 8.92x |
-| q05 | 0.634 | 0.724 | 0.88x | 0.114 | 5.55x |
-| q06 | 0.382 | 0.674 | 0.57x | 0.051 | 7.43x |
-| q07 | 0.625 | 0.656 | 0.95x | 0.096 | 6.51x |
-| q08 | 0.609 | 19.177 | 0.03x | 0.120 | 5.09x |
-| q09 | 1.287 | 1.571 | 0.82x | 0.281 | 4.57x |
-| q10 | 0.651 | 2.508 | 0.26x | 0.137 | 4.76x |
-| q11 | 0.134 | 0.353 | 0.38x | 0.026 | 5.16x |
-| q12 | 0.512 | 1.209 | 0.42x | 0.063 | 8.08x |
-| q13 | 0.302 | 2.273 | 0.13x | 0.244 | 1.24x |
-| q14 | 0.396 | 0.689 | 0.57x | 0.055 | 7.23x |
-| q15 | 0.862 | 1.393 | 0.62x | 0.096 | 9.02x |
-| q16 | 0.115 | 0.120 | 0.96x | 0.038 | 3.03x |
-| q17 | 0.798 | 0.077 | 10.36x | 0.082 | 9.69x |
-| q18 | 0.887 | 0.641 | 1.38x | 0.092 | 9.62x |
-| q19 | 0.583 | 0.603 | 0.97x | 0.088 | 6.65x |
-| q22 | 0.120 | 0.073 | 1.65x | 0.019 | 6.17x |
-| mq07 | 0.669 | 0.646 | 1.04x | 0.095 | 7.03x |
-| **Total, 21 queries** | 11.399 | 38.982 | 0.29x | 2.011 | 5.67x |
-| **Geometric mean** | | | 0.70x | | 5.82x |
+| open | 0.008 | 0.005 | 1.68x | 0.005 | 1.55x |
+| q01 | 0.691 | 5.129 | 0.13x | 0.187 | 3.70x |
+| q02 | 0.092 | 0.028 | 3.26x | 0.028 | 3.33x |
+| q03 | 0.423 | 1.431 | 0.30x | 0.107 | 3.93x |
+| q04 | 0.477 | 0.324 | 1.48x | 0.079 | 6.07x |
+| q05 | 0.635 | 0.854 | 0.74x | 0.140 | 4.54x |
+| q06 | 0.269 | 0.799 | 0.34x | 0.063 | 4.30x |
+| q07 | 0.602 | 0.868 | 0.69x | 0.125 | 4.82x |
+| q08 | 0.552 | 23.973 | 0.02x | 0.148 | 3.72x |
+| q09 | 1.587 | 2.053 | 0.77x | 0.318 | 4.99x |
+| q10 | 0.655 | 3.134 | 0.21x | 0.186 | 3.51x |
+| q11 | 0.151 | 0.424 | 0.36x | 0.035 | 4.27x |
+| q12 | 0.389 | 1.357 | 0.29x | 0.085 | 4.56x |
+| q13 | 0.273 | 2.697 | 0.10x | 0.284 | 0.96x |
+| q14 | 0.233 | 0.813 | 0.29x | 0.067 | 3.50x |
+| q15 | 0.563 | 2.057 | 0.27x | 0.124 | 4.55x |
+| q16 | 0.118 | 0.154 | 0.77x | 0.054 | 2.17x |
+| q17 | 0.543 | 0.092 | 5.91x | 0.107 | 5.09x |
+| q18 | 0.554 | 0.739 | 0.75x | 0.139 | 3.99x |
+| q19 | 0.554 | 0.701 | 0.79x | 0.104 | 5.31x |
+| q22 | 0.093 | 0.080 | 1.16x | 0.026 | 3.54x |
+| mq07 | 0.667 | 0.734 | 0.91x | 0.125 | 5.34x |
+| **Total, 21 queries** | 10.123 | 48.440 | 0.21x | 2.531 | 4.00x |
+| **Geometric mean** | | | 0.49x | | 3.88x |
 
 </details>
 
@@ -307,28 +309,28 @@ Both engines have a 2 GB page cache, which holds all the tables.
 
 | Test | BumbleBeeDB (ms) | SQLite (ms) | Ratio |
 |---|---:|---:|---:|
-| load | 33.2 | 22.8 | 1.46x |
-| update_pred | 8.8 | 9.5 | 0.93x |
-| point_range | 6.4 | 6.8 | 0.94x |
-| point_in | 7.8 | 7.8 | 1.00x |
-| delete_pred | 7.0 | 8.1 | 0.86x |
-| txn_autocommit | 18.4 | 173.0 | 0.11x |
-| txn_single | 17.4 | 8.6 | 2.02x |
-| insert_join | 9.5 | 12.9 | 0.74x |
-| update_join | 11.3 | 13.7 | 0.82x |
-| delete_join | 11.7 | 13.1 | 0.89x |
-| update_join_in | 8.9 | 12.9 | 0.69x |
-| delete_join_in | 8.8 | 12.7 | 0.69x |
-| **Total, 12 tests** | 149.2 | 301.9 | 0.49x |
-| **Geometric mean** | | | 0.79x |
+| load | 24.8 | 22.9 | 1.08x |
+| update_pred | 7.4 | 9.5 | 0.78x |
+| point_range | 5.7 | 7.1 | 0.80x |
+| point_in | 6.6 | 7.9 | 0.84x |
+| delete_pred | 6.2 | 7.9 | 0.78x |
+| txn_autocommit | 12.1 | 175.9 | 0.07x |
+| txn_single | 11.8 | 8.5 | 1.39x |
+| insert_join | 9.1 | 13.4 | 0.68x |
+| update_join | 8.4 | 14.0 | 0.60x |
+| delete_join | 7.9 | 13.4 | 0.59x |
+| update_join_in | 7.4 | 13.2 | 0.56x |
+| delete_join_in | 7.2 | 13.0 | 0.55x |
+| **Total, 12 tests** | 114.6 | 306.7 | 0.37x |
+| **Geometric mean** | | | 0.62x |
 
 </details>
 
 Times are the best of 12 passes over the whole sequence, each on a fresh database, alternating the
-two engines (`dml_report.py`, SQLite 3.45.3, M4 on battery). A second run gave 0.81x.
+two engines (`dml_report.py`, SQLite 3.45.3, M4 on mains power). A second run gave 0.61x.
 
 * **`txn_autocommit` is not a like-for-like win.** It is N single-statement transactions: SQLite forces each commit
-  to disk, and BumbleBeeDB does not, because it has no write-ahead log yet. Without this test the mean is 0.95x.
+  to disk, and BumbleBeeDB does not, because it has no write-ahead log yet. Without this test the mean is 0.76x.
 * **Still slower than SQLite:** `txn_single` (N one-row INSERTs in one transaction) and `load` (one large INSERT).
 
 ## Notes & caveats
