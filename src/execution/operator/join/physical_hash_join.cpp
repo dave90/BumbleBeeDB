@@ -196,6 +196,11 @@ auto PhysicalHashJoin::Finalize(ClientContext & /*context*/, GlobalSinkState &gs
     return join_type_ == JoinType::INNER || join_type_ == JoinType::SEMI ? SinkFinalizeType::NO_OUTPUT_POSSIBLE
                                                                          : SinkFinalizeType::READY;
   }
+  if (task_count == 1) {  // a table built by several tasks is far too big for an index lookup per row
+    for (const auto &filter : key_filters_) {
+      filter->Publish(*gs.ht_);
+    }
+  }
   // The rows are already materialized (scattered in parallel by the sink tasks); all that remains is
   // the directory over the stored (hash, address) pairs.
   if (task_count > 1) {
@@ -400,6 +405,9 @@ void PhysicalHashJoin::BuildPipelines(Pipeline &current, PipelineBuilder &builde
   children_[ProbeChildIdx()]->BuildPipelines(current, builder);
   auto &build = builder.CreateChildPipeline(current, *this);
   children_[BuildChildIdx()]->BuildPipelines(build, builder);
+  for (const auto &filter : key_filters_) {
+    builder.AddDependencyOfSource(*filter->scan_, build);
+  }
 }
 
 }  // namespace bumblebee

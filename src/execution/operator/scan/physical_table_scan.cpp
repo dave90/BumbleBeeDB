@@ -14,6 +14,9 @@
 
 #include <algorithm>
 #include <memory>
+#include <mutex>  // NOLINT
+#include <utility>
+#include <vector>
 
 #include "catalog/catalog.h"
 #include "execution/operator/resolve_table_storage.h"
@@ -28,6 +31,7 @@ namespace bumblebee {
 /** @brief The shared scan snapshot for a whole `PhysicalTableScan`. */
 struct TableScanGlobalState : GlobalSourceState {
   std::shared_ptr<ParallelScanState> scan_state_;
+  std::once_flag key_filters_applied_;
   // One shared constant-NULL vector per pruned column: every emitted chunk references it instead
   // of allocating a fresh constant (immutable, so sharing across worker threads is safe).
   std::vector<std::unique_ptr<Vector>> null_vectors_;
@@ -50,6 +54,22 @@ struct TableScanLocalState : LocalSourceState {
   // shared constant-NULL references are still in place (see GetData).
   idx_t first_null_column_{0};
 };
+
+/** @brief Restrict the scan to the rows found by the most selective of `filters`, if any of them pays off. */
+static void ApplyKeyFilters(const std::vector<std::shared_ptr<JoinKeyFilter>> &filters, ParallelScanState &scan) {
+  std::vector<RID> best;
+  bool found = false;
+  for (const auto &filter : filters) {
+    std::vector<RID> rids;
+    if (filter->FindRows(found ? std::min<idx_t>(best.size(), filter->MaxRows()) : filter->MaxRows(), &rids)) {
+      best = std::move(rids);
+      found = true;
+    }
+  }
+  if (found) {
+    scan.RestrictTo(std::move(best));
+  }
+}
 
 void PhysicalTableScan::BuildPipelines(Pipeline &current, PipelineBuilder & /*builder*/) const {
   current.source_ = this;  // a scan closes the pipeline: it is a source only
@@ -86,6 +106,10 @@ auto PhysicalTableScan::GetData(ExecutionContext & /*context*/, DataChunk &outpu
   auto &gs = static_cast<TableScanGlobalState &>(gstate);
   auto &ls = static_cast<TableScanLocalState &>(lstate);
   auto &heap = *gs.scan_state_->heap_;
+  if (!key_filters_.empty()) {
+    // Not in GetGlobalSourceState: that runs before the joins have built anything.
+    std::call_once(gs.key_filters_applied_, [&] { ApplyKeyFilters(key_filters_, *gs.scan_state_); });
+  }
 
   // Projected scan: the heap gathers only the projected columns, into a chunk that narrow. The
   // full-width output then references those vectors in their original slots (zero-copy; validity
@@ -152,7 +176,11 @@ auto PhysicalTableScan::GetData(ExecutionContext & /*context*/, DataChunk &outpu
 }
 
 auto PhysicalTableScan::ParamsToString() const -> std::string {
-  return fmt::format("{{ table={}, storage=row }}", table_name_);
+  std::string indexes;
+  for (const auto &filter : key_filters_) {
+    indexes += (indexes.empty() ? ", join_index=" : "|") + filter->GetIndex().name_;
+  }
+  return fmt::format("{{ table={}, storage=row{} }}", table_name_, indexes);
 }
 
 }  // namespace bumblebee

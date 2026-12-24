@@ -28,6 +28,8 @@ auto StatementTypeToString(StatementType type) -> std::string {
       return "Delete";
     case StatementType::CREATE_STATEMENT:
       return "Create";
+    case StatementType::CREATE_INDEX_STATEMENT:
+      return "CreateIndex";
     case StatementType::DROP_STATEMENT:
       return "Drop";
     case StatementType::EXPLAIN_STATEMENT:

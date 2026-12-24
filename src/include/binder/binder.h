@@ -55,6 +55,7 @@ class BoundExpressionListRef;
 class BoundOrderBy;
 class BoundSubqueryRef;
 class CreateStatement;
+class CreateIndexStatement;
 class DropStatement;
 class TransactionStatement;
 class ExplainStatement;
@@ -121,6 +122,8 @@ class Binder {
   auto BindExplain(duckdb_libpgquery::PGExplainStmt *stmt) -> std::unique_ptr<ExplainStatement>;
 
   auto BindCreate(duckdb_libpgquery::PGCreateStmt *pg_stmt) -> std::unique_ptr<CreateStatement>;
+
+  auto BindCreateIndex(duckdb_libpgquery::PGIndexStmt *stmt) -> std::unique_ptr<CreateIndexStatement>;
 
   auto BindDrop(duckdb_libpgquery::PGDropStmt *stmt) -> std::unique_ptr<DropStatement>;
 

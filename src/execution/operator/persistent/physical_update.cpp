@@ -49,6 +49,7 @@ struct ChangedRows {
 };
 
 struct UpdateGlobalSinkState : GlobalSinkState {
+  bool secondary_may_change_{false};  // some column of a secondary index is assigned to
   bool key_may_change_{false};  // some primary-key column is assigned to
   std::atomic<idx_t> count_{0};
   std::mutex mu_;                     // guards `changed_`
@@ -68,12 +69,20 @@ struct UpdateGlobalSourceState : GlobalSourceState {
 auto PhysicalUpdate::GetGlobalSinkState(ClientContext &context) const -> std::unique_ptr<GlobalSinkState> {
   auto gs = std::make_unique<UpdateGlobalSinkState>();
   auto info = context.catalog_.GetTable(table_oid_);
-  if (info != nullptr && FindPrimaryKeyIndex(context.catalog_, *info) != nullptr) {
-    // A column the statement does not SET is computed as a plain reference to itself.
-    gs->key_may_change_ = std::any_of(info->pk_attrs_.begin(), info->pk_attrs_.end(), [&](uint32_t attr) {
-      const auto *column = dynamic_cast<const ColumnValueExpression *>(target_expressions_[attr].get());
-      return column == nullptr || column->GetTupleIdx() != 0 || column->GetColIdx() != attr;
-    });
+  if (info == nullptr) {
+    return gs;
+  }
+  // A column the statement does not SET is computed as a plain reference to itself.
+  const auto is_set = [&](uint32_t attr) {
+    const auto *column = dynamic_cast<const ColumnValueExpression *>(target_expressions_[attr].get());
+    return column == nullptr || column->GetTupleIdx() != 0 || column->GetColIdx() != attr;
+  };
+  if (FindPrimaryKeyIndex(context.catalog_, *info) != nullptr) {
+    gs->key_may_change_ = std::any_of(info->pk_attrs_.begin(), info->pk_attrs_.end(), is_set);
+  }
+  for (const auto &index : context.catalog_.GetTableIndexes(info->name_)) {
+    const auto &attrs = index->index_->GetMetadata()->GetKeyAttrs();
+    gs->secondary_may_change_ |= index->IsSecondary() && std::any_of(attrs.begin(), attrs.end(), is_set);
   }
   return gs;
 }
@@ -147,6 +156,9 @@ void PhysicalUpdate::Combine(ExecutionContext &context, GlobalSinkState &gstate,
       // No key can change: a plain in-place update of every row.
       Vector rids = MakeRidVector(batch.rids_, n);
       MvccUpdate(&context.client_.txn_mgr_, context.client_.txn_, table_oid_, *heap, rids, *batch.new_chunk_);
+      if (gs.secondary_may_change_) {
+        InsertSecondaryEntries(context.client_.catalog_, *info, *batch.new_chunk_, rids);
+      }
       continue;
     }
 
@@ -173,6 +185,9 @@ void PhysicalUpdate::Combine(ExecutionContext &context, GlobalSinkState &gstate,
       }
       Vector rids = MakeRidVector(sub_rids, cu);
       MvccUpdate(&context.client_.txn_mgr_, context.client_.txn_, table_oid_, *heap, rids, sub);
+      if (gs.secondary_may_change_) {
+        InsertSecondaryEntries(context.client_.catalog_, *info, sub, rids);
+      }
     }
     if (cc > 0) {
       ChangedRows cr;
@@ -219,6 +234,7 @@ auto PhysicalUpdate::Finalize(ClientContext &context, GlobalSinkState &gstate, i
       cr.new_chunk_->Normalify();
       Vector out_rids{LogicalType{LogicalTypeId::BIGINT}};
       InsertOrRevive(&context.txn_mgr_, context.txn_, table_oid_, *heap, *pk, *cr.new_chunk_, out_rids);
+      InsertSecondaryEntries(context.catalog_, *info, *cr.new_chunk_, out_rids);  // the rows have moved
     }
   }
   return SinkFinalizeType::READY;

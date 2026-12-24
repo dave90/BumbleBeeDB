@@ -13,6 +13,8 @@
 #include "storage/index/b_plus_tree.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -264,6 +266,94 @@ TEST(BPlusTreeTest, RandomizedInsertDelete) {
   for (int k = 0; k < n; k++) {
     std::vector<RID> res;
     EXPECT_EQ(f.tree->GetValue(MakeKey(k), &res), !deleted[k]) << "key " << k;
+  }
+}
+
+// Entries that share a prefix fill several leaves and start in the middle of one, right where a separator
+// equals the prefix: the descent must not begin after the first of them.
+TEST(BPlusTreeTest, FindPrefixesMatchesBruteForce) {
+  using WideKey = GenericKey<16>;
+  using WideCmp = GenericComparator<16>;
+  MemoryDiskManager dm(4096);
+  BufferPoolManager bpm(64, &dm);
+  const Schema schema(std::vector<Column>{Column("a", LogicalType(LogicalTypeId::BIGINT)),
+                                          Column("b", LogicalType(LogicalTypeId::BIGINT))});
+  const WideCmp cmp(&schema);
+  const WideCmp by_a(&schema, 1);
+  BPlusTree<WideKey, RID, WideCmp> tree("idx", bpm.NewPage(), &bpm, cmp, 4, 4);
+  const auto make_key = [&](int64_t a, int64_t b) {
+    data_t bytes[16];
+    std::memcpy(bytes + schema.GetColumn(0).GetOffset(), &a, sizeof(a));
+    std::memcpy(bytes + schema.GetColumn(1).GetOffset(), &b, sizeof(b));
+    WideKey key;
+    key.SetFromKey(bytes, 16);
+    return key;
+  };
+
+  std::vector<RID> found;
+  EXPECT_TRUE(tree.FindPrefixes(std::vector<WideKey>{make_key(1, 0)}, by_a, 10, &found));  // an empty tree
+  EXPECT_TRUE(found.empty());
+
+  // The even keys -20 to 118; key a has a % 14 entries (its absolute value), so some have none.
+  std::vector<std::pair<int64_t, int64_t>> entries;
+  for (int64_t a = -20; a < 120; a += 2) {
+    for (int64_t b = 0; b < std::abs(a % 14); b++) {
+      entries.emplace_back(a, b);
+    }
+  }
+  std::mt19937 rng(7);
+  std::shuffle(entries.begin(), entries.end(), rng);
+  for (const auto &[a, b] : entries) {
+    ASSERT_TRUE(tree.Insert(make_key(a, b), RID(static_cast<page_id_t>(a + 100), static_cast<uint32_t>(b))));
+  }
+
+  std::uniform_int_distribution<int64_t> any_key(-25, 125);
+  for (int round = 0; round < 300; round++) {
+    std::vector<int64_t> wanted(round % 12);
+    std::generate(wanted.begin(), wanted.end(), [&] { return any_key(rng); });
+    std::sort(wanted.begin(), wanted.end());  // repeats stay in
+    std::vector<WideKey> prefixes;
+    for (const auto a : wanted) {
+      prefixes.push_back(make_key(a, 12345));  // the second column must not matter
+    }
+    std::vector<int64_t> expected;
+    for (const auto &[a, b] : entries) {
+      if (std::binary_search(wanted.begin(), wanted.end(), a)) {
+        expected.push_back(RID(static_cast<page_id_t>(a + 100), static_cast<uint32_t>(b)).Get());
+      }
+    }
+    std::sort(expected.begin(), expected.end());
+
+    std::vector<RID> result;
+    ASSERT_TRUE(tree.FindPrefixes(prefixes, by_a, expected.size(), &result));
+    std::vector<int64_t> actual;
+    for (const auto &rid : result) {
+      actual.push_back(rid.Get());
+    }
+    std::sort(actual.begin(), actual.end());
+    ASSERT_EQ(actual, expected);
+    if (!expected.empty()) {
+      result.clear();
+      ASSERT_FALSE(tree.FindPrefixes(prefixes, by_a, expected.size() - 1, &result));
+    }
+  }
+}
+
+TEST(BPlusTreeTest, InsertSortedCanSkipExistingKeys) {
+  TreeFixture f;
+  for (int i = 0; i < 50; i += 3) {
+    ASSERT_TRUE(f.tree->Insert(MakeKey(i), RID(1, i)));
+  }
+  std::vector<std::pair<Key, RID>> entries;
+  for (int i = 0; i < 60; i++) {
+    entries.emplace_back(MakeKey(i), RID(2, i));
+  }
+  EXPECT_FALSE(f.tree->InsertSorted(entries));
+  f.tree->InsertSorted(entries, /*skip_existing=*/true);
+  for (int i = 0; i < 60; i++) {
+    std::vector<RID> result;
+    ASSERT_TRUE(f.tree->GetValue(MakeKey(i), &result)) << i;
+    EXPECT_EQ(result[0], RID(i < 50 && i % 3 == 0 ? 1 : 2, i));
   }
 }
 

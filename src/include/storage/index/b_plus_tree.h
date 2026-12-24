@@ -82,13 +82,24 @@ class BPlusTree {
    * @brief Insert entries sorted by key, descending once per leaf they fall on instead of once per entry.
    *
    * Holds one leaf's write latch at a time and waits for no other page under it.
+   * @param skip_existing Leave out the entries whose key already exists, instead of stopping at them.
    * @return False at the first key that already exists. The entries before it stay inserted.
    */
-  auto InsertSorted(std::span<const std::pair<KeyType, ValueType>> entries) -> bool;
+  auto InsertSorted(std::span<const std::pair<KeyType, ValueType>> entries, bool skip_existing = false) -> bool;
   void Remove(const KeyType &key);
   auto GetValue(const KeyType &key, std::vector<ValueType> *result) -> bool;
   /** @brief Look up keys sorted ascending: `result[wanted[i].second]` is set for each key that exists. */
   void FindSorted(std::span<const std::pair<KeyType, idx_t>> wanted, std::span<ValueType> result);
+  /**
+   * @brief Append the value of every entry that starts with one of `prefixes`.
+   *
+   * @param prefixes Keys of which only the columns `by_prefix` compares are set, sorted ascending by it.
+   * @param by_prefix Compares the first columns of a key, so it orders the tree's keys as the tree does.
+   * @param limit How many values are wanted at most.
+   * @return False if there are more than `limit`; `result` is then incomplete.
+   */
+  auto FindPrefixes(std::span<const KeyType> prefixes, const KeyComparator &by_prefix, size_t limit,
+                    std::vector<ValueType> *result) -> bool;
   auto GetRootPageId() -> page_id_t;
   auto GetHeaderPageId() const -> page_id_t { return header_page_id_; }
 

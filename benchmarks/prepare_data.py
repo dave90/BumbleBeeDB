@@ -81,10 +81,9 @@ STORED_SCHEMA = {
                 "l_comment VARCHAR(44), PRIMARY KEY (l_orderkey, l_linenumber)",
 }
 
-# Foreign key indexes for SQLite only: BumbleBeeDB has no secondary indexes. Without these two,
-# SQLite rescans the table for every outer row of the correlated subqueries of q17 and q22, which
-# takes hours at scale factor 1.
-SQLITE_INDEXES = ["CREATE INDEX l_partkey_idx ON lineitem (l_partkey);",
+# Foreign key indexes, the same two in both engines. Without them, SQLite rescans the table for every
+# outer row of the correlated subqueries of q17 and q22, which takes hours at scale factor 1.
+STORED_INDEXES = ["CREATE INDEX l_partkey_idx ON lineitem (l_partkey);",
                   "CREATE INDEX o_custkey_idx ON orders (o_custkey);"]
 
 
@@ -277,7 +276,8 @@ def write_stored_tpch() -> None:
                    f"DROP TABLE {table}_file;"]
         sqlite += [f"CREATE TABLE {table} ({sqlite_ddl(columns)});",
                    f".import --csv --skip 1 '{(text / f'{table}.csv').resolve()}' {table}"]
-    sqlite += SQLITE_INDEXES + ["ANALYZE;"]
+    stored += STORED_INDEXES
+    sqlite += STORED_INDEXES + ["ANALYZE;"]
     (setup / "bumblebeedb_tpch_stored.sql").write_text("\n".join(stored) + "\n")
     (setup / "bumblebeedb_tpch_parquet.sql").write_text("\n".join(external) + "\n")
     (setup / "sqlite_tpch_stored.sql").write_text("\n".join(sqlite) + "\n")

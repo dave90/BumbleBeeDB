@@ -13,7 +13,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
+#include <iterator>
 #include <memory>
+#include <random>
 #include <span>
 #include <utility>
 #include <vector>
@@ -64,13 +67,25 @@ class BPlusTreeIndex : public Index {
 
   [[nodiscard]] auto InsertEntries(const IndexKeys &keys, std::span<const idx_t> rows, std::span<const RID> rids)
       -> bool override {
-    std::vector<std::pair<KeyType, RID>> entries(rows.size());
-    for (idx_t i = 0; i < entries.size(); i++) {
-      entries[i].first.SetFromKey(keys.At(rows[i]), keys.width_);
-      entries[i].second = rids[i];
+    return tree_->InsertSorted(SortedEntries(keys, rows, rids));
+  }
+
+  void InsertMissingEntries(const IndexKeys &keys, std::span<const idx_t> rows, std::span<const RID> rids) override {
+    tree_->InsertSorted(SortedEntries(keys, rows, rids), /*skip_existing=*/true);
+  }
+
+  [[nodiscard]] auto ScanPrefixes(const IndexKeys &keys, idx_t count, uint32_t columns, idx_t limit,
+                                  std::vector<RID> *rids) -> bool override {
+    std::vector<KeyType> prefixes(count);
+    for (idx_t i = 0; i < count; i++) {
+      prefixes[i].SetFromKey(keys.At(i), keys.width_);
     }
-    SortByKey(entries);
-    return tree_->InsertSorted(entries);
+    const ComparatorType by_prefix(&metadata_->GetKeySchema(), columns);
+    if (count > PREFIX_SAMPLE * 4 && SeemsToExceed(prefixes, by_prefix, limit)) {
+      return false;
+    }
+    SortUnique(prefixes, by_prefix);
+    return tree_->FindPrefixes(prefixes, by_prefix, limit, rids);
   }
 
   void ScanKeys(const IndexKeys &keys, std::span<RID> rids) override {
@@ -97,6 +112,55 @@ class BPlusTreeIndex : public Index {
   }
 
  private:
+  /** How many prefixes `ScanPrefixes` tries before it sorts all of them and looks them up. */
+  static constexpr idx_t PREFIX_SAMPLE = 1024;
+
+  static void SortUnique(std::vector<KeyType> &keys, const ComparatorType &comparator) {
+    std::sort(keys.begin(), keys.end(), [&](const KeyType &a, const KeyType &b) { return comparator(a, b) < 0; });
+    keys.erase(std::unique(keys.begin(), keys.end(),
+                           [&](const KeyType &a, const KeyType &b) { return comparator(a, b) == 0; }),
+               keys.end());
+  }
+
+  /**
+   * @brief Guess from a random sample whether more than `limit` entries have one of `prefixes`.
+   *
+   * Without it, a caller with too many rows would learn so only after sorting and reading `limit` of them.
+   */
+  auto SeemsToExceed(const std::vector<KeyType> &prefixes, const ComparatorType &by_prefix, idx_t limit) -> bool {
+    std::minstd_rand random;  // NOLINT: always the same sample, so that a query always runs the same way
+    std::vector<KeyType> sample;
+    sample.reserve(PREFIX_SAMPLE);
+    std::sample(prefixes.begin(), prefixes.end(), std::back_inserter(sample), PREFIX_SAMPLE, random);
+    SortUnique(sample, by_prefix);
+    const auto repeated = static_cast<double>(PREFIX_SAMPLE - sample.size());
+    if (repeated > PREFIX_SAMPLE / 4.0) {
+      return false;  // few different keys: looking them all up is cheap
+    }
+    // How often the sample draws a key twice tells how many different ones there are (the birthday problem).
+    // Assume more repetitions than were seen, hence fewer keys: a needless full scan costs more than a needless lookup.
+    const double pairs = 0.5 * PREFIX_SAMPLE * PREFIX_SAMPLE;
+    const double different =
+        1 / (1 / static_cast<double>(prefixes.size()) + (repeated + 3 * std::sqrt(repeated)) / pairs);
+    std::vector<RID> found;
+    if (!tree_->FindPrefixes(sample, by_prefix, limit, &found)) {
+      return true;
+    }
+    return static_cast<double>(found.size()) * different / static_cast<double>(sample.size()) >
+           static_cast<double>(limit);
+  }
+
+  auto SortedEntries(const IndexKeys &keys, std::span<const idx_t> rows,
+                     std::span<const RID> rids) const -> std::vector<std::pair<KeyType, RID>> {
+    std::vector<std::pair<KeyType, RID>> entries(rows.size());
+    for (idx_t i = 0; i < entries.size(); i++) {
+      entries[i].first.SetFromKey(keys.At(rows[i]), keys.width_);
+      entries[i].second = rids[i];
+    }
+    SortByKey(entries);
+    return entries;
+  }
+
   /** @brief Order by key. Keys mostly arrive ascending (every generated `_id` does), so check that first. */
   template <class T>
   void SortByKey(std::vector<std::pair<KeyType, T>> &entries) const {

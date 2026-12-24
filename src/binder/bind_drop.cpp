@@ -25,12 +25,13 @@
 namespace bumblebee {
 
 auto Binder::BindDrop(duckdb_libpgquery::PGDropStmt *stmt) -> std::unique_ptr<DropStatement> {
-  // BumbleBeeDB only knows about tables; DROP INDEX / VIEW / SCHEMA / ... are not supported yet.
-  if (stmt->removeType != duckdb_libpgquery::PG_OBJECT_TABLE) {
-    throw NotImplementedException("only DROP TABLE is supported");
+  // DROP VIEW / SCHEMA / ... are not supported: there are none.
+  const bool is_index = stmt->removeType == duckdb_libpgquery::PG_OBJECT_INDEX;
+  if (!is_index && stmt->removeType != duckdb_libpgquery::PG_OBJECT_TABLE) {
+    throw NotImplementedException("only DROP TABLE and DROP INDEX are supported");
   }
 
-  std::vector<std::string> tables;
+  std::vector<std::string> names;
   for (auto *cell = stmt->objects->head; cell != nullptr; cell = cell->next) {
     // Each object is a list of name components (schema, table); `main` is the only schema.
     auto *name_list = reinterpret_cast<duckdb_libpgquery::PGList *>(cell->data.ptr_value);
@@ -41,10 +42,10 @@ auto Binder::BindDrop(duckdb_libpgquery::PGDropStmt *stmt) -> std::unique_ptr<Dr
       }
     }
     auto *last = reinterpret_cast<duckdb_libpgquery::PGValue *>(name_list->tail->data.ptr_value);
-    tables.emplace_back(last->val.str);
+    names.emplace_back(last->val.str);
   }
 
-  return std::make_unique<DropStatement>(std::move(tables), stmt->missing_ok);
+  return std::make_unique<DropStatement>(std::move(names), stmt->missing_ok, is_index);
 }
 
 }  // namespace bumblebee

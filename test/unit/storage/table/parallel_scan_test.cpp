@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -156,6 +157,60 @@ TEST(ParallelScanTest, HalloweenBoundaryExcludesLaterAppends) {
   for (int id : all) {
     EXPECT_LT(id, kInitial) << "saw a row appended after the scan opened";
   }
+}
+
+// A scan restricted to a list of rows reads those rows once each, in chunks filled from many pages.
+TEST(ParallelScanTest, RestrictToReadsOnlyTheListedRows) {
+  MemoryDiskManager dm(1024);
+  BufferPoolManager bpm(128, &dm);
+  auto schema = MakeSchema();
+  TableHeap heap(&bpm, schema);
+  constexpr int kRows = 50000;
+  AppendRows(heap, kRows);
+
+  // Every 13th row, backwards, some of them twice; and one of them deleted since.
+  std::vector<RID> wanted;
+  std::vector<int> expected;
+  auto all = heap.MakeScan();
+  DataChunk chunk;
+  chunk.Initialize(schema->GetTypes());
+  Vector rids{LogicalType{LogicalTypeId::BIGINT}};
+  while (all->Next(chunk, &rids)) {
+    for (idx_t i = 0; i < chunk.GetSize(); i++) {
+      const int id = chunk.GetValue(0, i).GetAs<int>();
+      if (id % 13 == 0) {
+        wanted.emplace_back(FlatVector::GetData<int64_t>(rids)[i]);
+        expected.push_back(id);
+      }
+    }
+    chunk.Reset();
+  }
+  all.reset();
+  Vector deleted{LogicalType{LogicalTypeId::BIGINT}};
+  FlatVector::GetData<int64_t>(deleted)[0] = wanted[1].Get();
+  heap.Delete(deleted, 1);
+  expected.erase(expected.begin() + 1);
+  wanted.insert(wanted.end(), wanted.begin(), wanted.begin() + 100);
+  std::reverse(wanted.begin(), wanted.end());
+
+  auto state = heap.BeginParallelScan(nullptr, nullptr, 0);
+  state->morsel_pages_ = 20;
+  state->RestrictTo(wanted);
+  std::vector<int> found;
+  idx_t begin;
+  idx_t end;
+  int morsels = 0;
+  while (state->NextMorsel(begin, end)) {
+    morsels++;
+    DrainInto(*heap.MakeMorselScan(state, begin, end), found);
+  }
+  EXPECT_GT(morsels, 1);
+  EXPECT_EQ(found, expected);
+
+  // No rows is not the same as no list.
+  auto nothing = heap.BeginParallelScan(nullptr, nullptr, 0);
+  nothing->RestrictTo({});
+  EXPECT_FALSE(nothing->NextMorsel(begin, end));
 }
 
 }  // namespace bumblebee

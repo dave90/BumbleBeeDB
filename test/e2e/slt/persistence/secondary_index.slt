@@ -1,0 +1,66 @@
+# A secondary index is reopened, not rebuilt, and goes on being maintained.
+# require: durable
+
+statement ok
+CREATE TABLE d (v INT);
+
+statement ok
+INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+
+statement ok
+CREATE TABLE big (id INT PRIMARY KEY, g INT);
+
+statement ok
+INSERT INTO big SELECT a.v * 100 + b.v * 10 + c.v, a.v * 10 + b.v FROM d a, d b, d c;
+
+statement ok
+CREATE INDEX big_g ON big (g);
+
+statement ok
+CREATE TABLE few (k INT);
+
+statement ok
+INSERT INTO few VALUES (42);
+
+# restart
+
+query
+SELECT count(*), sum(id) FROM few, big WHERE k = g;
+----
+10 4245
+
+statement ok
+UPDATE big SET g = 42 WHERE id = 0;
+
+statement ok
+INSERT INTO big VALUES (5000, 42);
+
+query
+SELECT count(*), sum(id) FROM few, big WHERE k = g;
+----
+12 9245
+
+# restart
+
+query
+SELECT count(*), sum(id) FROM few, big WHERE k = g;
+----
+12 9245
+
+statement ok
+DROP INDEX big_g;
+
+# restart
+
+query
+SELECT count(*), sum(id) FROM few, big WHERE k = g;
+----
+12 9245
+
+statement ok
+CREATE INDEX big_g ON big (g);
+
+query
+SELECT count(*), sum(id) FROM few, big WHERE k = g;
+----
+12 9245

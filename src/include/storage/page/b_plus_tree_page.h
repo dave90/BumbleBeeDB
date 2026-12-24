@@ -62,6 +62,23 @@ class BPlusTreePage {
     return lo;
   }
 
+  /** @brief Lower-bound binary search over a page's keys: first index whose key is >= `key`. */
+  template <typename KeyType, typename KeyComparator, typename BPlusTreeKeyPage>
+  static auto BisectLeft(const BPlusTreeKeyPage &page, const KeyType &key, KeyComparator comparator,
+                         int offset = 0) -> int {
+    auto lo = offset;
+    auto hi = page.GetSize();
+    while (lo < hi) {
+      auto mid = (lo + hi) / 2;
+      if (comparator(page.KeyAt(mid), key) < 0) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+
   /** @brief Shift `n` array elements from `src` to `dst`, in the safe direction. */
   template <typename T>
   static void ShiftBlocks(T *a, size_t dst, size_t src, size_t n) {

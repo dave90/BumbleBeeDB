@@ -80,6 +80,17 @@ struct IndexInfo {
         oid_{oid},
         table_name_{std::move(table_name)} {}
 
+  /**
+   * @return True for an index made by CREATE INDEX: any number of rows may share its key.
+   *
+   * Its entries never go away. It has one for every value the key columns of a row had in some version, so
+   * that every snapshot finds its rows; whoever looks a key up must compare it with the row's own.
+   */
+  auto IsSecondary() const -> bool {
+    return key_schema_.GetColumnCount() > index_->GetMetadata()->GetKeyAttrs().size();
+  }
+
+  /** The key columns; of a secondary index also the RID, which makes the keys unique. */
   Schema key_schema_;
   std::string name_;
   std::unique_ptr<Index> index_;
@@ -329,6 +340,25 @@ class Catalog {
     index_names_[table_name].emplace(index_name, index_oid);
     return index_info;
   }
+
+  /**
+   * @brief Create a secondary index (see `IndexInfo::IsSecondary`) and fill it from the live rows of a table.
+   *
+   * No other transaction may be running: a snapshot older than the index would not find its rows in it.
+   * @param key_attrs The table columns to index, all of an integer, date, time or DECIMAL type.
+   * @return The new index's metadata, or NULL_INDEX_INFO if the table is missing / has no storage.
+   */
+  auto CreateSecondaryIndex(const std::string &index_name, const std::string &table_name,
+                            const std::vector<uint32_t> &key_attrs) -> std::shared_ptr<IndexInfo>;
+
+  /**
+   * @brief Find an index by name alone.
+   * @return Its metadata, or NULL_INDEX_INFO.
+   */
+  auto FindIndex(const std::string &index_name) const -> std::shared_ptr<IndexInfo>;
+
+  /** @brief Drop an index and free its pages. @return False if the table has no index of that name. */
+  auto DropIndex(const std::string &index_name, const std::string &table_name) -> bool;
 
   /**
    * @brief Recovery: reopen an existing B+ tree index over its persisted header page (no rebuild).

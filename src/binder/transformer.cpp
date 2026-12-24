@@ -19,6 +19,7 @@
 
 #include "binder/binder.h"
 #include "binder/bound_statement.h"
+#include "binder/statement/create_index_statement.h"
 #include "binder/statement/create_statement.h"
 #include "binder/statement/delete_statement.h"
 #include "binder/statement/drop_statement.h"
@@ -45,6 +46,8 @@ auto Binder::BindStatement(duckdb_libpgquery::PGNode *stmt) -> std::unique_ptr<B
       return BindStatement(reinterpret_cast<duckdb_libpgquery::PGRawStmt *>(stmt)->stmt);
     case duckdb_libpgquery::T_PGCreateStmt:
       return BindCreate(reinterpret_cast<duckdb_libpgquery::PGCreateStmt *>(stmt));
+    case duckdb_libpgquery::T_PGIndexStmt:
+      return BindCreateIndex(reinterpret_cast<duckdb_libpgquery::PGIndexStmt *>(stmt));
     case duckdb_libpgquery::T_PGDropStmt:
       return BindDrop(reinterpret_cast<duckdb_libpgquery::PGDropStmt *>(stmt));
     case duckdb_libpgquery::T_PGTransactionStmt:

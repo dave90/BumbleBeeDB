@@ -38,7 +38,11 @@ class IndexMetadata {
   auto GetName() const -> const std::string & { return name_; }
 
   auto GetKeySchema() const -> const Schema & { return key_schema_; }
-  /** @return The index of each key column within the base table's schema. */
+  /**
+   * @return The index of each key column within the base table's schema.
+   *
+   * A secondary index has one key column more, which is not a table column: the row's RID.
+   */
   auto GetKeyAttrs() const -> const std::vector<uint32_t> & { return key_attrs_; }
 
  private:
@@ -92,6 +96,19 @@ class Index {
 
   /** @brief Look up the first `rids.size()` keys; a key the index does not hold gets a default `RID`. */
   virtual void ScanKeys(const IndexKeys &keys, std::span<RID> rids) = 0;
+
+  /** @brief Insert the entries (`keys` row `rows[i]`, `rids[i]`), in any order, except those whose key exists. */
+  virtual void InsertMissingEntries(const IndexKeys &keys, std::span<const idx_t> rows, std::span<const RID> rids) = 0;
+
+  /**
+   * @brief Append the rids of every entry whose first `columns` key columns equal those of one of the first
+   * `count` keys, in no particular order. A key given twice counts once.
+   *
+   * @param limit How many rids are wanted at most.
+   * @return False if there are, or seem to be, more than `limit`; `rids` is then incomplete.
+   */
+  [[nodiscard]] virtual auto ScanPrefixes(const IndexKeys &keys, idx_t count, uint32_t columns, idx_t limit,
+                                          std::vector<RID> *rids) -> bool = 0;
 
   /** @brief Delete the entry for `key`. */
   virtual void DeleteEntry(const_data_ptr_t key, uint32_t key_len, RID rid) = 0;

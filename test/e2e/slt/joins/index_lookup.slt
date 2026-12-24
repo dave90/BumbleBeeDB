@@ -1,0 +1,252 @@
+# A join whose build side is small reads the other table through an index on the join key, instead of all
+# of it. The results must be the ones of a full scan, whatever happened to the rows since they were indexed.
+
+statement ok
+CREATE TABLE d (v INT);
+
+statement ok
+INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+
+# 5,000 rows; every value of g has 10.
+statement ok
+CREATE TABLE big (id BIGINT PRIMARY KEY, g BIGINT, day DATE, s VARCHAR);
+
+statement ok
+INSERT INTO big SELECT a.v * 1000 + b.v * 100 + c.v * 10 + e.v, b.v * 10 + c.v + a.v * 100, DATE '2024-01-01', 'row' FROM d a, d b, d c, d e WHERE a.v < 5;
+
+statement ok
+CREATE TABLE few (k BIGINT, tag VARCHAR);
+
+statement ok
+INSERT INTO few VALUES (7, 'a'), (499, 'b'), (7, 'c'), (100000, 'none'), (NULL, 'null');
+
+# By the primary key.
+query rowsort
+SELECT few.tag, big.id, big.g, big.s FROM few, big WHERE few.k = big.id;
+----
+'a' 7 0 'row'
+'b' 499 49 'row'
+'c' 7 0 'row'
+
+statement ok
+CREATE INDEX big_g ON big (g);
+
+query rowsort
+SELECT few.tag, count(*), min(big.id), max(big.id) FROM few, big WHERE few.k = big.g GROUP BY few.tag;
+----
+'a' 10 70 79
+'b' 10 4990 4999
+'c' 10 70 79
+
+# Below a GROUP BY on the key.
+query rowsort
+SELECT few.tag, t.n, t.total FROM few, (SELECT g, count(*) AS n, sum(id) AS total FROM big GROUP BY g) t WHERE few.k = t.g;
+----
+'a' 10 745
+'b' 10 49945
+'c' 10 745
+
+# A correlated subquery, the shape of TPC-H q17.
+query rowsort
+SELECT few.tag, big.id FROM few, big WHERE few.k = big.g AND big.id * 1.0 < (SELECT avg(b.id) - 2 FROM big b WHERE b.g = few.k);
+----
+'a' 70
+'a' 71
+'a' 72
+'b' 4990
+'b' 4991
+'b' 4992
+'c' 70
+'c' 71
+'c' 72
+
+# SEMI, ANTI and LEFT joins. The last two keep the rows without a match.
+query
+SELECT count(*), sum(id) FROM big WHERE g IN (SELECT k FROM few);
+----
+20 50690
+
+query
+SELECT count(*) FROM big WHERE NOT EXISTS (SELECT * FROM few WHERE few.k = big.g);
+----
+4980
+
+query
+SELECT count(*), count(few.tag) FROM big LEFT JOIN few ON big.g = few.k;
+----
+5010 30
+
+query rowsort
+SELECT few.tag, count(big.id) FROM few LEFT JOIN big ON big.g = few.k GROUP BY few.tag;
+----
+'a' 10
+'b' 10
+'c' 10
+'none' 0
+'null' 0
+
+# A filter that must run after the lookup, and an empty build side.
+query
+SELECT count(*) FROM few, big WHERE few.k = big.g AND big.id > 75 AND few.tag = 'a';
+----
+4
+
+query
+SELECT count(*) FROM few, big WHERE few.k = big.g AND few.tag = 'missing';
+----
+0
+
+# An UPDATE moves a row between keys: it must be found under the new one only.
+statement ok
+UPDATE big SET g = 499 WHERE id = 70;
+
+query rowsort
+SELECT few.tag, count(*), min(big.id) FROM few, big WHERE few.k = big.g GROUP BY few.tag;
+----
+'a' 9 71
+'b' 11 70
+'c' 9 71
+
+# And back: the old entry is used again, once.
+statement ok
+UPDATE big SET g = 7 WHERE id = 70;
+
+query rowsort
+SELECT few.tag, count(*), min(big.id) FROM few, big WHERE few.k = big.g GROUP BY few.tag;
+----
+'a' 10 70
+'b' 10 4990
+'c' 10 70
+
+# A changed primary key moves the row to another place.
+statement ok
+UPDATE big SET id = 50000, g = 499 WHERE id = 71;
+
+query rowsort
+SELECT few.tag, count(*), max(big.id) FROM few, big WHERE few.k = big.g GROUP BY few.tag;
+----
+'a' 9 79
+'b' 11 50000
+'c' 9 79
+
+statement ok
+DELETE FROM big WHERE id = 50000;
+
+statement ok
+INSERT INTO big VALUES (50000, 7, NULL, 'again'), (50001, NULL, NULL, 'no key');
+
+query rowsort
+SELECT few.tag, big.id, big.s FROM few, big WHERE few.k = big.g AND big.id > 4998;
+----
+'a' 50000 'again'
+'b' 4999 'row'
+'c' 50000 'again'
+
+# Another session keeps finding the rows of its snapshot, and nobody sees what is not committed.
+statement ok s1
+BEGIN;
+
+query s1
+SELECT count(*), sum(big.id) FROM few, big WHERE few.k = big.g AND few.tag = 'a';
+----
+10 50674
+
+statement ok s2
+BEGIN;
+
+statement ok s2
+UPDATE big SET g = 8 WHERE g = 7;
+
+statement ok s2
+INSERT INTO big VALUES (60000, 7, NULL, 'new');
+
+query s2
+SELECT count(*), sum(big.id) FROM few, big WHERE few.k = big.g AND few.tag = 'a';
+----
+1 60000
+
+query s1
+SELECT count(*), sum(big.id) FROM few, big WHERE few.k = big.g AND few.tag = 'a';
+----
+10 50674
+
+statement ok s2
+COMMIT;
+
+query s1
+SELECT count(*), sum(big.id) FROM few, big WHERE few.k = big.g AND few.tag = 'a';
+----
+10 50674
+
+statement ok s1
+COMMIT;
+
+query s1
+SELECT count(*), sum(big.id) FROM few, big WHERE few.k = big.g AND few.tag = 'a';
+----
+1 60000
+
+# A rollback leaves entries behind that lead to nothing.
+statement ok s1
+BEGIN;
+
+statement ok s1
+UPDATE big SET g = 7 WHERE g = 8;
+
+statement ok s1
+ROLLBACK;
+
+query
+SELECT count(*), sum(big.id) FROM few, big WHERE few.k = big.g AND few.tag = 'a';
+----
+1 60000
+
+# Inserting into the table that is read does not feed on its own rows.
+statement ok
+INSERT INTO big SELECT big.id + 100000, big.g, big.day, 'copy' FROM few, big WHERE few.k = big.g AND few.tag = 'b';
+
+query
+SELECT count(*), count(DISTINCT big.g) FROM few, big WHERE few.k = big.g AND few.tag = 'b';
+----
+20 1
+
+# Two key columns, of which a query may know only the first.
+statement ok
+CREATE TABLE pairs (a INT, b INT, n INT, PRIMARY KEY (a, b));
+
+statement ok
+INSERT INTO pairs SELECT x.v * 100 + y.v * 10 + z.v, w.v, x.v + w.v FROM d x, d y, d z, d w;
+
+statement ok
+CREATE TABLE want (a INT, b INT);
+
+statement ok
+INSERT INTO want VALUES (3, 4), (3, 5), (998, 1), (1000, 1);
+
+query rowsort
+SELECT want.a, want.b, n FROM want, pairs WHERE want.a = pairs.a AND want.b = pairs.b;
+----
+3 4 4
+3 5 5
+998 1 10
+
+query rowsort
+SELECT want.a, want.b, count(*), sum(n) FROM want, pairs WHERE want.a = pairs.a GROUP BY want.a, want.b;
+----
+3 4 10 45
+3 5 10 45
+998 1 10 135
+
+# The second column alone is not a prefix of the key.
+query
+SELECT count(*) FROM want, pairs WHERE want.b = pairs.b;
+----
+4000
+
+statement ok
+DROP INDEX big_g;
+
+query
+SELECT count(*), sum(big.id) FROM few, big WHERE few.k = big.g AND few.tag = 'a';
+----
+1 60000

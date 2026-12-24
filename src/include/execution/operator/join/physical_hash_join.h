@@ -18,6 +18,7 @@
 
 #include "binder/table_ref/bound_join_ref.h"
 #include "execution/expressions/abstract_expression.h"
+#include "execution/join/join_key_filter.h"
 #include "execution/physical_operator.h"
 #include "type/vector/operations/create_sort_key.h"
 
@@ -149,6 +150,8 @@ class PhysicalHashJoin : public PhysicalOperator {
   std::vector<idx_t> live_build_columns_;
   /** The rest of the join condition, tested on key matches; or null (see HashJoinPlanNode::residual_). */
   AbstractExpressionRef residual_;
+  /** Filters made of this join's build keys, for scans that feed its probe side (see JoinKeyFilter). */
+  std::vector<std::shared_ptr<JoinKeyFilter>> key_filters_;
 };
 
 }  // namespace bumblebee

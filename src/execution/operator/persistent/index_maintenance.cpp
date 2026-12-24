@@ -22,6 +22,7 @@
 #include "concurrency/transaction.h"
 #include "fmt/format.h"
 #include "storage/index/index.h"
+#include "storage/index/secondary_index_entries.h"
 #include "storage/mvcc/mvcc.h"
 #include "storage/row/row_operations.h"
 #include "storage/table/table_heap.h"
@@ -64,7 +65,7 @@ static auto GatherKeys(IndexInfo &idx_info, DataChunk &chunk) -> GatheredKeys {
 
 auto FindPrimaryKeyIndex(Catalog &catalog, const TableInfo &info) -> std::shared_ptr<IndexInfo> {
   for (auto &idx : catalog.GetTableIndexes(info.name_)) {
-    if (idx->index_->GetMetadata()->GetKeyAttrs() == info.pk_attrs_) {
+    if (!idx->IsSecondary() && idx->index_->GetMetadata()->GetKeyAttrs() == info.pk_attrs_) {
       return idx;
     }
   }
@@ -111,7 +112,18 @@ auto InsertTableChunk(Catalog &catalog, TransactionManager *txn_mgr, Transaction
   } else {
     MvccInsert(txn_mgr, txn, table.oid_, heap, *to_insert, rids);
   }
+  InsertSecondaryEntries(catalog, table, *to_insert, rids);
   return count;
+}
+
+void InsertSecondaryEntries(Catalog &catalog, const TableInfo &table, DataChunk &chunk, Vector &rids) {
+  for (auto &index : catalog.GetTableIndexes(table.name_)) {
+    if (index->IsSecondary()) {
+      SecondaryIndexEntries entries(*index, index->index_->GetMetadata()->GetKeyAttrs());
+      entries.Add(chunk, FlatVector::GetData<int64_t>(rids));
+      entries.Insert();
+    }
+  }
 }
 
 void InsertOrRevive(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, TableHeap &heap, IndexInfo &pk,
