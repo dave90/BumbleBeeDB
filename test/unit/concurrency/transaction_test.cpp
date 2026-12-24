@@ -132,6 +132,45 @@ TEST(TransactionTest, VersionSideTableLinkAndCheck) {
   ok = tm.UpdateUndoLink(rid, other, [&](std::optional<UndoLink> cur) { return cur.has_value() && *cur == link; });
   EXPECT_TRUE(ok);
   EXPECT_TRUE(*tm.GetUndoLink(rid) == other);
+
+  // The other slots of the page have no version chain, whether below or above the one that has.
+  EXPECT_FALSE(tm.GetUndoLink(RID{3, 0}).has_value());
+  EXPECT_FALSE(tm.GetUndoLink(RID{3, 8}).has_value());
+
+  // Clearing the link removes the chain.
+  ASSERT_TRUE(tm.UpdateUndoLink(rid, std::nullopt));
+  EXPECT_FALSE(tm.GetUndoLink(rid).has_value());
+}
+
+// The rows of a batch share one buffer; each record must still read back as its own row, also after
+// later batches made the undo buffer grow.
+TEST(TransactionTest, UndoLogBatchesReadBackRowByRow) {
+  TransactionManager tm;
+  auto *txn = tm.Begin();
+  constexpr int BATCHES = 50;
+  std::vector<UndoLink> firsts;
+  for (int b = 0; b < BATCHES; b++) {
+    std::vector<char> rows(10, static_cast<char>('a' + b % 26));
+    const std::vector<UndoRecord> records{{rows.data(), 3, false, 5, UndoLink{TXN_START_ID + 9, b}},
+                                          {nullptr, 0, true, 6, {}},
+                                          {rows.data() + 3, 7, false, 7, {}}};
+    firsts.push_back(txn->AppendUndoLogs(records, std::move(rows)));
+  }
+  for (int b = 0; b < BATCHES; b++) {
+    auto link = firsts[b];
+    EXPECT_EQ(link.prev_txn_, txn->GetTransactionId());
+    const auto first = tm.GetUndoLog(link);
+    EXPECT_EQ(first.row_, std::vector<char>(3, static_cast<char>('a' + b % 26)));
+    EXPECT_EQ(first.ts_, 5);
+    EXPECT_TRUE((first.prev_version_ == UndoLink{TXN_START_ID + 9, b}));
+    link.prev_log_idx_++;
+    const auto deleted = tm.GetUndoLog(link);
+    EXPECT_TRUE(deleted.is_deleted_);
+    EXPECT_TRUE(deleted.row_.empty());
+    link.prev_log_idx_++;
+    EXPECT_EQ(tm.GetUndoLog(link).row_, std::vector<char>(7, static_cast<char>('a' + b % 26)));
+  }
+  tm.Abort(txn);
 }
 
 // Concurrent Begin/Commit from many threads: all ids unique, commit clock consistent, TSan-clean.

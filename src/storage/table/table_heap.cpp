@@ -39,7 +39,9 @@ static auto LayoutFromSchema(const Schema &schema) -> RowLayout {
 }
 
 /** @brief A `Vector` of raw row pointers (physically `UBIGINT`), reused across a scan. */
-static auto MakePointerVector() -> Vector { return Vector{LogicalType{LogicalTypeId::UBIGINT}}; }
+static auto MakePointerVector(idx_t capacity = STANDARD_VECTOR_SIZE) -> Vector {
+  return Vector{LogicalType{LogicalTypeId::UBIGINT}, capacity};
+}
 
 /**
  * @brief A scan over one `[begin, end)` page-index morsel of a `ParallelScanState`, a page per chunk.
@@ -366,7 +368,7 @@ auto TableHeap::ScatterChunk(DataChunk &chunk) -> ScatteredRows {
   }
   out.buffer.assign(total, 0);
 
-  Vector rows = MakePointerVector();
+  Vector rows = MakePointerVector(count);
   auto ptrs = FlatVector::GetData<data_ptr_t>(rows);
   for (idx_t i = 0; i < count; i++) {
     ptrs[i] = reinterpret_cast<data_ptr_t>(out.buffer.data() + out.offsets[i]);

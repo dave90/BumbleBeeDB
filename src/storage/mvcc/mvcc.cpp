@@ -81,19 +81,25 @@ static void ModifyPage(TransactionManager *txn_mgr, Transaction *txn, TableHeap 
   const auto temp_ts = txn->GetTransactionTempTs();
   const bool is_delete = new_rows == nullptr;
 
-  // The pre-images of the rows this txn writes for the first time, published together: tasks of one
-  // statement share the transaction's latch, and a turn at it per row costs more than the write itself.
-  std::vector<UndoLog> logs;
-  std::vector<UndoLink *> heads;  // elements of a node-based map: later insertions do not move them
-  logs.reserve(positions.size());
-  heads.reserve(positions.size());
+  // The pre-images of the rows this txn writes for the first time, in one buffer and published together:
+  // an allocation per row, and a turn per row at the latch the tasks of a statement share, both cost
+  // more than the write itself.
+  size_t old_bytes = 0;
+  for (const auto position : positions) {
+    old_bytes += std::get<2>(page->GetRow(static_cast<uint16_t>(rids[position].GetSlotNum())));
+  }
+  std::vector<char> old_rows;
+  old_rows.reserve(old_bytes);  // never grows, so the records can point into it
+  std::vector<UndoRecord> records;
+  records.reserve(positions.size());
+  const auto first_written = written.size();
   const auto publish = [&] {
-    if (logs.empty()) {
+    if (records.empty()) {
       return;
     }
-    auto link = txn->AppendUndoLogs(logs);
-    for (auto *head : heads) {
-      *head = link;
+    auto link = txn->AppendUndoLogs(records, std::move(old_rows));
+    for (size_t i = first_written; i < written.size(); i++) {
+      versions->Set(written[i].GetSlotNum(), link);
       link.prev_log_idx_++;
     }
   };
@@ -111,13 +117,16 @@ static void ModifyPage(TransactionManager *txn_mgr, Transaction *txn, TableHeap 
     // my own uncommitted version instead, the existing undo log (if any) already holds the committed
     // pre-image older snapshots need — do not add one.
     const bool first_write = meta.ts_ != temp_ts;
-    UndoLog log;
+    UndoRecord record;
     if (first_write) {
-      log.is_deleted_ = meta.is_deleted_;
+      record.is_deleted_ = meta.is_deleted_;
+      record.ts_ = meta.ts_;
+      record.prev_version_ = versions->Get(slot);  // an invalid link when the row had no older version
       if (!meta.is_deleted_) {
-        log.row_.assign(old_ptr, old_ptr + old_size);
+        record.row_ = old_rows.data() + old_rows.size();
+        record.size_ = old_size;
+        old_rows.insert(old_rows.end(), old_ptr, old_ptr + old_size);
       }
-      log.ts_ = meta.ts_;
     }
 
     const TupleMeta new_meta{temp_ts, is_delete};
@@ -131,10 +140,7 @@ static void ModifyPage(TransactionManager *txn_mgr, Transaction *txn, TableHeap 
     }
 
     if (first_write) {
-      auto &head = versions->prev_links_[slot];  // an invalid link when the row had no older version
-      log.prev_version_ = head;
-      logs.push_back(std::move(log));
-      heads.push_back(&head);
+      records.push_back(record);
       written.push_back(rids[position]);
     }
   };
@@ -309,11 +315,10 @@ void MvccStampCommit(TableHeap &heap, std::span<const RID> rids, timestamp_t com
 /** @brief Roll one row back; `page` and `versions` (its version table, may be null) are latched by the caller. */
 static void RollbackRow(Transaction *txn, TablePage *page, PageVersionInfo *versions, uint16_t slot) {
   if (versions != nullptr) {
-    auto head = versions->prev_links_.find(slot);
-    if (head != versions->prev_links_.end() && head->second.IsValid() &&
-        head->second.prev_txn_ == txn->GetTransactionId()) {
+    const auto head = versions->Get(slot);
+    if (head.IsValid() && head.prev_txn_ == txn->GetTransactionId()) {
       // This txn versioned a committed pre-image: restore it and re-point the head at the older version.
-      auto log = txn->GetUndoLog(head->second.prev_log_idx_);
+      auto log = txn->GetUndoLog(head.prev_log_idx_);
       TupleMeta restored{log.ts_, log.is_deleted_};
       if (log.is_deleted_) {
         page->UpdateTupleMeta(restored, slot);
@@ -322,11 +327,7 @@ static void RollbackRow(Transaction *txn, TablePage *page, PageVersionInfo *vers
         // The pre-image was smaller-or-equal (it fit before), so restoring it always fits.
         throw ExecutionException("failed to restore pre-image row on rollback");
       }
-      if (log.prev_version_.IsValid()) {
-        head->second = log.prev_version_;
-      } else {
-        versions->prev_links_.erase(head);
-      }
+      versions->Set(slot, log.prev_version_);
       return;
     }
   }

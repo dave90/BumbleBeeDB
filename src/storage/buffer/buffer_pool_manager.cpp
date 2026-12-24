@@ -37,12 +37,6 @@ FrameHeader::~FrameHeader() {
 #endif
 }
 
-void FrameHeader::EnsureData() {
-  if (data_ == nullptr) {
-    data_ = std::make_unique<data_t[]>(PAGE_SIZE);  // value-init → zero-filled
-  }
-}
-
 auto FrameHeader::GetData() const -> const_data_ptr_t { return data_.get(); }
 
 auto FrameHeader::GetDataMut() -> data_ptr_t { return data_.get(); }
@@ -202,6 +196,7 @@ auto BufferPoolManager::EvictOneLocked(std::unique_lock<std::mutex> &lk) -> bool
 }
 
 auto BufferPoolManager::CheckedPage(page_id_t page_id, AccessType access_type) -> std::shared_ptr<FrameHeader> {
+  std::unique_ptr<data_t[]> buffer;  // for a frame that never held a page, see FrameHeader::data_
   while (true) {
     std::shared_ptr<FrameHeader> frame;
     bool needs_read = false;
@@ -227,7 +222,17 @@ auto BufferPoolManager::CheckedPage(page_id_t page_id, AccessType access_type) -
 
         auto frame_id = *taken;
         frame = frames_[frame_id];
-        frame->EnsureData();  // the one point a frame goes from unused to holding a page
+        if (frame->data_ == nullptr) {
+          if (buffer == nullptr) {
+            // Allocate outside the latch: the allocator may have to grow the heap, and every scan
+            // task opening a cold table would queue here behind that. Then look the page up again.
+            free_frames_.push_back(frame_id);
+            lk.unlock();
+            buffer = std::make_unique<data_t[]>(PAGE_SIZE);  // value-init → zero-filled
+            continue;
+          }
+          frame->data_ = std::move(buffer);
+        }
         page_table_[page_id] = frame_id;
         frame->page_id_ = page_id;
         loading_.insert(page_id);

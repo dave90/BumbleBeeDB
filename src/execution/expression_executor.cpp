@@ -47,6 +47,13 @@ static auto CastIfNeeded(Vector v, const LogicalType &target, idx_t count) -> Ve
   if (v.GetLogicalType().GetPhysicalType() == target.GetPhysicalType()) {
     return v;
   }
+  if (v.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+    // A literal is cast again for every chunk: make room for its one value, not for a chunk of them.
+    Vector out(target, 1);
+    VectorOperations::Cast(v, out, 1);
+    out.SetVectorType(VectorType::CONSTANT_VECTOR);
+    return out;
+  }
   Vector out(target);
   VectorOperations::Cast(v, out, count);
   return out;
