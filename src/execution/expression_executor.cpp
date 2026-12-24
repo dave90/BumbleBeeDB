@@ -385,6 +385,9 @@ static auto RunLike(bool negated, Vector &input, Vector &pattern, idx_t count) -
   return result;
 }
 
+/** The longest IN list of strings that is compared item by item: beyond it a hash lookup is cheaper. */
+static constexpr size_t MAX_COMPARED_STRINGS = 8;
+
 /** @brief True for the integer-backed physical types, whose `<` ordering agrees with `==` — so a
  * sorted list can answer membership by binary search. Floats are excluded (NaN has no total order)
  * and so are the variable-length types. DATE/TIMESTAMP/DECIMAL ride along on their integer
@@ -412,19 +415,16 @@ static void SortRawValues(std::vector<uint8_t> &bytes, idx_t count) {
   std::sort(values, values + count);
 }
 
-/** @brief `tested [NOT] IN (<sorted constants>)`, one binary search per row. */
-template <class T>
-static auto ProbeSortedIn(bool negated, VectorData &tv, const uint8_t *bytes, idx_t list_count, bool list_has_null,
-                          idx_t count) -> Vector {
-  const auto *values = reinterpret_cast<const T *>(bytes);
-  const auto *end = values + list_count;
+/** @brief `tested [NOT] IN (<constants>)`; `contains` looks one value of type T up in the list. */
+template <class T, class Contains>
+static auto ProbeIn(bool negated, VectorData &tv, bool list_has_null, idx_t count, Contains contains) -> Vector {
   const auto *data = reinterpret_cast<const T *>(tv.data_);
 
   Vector result{LogicalType(LogicalTypeId::BOOLEAN)};
   auto *out = FlatVector::GetData<uint8_t>(result);
   for (idx_t i = 0; i < count; i++) {
     const idx_t idx = tv.sel_->GetIndex(i);
-    const bool matched = tv.validity_->RowIsValid(idx) && std::binary_search(values, end, data[idx]);
+    const bool matched = tv.validity_->RowIsValid(idx) && contains(data[idx]);
     if (!matched && (list_has_null || !tv.validity_->RowIsValid(idx))) {
       // A non-match that involved a NULL is NULL for both polarities, not false.
       out[i] = 0;
@@ -434,6 +434,15 @@ static auto ProbeSortedIn(bool negated, VectorData &tv, const uint8_t *bytes, id
     out[i] = static_cast<uint8_t>(matched != negated);
   }
   return result;
+}
+
+/** @brief `ProbeIn` over a sorted list of integers, one binary search per row. */
+template <class T>
+static auto ProbeSortedIn(bool negated, VectorData &tv, const uint8_t *bytes, idx_t list_count, bool list_has_null,
+                          idx_t count) -> Vector {
+  const auto *values = reinterpret_cast<const T *>(bytes);
+  const auto *end = values + list_count;
+  return ProbeIn<T>(negated, tv, list_has_null, count, [&](T value) { return std::binary_search(values, end, value); });
 }
 
 /**
@@ -573,21 +582,23 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
 
   // [NOT] IN over a value list: evaluate every operand at a common type, then one membership pass.
   if (const auto *in = dynamic_cast<const InExpression *>(&expr)) {
-    LogicalType common = in->children_[0]->GetReturnType().GetType();
-    for (size_t i = 1; i < in->children_.size(); i++) {
-      common = LogicalType::CommonType(common, in->children_[i]->GetReturnType().GetType());
-    }
+    const auto &prepared = GetInList(*in);
+    const auto &common = prepared.common_;
     if (common.GetTypeId() == LogicalTypeId::UNKNOWN) {
       return Vector(Value::Null(LogicalType(LogicalTypeId::BOOLEAN)));  // nothing but untyped NULLs
     }
     Vector tested = CastIfNeeded(Evaluate(*in->children_[0], input, count), common, count);
-    // An all-constant integer list is prepared (and sorted) once, then answered by binary search:
-    // the general kernel below costs one full-chunk Equals PER list element, on every chunk.
-    if (const auto &prepared = GetConstantInList(*in, common); prepared.usable_) {
+    // A list of constants is prepared once and then searched: the general kernel below costs one
+    // full-chunk Equals PER list element, on every chunk.
+    if (prepared.searchable_) {
       VectorData tv;
       tested.Orrify(count, tv);
       const auto *bytes = prepared.sorted_.data();
-      switch (prepared.ptype_) {
+      switch (common.GetPhysicalType()) {
+        case PhysicalType::STRING:
+          return ProbeIn<string_t>(in->negated_, tv, prepared.has_null_, count, [&](const string_t &str) {
+            return prepared.strings_.contains(std::string_view(str.GetDataUnsafe(), str.Size()));
+          });
         case PhysicalType::TINYINT:
           return ProbeSortedIn<int8_t>(in->negated_, tv, bytes, prepared.count_, prepared.has_null_, count);
         case PhysicalType::SMALLINT:
@@ -800,43 +811,56 @@ auto ExpressionExecutor::EvaluateCase(const CaseExpression &expr, DataChunk &inp
   return std::move(*result);
 }
 
-auto ExpressionExecutor::GetConstantInList(const AbstractExpression &expr, const LogicalType &common)
-    -> const ConstantInList & {
+auto ExpressionExecutor::GetInList(const AbstractExpression &expr) -> const InList & {
   auto [it, inserted] = in_lists_.try_emplace(&expr);
   auto &prepared = it->second;
   if (!inserted) {
     return prepared;
   }
 
+  const auto &children = expr.children_;
+  auto &common = prepared.common_;
+  common = children[0]->GetReturnType().GetType();
+  prepared.constants_ = true;
+  for (size_t i = 1; i < children.size(); i++) {
+    common = LogicalType::CommonType(common, children[i]->GetReturnType().GetType());
+    prepared.constants_ &= dynamic_cast<const ConstantValueExpression *>(children[i].get()) != nullptr;
+  }
   const auto ptype = common.GetPhysicalType();
-  if (!IsBinarySearchable(ptype)) {
-    return prepared;  // usable_ stays false: the general kernel handles it
+  const bool strings = ptype == PhysicalType::STRING;
+  if (!prepared.constants_ || (!strings && !IsBinarySearchable(ptype))) {
+    return prepared;  // searchable_ stays false: the general kernel handles it
   }
   const idx_t width = LogicalType::SizeOf(ptype);
-  const auto &children = expr.children_;
-  prepared.sorted_.resize((children.size() - 1) * width);
+  if (!strings) {
+    prepared.sorted_.resize((children.size() - 1) * width);
+  }
   idx_t n = 0;
   for (size_t i = 1; i < children.size(); i++) {
-    const auto *constant = dynamic_cast<const ConstantValueExpression *>(children[i].get());
-    if (constant == nullptr) {
-      return prepared;  // a non-constant element: nothing to prepare, take the general path
-    }
-    if (constant->val_.IsNull()) {
+    const auto &value = static_cast<const ConstantValueExpression &>(*children[i]).val_;
+    if (value.IsNull()) {
       prepared.has_null_ = true;
       continue;  // a NULL never matches; it only makes a non-match unknown
     }
     // Cast through a one-row vector so the element lands in exactly the representation the general
     // kernel's Equals would have compared against.
-    Vector one(constant->val_);
+    Vector one(value);
     Vector at_common = CastIfNeeded(std::move(one), common, 1);
     at_common.Normalify(1);
+    if (strings) {
+      const auto &str = FlatVector::GetData<string_t>(at_common)[0];
+      prepared.strings_.emplace(str.GetDataUnsafe(), str.Size());
+      continue;
+    }
     std::memcpy(prepared.sorted_.data() + n * width, at_common.GetData(), width);
     n++;
   }
   prepared.sorted_.resize(n * width);
   prepared.count_ = n;
-  prepared.ptype_ = ptype;
-  prepared.usable_ = true;
+  prepared.searchable_ = true;
+  if (strings) {
+    return prepared;
+  }
 
   switch (ptype) {
     case PhysicalType::TINYINT:
@@ -1008,16 +1032,12 @@ auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChun
   }
 
   if (const auto *in = dynamic_cast<const InExpression *>(&expr); in != nullptr && !in->negated_) {
-    LogicalType common = in->children_[0]->GetReturnType().GetType();
-    for (size_t i = 1; i < in->children_.size(); i++) {
-      common = LogicalType::CommonType(common, in->children_[i]->GetReturnType().GetType());
-    }
-    // An integer list is searched, not compared item by item: Evaluate does that. And only constant
-    // items are compared here, since an expression may fail on a row an earlier item matched.
-    const bool constants = std::all_of(in->children_.begin() + 1, in->children_.end(), [](const auto &item) {
-      return dynamic_cast<const ConstantValueExpression *>(item.get()) != nullptr;
-    });
-    if (constants && common.GetPhysicalType() == PhysicalType::STRING) {
+    // Only a short list of strings is compared item by item, each on the rows no earlier one matched:
+    // Evaluate looks the others up. An element to compute may fail on a row an earlier one matched.
+    const auto &prepared = GetInList(*in);
+    const auto &common = prepared.common_;
+    if (prepared.constants_ && common.GetPhysicalType() == PhysicalType::STRING &&
+        in->children_.size() - 1 <= MAX_COMPARED_STRINGS) {
       // Without a NOT, a row is selected iff it equals an item: a NULL makes no difference.
       Vector tested = CastIfNeeded(Evaluate(*in->children_[0], input, count), common, count);
       BorrowedSelection rest(*this, count);
