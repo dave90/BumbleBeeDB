@@ -64,8 +64,8 @@ class BPlusTreePage {
 
   /** @brief Lower-bound binary search over a page's keys: first index whose key is >= `key`. */
   template <typename KeyType, typename KeyComparator, typename BPlusTreeKeyPage>
-  static auto BisectLeft(const BPlusTreeKeyPage &page, const KeyType &key, KeyComparator comparator,
-                         int offset = 0) -> int {
+  static auto BisectLeft(const BPlusTreeKeyPage &page, const KeyType &key, KeyComparator comparator, int offset = 0)
+      -> int {
     auto lo = offset;
     auto hi = page.GetSize();
     while (lo < hi) {

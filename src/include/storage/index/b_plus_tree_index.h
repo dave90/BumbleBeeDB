@@ -150,8 +150,8 @@ class BPlusTreeIndex : public Index {
            static_cast<double>(limit);
   }
 
-  auto SortedEntries(const IndexKeys &keys, std::span<const idx_t> rows,
-                     std::span<const RID> rids) const -> std::vector<std::pair<KeyType, RID>> {
+  auto SortedEntries(const IndexKeys &keys, std::span<const idx_t> rows, std::span<const RID> rids) const
+      -> std::vector<std::pair<KeyType, RID>> {
     std::vector<std::pair<KeyType, RID>> entries(rows.size());
     for (idx_t i = 0; i < entries.size(); i++) {
       entries[i].first.SetFromKey(keys.At(rows[i]), keys.width_);

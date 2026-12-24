@@ -360,9 +360,10 @@ static auto IsIndexLookupType(const LogicalType &type) -> bool {
   }
 }
 
-auto PhysicalPlanGenerator::CreateKeyFilters(
-    PhysicalOperator &probe, const std::vector<AbstractExpressionRef> &probe_keys,
-    const std::vector<AbstractExpressionRef> &build_keys) -> std::vector<std::shared_ptr<JoinKeyFilter>> {
+auto PhysicalPlanGenerator::CreateKeyFilters(PhysicalOperator &probe,
+                                             const std::vector<AbstractExpressionRef> &probe_keys,
+                                             const std::vector<AbstractExpressionRef> &build_keys)
+    -> std::vector<std::shared_ptr<JoinKeyFilter>> {
   // For each scan the probe keys come from: which of its columns are join keys.
   std::vector<std::pair<PhysicalTableScan *, std::vector<std::pair<uint32_t, idx_t>>>> sources;
   for (idx_t k = 0; k < probe_keys.size(); k++) {
