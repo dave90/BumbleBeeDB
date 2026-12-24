@@ -118,3 +118,42 @@ SELECT k, k IN (-9, 1000) FROM big WHERE k < 1;
 -2 false
 -9 true
 0 false
+
+# A long list of strings is looked up instead of compared item by item: same answers.
+query rowsort
+SELECT s FROM t WHERE s IN ('x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7', 'x8', 'x9', 'c', 'a');
+----
+'a'
+'c'
+
+query rowsort
+SELECT s FROM t WHERE s NOT IN ('x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7', 'x8', 'x9', 'c', 'a');
+----
+'b'
+'d'
+'e'
+
+query
+SELECT s FROM t WHERE s NOT IN ('x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7', 'x8', 'x9', 'c', NULL);
+----
+
+query rowsort
+SELECT s FROM t WHERE s IN ('x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7', 'x8', 'x9', 'c', NULL) OR v = 1;
+----
+'a'
+'c'
+
+# UPDATE and DELETE by a long list, of strings and of mixed number types.
+statement ok
+UPDATE t SET v = 10 WHERE s IN ('x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7', 'x8', 'x9', 'c', 'e');
+
+statement ok
+DELETE FROM t WHERE v IN (2.0, 100, 101, 102, 103, 104, 105, 106, 107, 108, 1.5);
+
+query rowsort
+SELECT v, s FROM t;
+----
+1 'a'
+10 'c'
+10 'e'
+4 'd'

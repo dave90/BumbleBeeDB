@@ -316,6 +316,50 @@ TEST(ExpressionExecutorTest, InPreparedListMatchesGeneralKernel) {
   EXPECT_EQ(s2.GetIndex(1), 3);  // 7
 }
 
+// Strings are compared item by item in a short list and looked up in a long one. Both must agree on
+// long and empty strings, NULLs in the column and in the list, and both polarities.
+TEST(ExpressionExecutorTest, InStringListOfAnyLength) {
+  const LogicalType varchar(LogicalTypeId::STRING);
+  const std::string long_value = "a string too long to be stored in its handle";
+  DataChunk chunk;
+  chunk.Initialize(std::vector<LogicalType>{varchar});
+  const std::vector<std::optional<std::string>> rows{"item 1", std::nullopt, "", long_value, "other", long_value + "!"};
+  for (idx_t i = 0; i < rows.size(); i++) {
+    chunk.SetValue(0, i, rows[i].has_value() ? Value(*rows[i]) : Value::Null(varchar));
+  }
+  chunk.SetCardinality(rows.size());
+
+  const auto column = std::make_shared<ColumnValueExpression>(0, 0, Column{"s", varchar, 64});
+  const auto constant = [](Value v) { return std::make_shared<ConstantValueExpression>(std::move(v)); };
+  const auto selected = [&](const std::vector<AbstractExpressionRef> &children, bool negated) {
+    const auto in = std::make_shared<InExpression>(children, negated);
+    ExpressionExecutor exec(*in);
+    std::vector<idx_t> result;
+    for (int round = 0; round < 2; round++) {  // the second round reuses the prepared list
+      SelectionVector sel(chunk.GetSize());
+      const idx_t n = exec.Select(chunk, sel);
+      result.clear();
+      for (idx_t i = 0; i < n; i++) {
+        result.push_back(sel.GetIndex(i));
+      }
+    }
+    return result;
+  };
+
+  for (const int fillers : {0, 100}) {
+    std::vector<AbstractExpressionRef> children{column, constant(Value(long_value)), constant(Value(std::string())),
+                                                constant(Value(std::string("item 1")))};
+    for (int i = 0; i < fillers; i++) {
+      children.push_back(constant(Value("filler " + std::to_string(i))));
+    }
+    EXPECT_EQ(selected(children, false), (std::vector<idx_t>{0, 2, 3})) << fillers;
+    EXPECT_EQ(selected(children, true), (std::vector<idx_t>{4, 5})) << fillers;
+    children.push_back(constant(Value::Null(varchar)));
+    EXPECT_EQ(selected(children, false), (std::vector<idx_t>{0, 2, 3})) << fillers;
+    EXPECT_EQ(selected(children, true), (std::vector<idx_t>{})) << fillers;
+  }
+}
+
 // A list element that is not a constant cannot be prepared: the general kernel must still run it.
 TEST(ExpressionExecutorTest, InWithNonConstantElementFallsBack) {
   // Column 0 is the tested value, column 1 supplies a per-row list element.

@@ -13,8 +13,12 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "execution/expressions/abstract_expression.h"
@@ -80,24 +84,34 @@ class ExpressionExecutor {
   auto Select(DataChunk &input, SelectionVector &sel) -> idx_t;
 
  private:
+  /** Lets a set of `std::string` be asked for a view, without copying it. */
+  struct StringViewHash {
+    using is_transparent = void;  // NOLINT(readability-identifier-naming): the name the standard looks for
+    auto operator()(std::string_view s) const -> size_t { return std::hash<std::string_view>{}(s); }
+  };
+
   /**
-   * @brief An all-constant IN list, prepared once and reused for every chunk.
+   * @brief What an IN list needs that does not depend on the rows, prepared once and reused for every chunk.
    *
    * The general kernel runs a full vectorized `Equals` over every row for EVERY list element, and
    * re-materializes the whole list as vectors per chunk: `k IN (<500 ids>)` over a 20k-row table is
-   * 10M comparisons and 10k vector constructions. An integer list is instead sorted once here, and a
-   * row costs one binary search. Non-integer element types (floats — NaN has no total order — and
-   * strings) leave `usable_` false and take the general path.
+   * 10M comparisons and 10k vector constructions. A list of constants is instead looked up: integers
+   * are sorted once and searched, strings go into a hash set. A list with an element to compute and the
+   * remaining types (floats — NaN has no total order) leave `searchable_` false and take the general path.
    */
-  struct ConstantInList {
-    bool usable_{false};
+  struct InList {
+    /** The type both sides are compared at. Finding it visits every element, so it is kept too. */
+    LogicalType common_{LogicalTypeId::UNKNOWN};
+    /** Every element is a constant. */
+    bool constants_{false};
+    /** The values are in `sorted_` or `strings_`, depending on the common type. */
+    bool searchable_{false};
     /** A NULL in the list: a row that matches nothing is then NULL, not false (both polarities). */
     bool has_null_{false};
-    /** Physical type of `sorted_`'s elements — the comparison's common type. */
-    PhysicalType ptype_{PhysicalType::UNKNOWN};
-    /** `count_` values of `ptype_`, ascending, as raw bytes. */
+    /** `count_` integers of the common type, ascending, as raw bytes. */
     std::vector<uint8_t> sorted_;
     idx_t count_{0};
+    std::unordered_set<std::string, StringViewHash, std::equal_to<>> strings_;
   };
 
   /** What evaluating one CASE needs, prepared once and reused for every chunk. */
@@ -209,14 +223,14 @@ class ExpressionExecutor {
   auto Evaluate(const AbstractExpression &expr, DataChunk &input, idx_t count) -> Vector;
 
   /** @brief The prepared list for `expr`, building it on first use. */
-  auto GetConstantInList(const AbstractExpression &expr, const LogicalType &common) -> const ConstantInList &;
+  auto GetInList(const AbstractExpression &expr) -> const InList &;
 
   std::vector<const AbstractExpression *> roots_;
   /** Scratch selection for Select's conjunct-narrowing fast path (allocated on first use). */
   SelectionVector narrow_scratch_;
   idx_t narrow_scratch_size_{0};
   /** Prepared IN lists, keyed by the InExpression node (stable for the query). */
-  std::unordered_map<const AbstractExpression *, ConstantInList> in_lists_;
+  std::unordered_map<const AbstractExpression *, InList> in_lists_;
   /** The compiled pattern of each regexp_replace node: once per thread, not per chunk. */
   std::unordered_map<const AbstractExpression *, RegexpReplacer> regexp_replacers_;
   std::vector<std::unique_ptr<BorrowedSelection::Sized>> spare_selections_;
