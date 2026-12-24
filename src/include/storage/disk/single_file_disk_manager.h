@@ -12,10 +12,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <filesystem>
-#include <fstream>
 #include <mutex>  // NOLINT
-#include <string>
 
 #include "storage/disk/disk_manager.h"
 
@@ -28,6 +27,8 @@ namespace bumblebee {
  * needs to be persisted to locate a page and the file survives a restart with no in-memory mapping to
  * rebuild. A never-written (or deleted) page reads back as zeros; deleting a page zero-fills its slot.
  * Page-id reuse (reclaiming a deleted slot) is the buffer pool's responsibility via its free list.
+ * Pages are read and written with positional system calls, so any number of threads can do IO at once;
+ * the buffer pool never has two of them on the same page.
  * There is no log / write-ahead subsystem here — crash recovery is a later milestone.
  */
 class SingleFileDiskManager : public DiskManager {
@@ -42,11 +43,11 @@ class SingleFileDiskManager : public DiskManager {
 
   auto DeletePage(page_id_t page_id) -> void override;
 
-  /** @brief Close the file. Safe to call more than once. */
+  /** @brief Close the file. Safe to call more than once, but not while a page is read or written. */
   void ShutDown();
 
   /** @return The number of successful page writes. */
-  auto GetNumWrites() const -> int { return num_writes_; }
+  auto GetNumWrites() const -> int { return num_writes_.load(std::memory_order_relaxed); }
 
   /** @return The size of the database file in bytes, or 0 if it cannot be stat'd. */
   auto GetDbFileSize() -> size_t;
@@ -55,28 +56,22 @@ class SingleFileDiskManager : public DiskManager {
   /** @brief Ensure the file is large enough to hold `page_id` (grow, doubling capacity, if needed). */
   void EnsureCapacity(page_id_t page_id);
 
-  /**
-   * @brief Stat the file's size in bytes.
-   *
-   * Returns a 64-bit size: the database file routinely passes 2 GiB once out-of-core
-   * operators spill into it, and a 32-bit result would wrap negative there — which
-   * ReadPage reads as an I/O error, failing every page read past that point.
-   *
-   * @return int64_t The size in bytes, or -1 if the file cannot be stat'd.
-   */
-  static auto GetFileSize(const std::string &file_name) -> int64_t;
+  /** @brief Set the file's size, in pages. */
+  void Resize(size_t pages);
 
-  int num_writes_{0};
-  int num_deletes_{0};
+  /** @brief Write one whole page at its offset. @return False on an I/O error. */
+  auto WriteAt(page_id_t page_id, const_data_ptr_t data) -> bool;
+
+  std::atomic<int> num_writes_{0};
 
   /** The number of pages the file is currently sized for. Doubles on demand; never shrinks. */
-  size_t page_capacity_{DEFAULT_DB_IO_SIZE};
+  std::atomic<size_t> page_capacity_{DEFAULT_DB_IO_SIZE};
 
-  std::fstream db_io_;
-  std::filesystem::path db_file_name_;
+  /** Lets one writer at a time grow the file. */
+  std::mutex grow_latch_;
 
-  /** Serializes all file access. */
-  std::mutex db_io_latch_;
+  /** The open file, or -1 once closed. */
+  int fd_{-1};
 };
 
 }  // namespace bumblebee

@@ -202,6 +202,40 @@ TEST(SingleFileDiskManagerTest, ConcurrentWritesAndReadsDisjointPages) {
   std::filesystem::remove(path);
 }
 
+// Writers that grow the file at the same time must not cut off each other's pages.
+TEST(SingleFileDiskManagerTest, ConcurrentWritesGrowTheFile) {
+  auto path = TempDbPath("bbdb_dm_concurrent_grow.db");
+  std::filesystem::remove(path);
+  {
+    SingleFileDiskManager dm(path);
+    const auto first = static_cast<page_id_t>(dm.GetDbFileSize() / PAGE_SIZE);  // just past the end
+    constexpr int THREADS = 4;
+    constexpr int PAGES = 200;
+    std::vector<std::thread> writers;
+    for (int t = 0; t < THREADS; t++) {
+      writers.emplace_back([&dm, first, t] {
+        std::vector<data_t> buf(PAGE_SIZE, static_cast<data_t>('a' + t));
+        for (int i = 0; i < PAGES; i++) {
+          EXPECT_TRUE(dm.WritePage(first + t + i * 16, buf.data()));
+        }
+      });
+    }
+    for (auto &writer : writers) {
+      writer.join();
+    }
+    std::vector<data_t> read_buf(PAGE_SIZE);
+    for (int t = 0; t < THREADS; t++) {
+      const std::vector<data_t> expected(PAGE_SIZE, static_cast<data_t>('a' + t));
+      for (int i = 0; i < PAGES; i++) {
+        ASSERT_TRUE(dm.ReadPage(first + t + i * 16, read_buf.data()));
+        ASSERT_EQ(read_buf, expected) << "page " << first + t + i * 16;
+      }
+    }
+    EXPECT_EQ(dm.GetNumWrites(), THREADS * PAGES);
+  }
+  std::filesystem::remove(path);
+}
+
 TEST(MemoryDiskManagerTest, WriteThenReadRoundTrips) {
   MemoryDiskManager dm(8);
   data_t write_buf[PAGE_SIZE];

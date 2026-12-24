@@ -14,6 +14,7 @@
 #include <utime.h>
 
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 
 #include "bumblebee_instance.h"

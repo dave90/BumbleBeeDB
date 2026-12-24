@@ -16,6 +16,7 @@
 #include <chrono>  // NOLINT
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <mutex>  // NOLINT
 #include <span>
 #include <unordered_map>
@@ -147,11 +148,18 @@ class Transaction {
     undo_logs_[log_idx] = std::move(new_log);
   }
 
-  /** @brief Append an undo log; return a link to it. Logs are never removed (links reference them). */
-  auto AppendUndoLog(UndoLog log) -> UndoLink {
+  /**
+   * @brief Append several undo logs with consecutive indexes, taking the latch once. Logs are never removed
+   * (links reference them).
+   *
+   * @param logs The logs, which are moved from.
+   * @return The link of the first one; the others follow with `prev_log_idx_ + 1`, `+ 2`, ...
+   */
+  auto AppendUndoLogs(std::span<UndoLog> logs) -> UndoLink {
     std::scoped_lock lock(latch_);
-    undo_logs_.push_back(std::move(log));
-    return {txn_id_, static_cast<int>(undo_logs_.size() - 1)};
+    const UndoLink first{txn_id_, static_cast<int>(undo_logs_.size())};
+    undo_logs_.insert(undo_logs_.end(), std::make_move_iterator(logs.begin()), std::make_move_iterator(logs.end()));
+    return first;
   }
 
   /** @brief Get a copy of one of this txn's undo logs. */
