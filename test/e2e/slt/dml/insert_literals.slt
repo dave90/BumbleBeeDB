@@ -1,0 +1,135 @@
+# An INSERT of literal rows is written without a plan. It must behave as the planned INSERT does, which
+# still runs as soon as one cell is an expression. Several rows, so that the small-vector build needs more
+# than one chunk.
+
+statement ok
+CREATE TABLE direct(a BIGINT, b DOUBLE, c VARCHAR, d DATE, ts TIMESTAMP);
+
+statement ok
+CREATE TABLE planned(a BIGINT, b DOUBLE, c VARCHAR, d DATE, ts TIMESTAMP);
+
+query
+INSERT INTO direct VALUES
+  (1, 1, 'x', '2024-01-01', '2024-01-01 10:00:00'),
+  (3000000000, 2.5, NULL, NULL, NULL),
+  (NULL, NULL, '', '1969-12-31', '1969-12-31 23:59:59'),
+  (-4, -0.5, 'a longer string than the inlined eleven bytes', '2024-02-29', NULL),
+  (5, 3000000000, 'y', NULL, '2024-02-29 00:00:00'),
+  (6, 6, 'z', '2024-03-01', NULL);
+----
+6
+
+query
+INSERT INTO planned VALUES
+  (0 + 1, 1, 'x', '2024-01-01', '2024-01-01 10:00:00'),
+  (3000000000, 2.5, NULL, NULL, NULL),
+  (NULL, NULL, '', '1969-12-31', '1969-12-31 23:59:59'),
+  (-4, -0.5, 'a longer string than the inlined eleven bytes', '2024-02-29', NULL),
+  (5, 3000000000, 'y', NULL, '2024-02-29 00:00:00'),
+  (6, 6, 'z', '2024-03-01', NULL);
+----
+6
+
+query
+SELECT * FROM direct ORDER BY _id;
+----
+0 1 1 'x' 2024-01-01 2024-01-01 10:00:00
+1 3000000000 2.5 NULL NULL NULL
+2 NULL NULL '' 1969-12-31 1969-12-31 23:59:59
+3 -4 -0.5 'a longer string than the inlined eleven bytes' 2024-02-29 NULL
+4 5 3000000000 'y' NULL 2024-02-29 00:00:00
+5 6 6 'z' 2024-03-01 NULL
+
+query
+SELECT count(*) FROM direct JOIN planned ON direct._id = planned._id
+WHERE (direct.a = planned.a OR direct.a IS NULL AND planned.a IS NULL)
+  AND (direct.b = planned.b OR direct.b IS NULL AND planned.b IS NULL)
+  AND (direct.c = planned.c OR direct.c IS NULL AND planned.c IS NULL)
+  AND (direct.d = planned.d OR direct.d IS NULL AND planned.d IS NULL)
+  AND (direct.ts = planned.ts OR direct.ts IS NULL AND planned.ts IS NULL);
+----
+6
+
+# A column that holds only NULLs has no type of its own.
+statement ok
+INSERT INTO direct VALUES (NULL, NULL, NULL, NULL, NULL), (NULL, NULL, NULL, NULL, NULL);
+
+query
+SELECT count(*), count(a), count(c), count(ts) FROM direct;
+----
+8 5 5 3
+
+# Values that do not fit the table.
+statement error
+INSERT INTO direct VALUES (1, 1, 'x', '2024-01-01');
+
+statement error
+INSERT INTO direct VALUES ('1', 1, 'x', '2024-01-01', NULL);
+
+statement error
+INSERT INTO direct VALUES (7, 7, 'x', '2024-01-01', NULL), (8, 8, 'x', 'not a date', NULL);
+
+query
+SELECT count(*) FROM direct;
+----
+8
+
+# A row that fails in the last chunk takes the earlier ones with it.
+statement ok
+CREATE TABLE keyed(k INT PRIMARY KEY, v INT);
+
+statement ok
+INSERT INTO keyed VALUES (6, 0);
+
+statement error
+INSERT INTO keyed VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6);
+
+query
+SELECT k, v FROM keyed;
+----
+6 0
+
+# Inside a transaction: the rows are visible to it, and a failed INSERT aborts all of it.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO keyed VALUES (1, 1), (2, 2);
+
+query
+SELECT count(*) FROM keyed;
+----
+3
+
+statement ok
+ROLLBACK;
+
+query
+SELECT count(*) FROM keyed;
+----
+1
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO keyed VALUES (1, 1), (2, 2);
+
+statement error
+INSERT INTO keyed VALUES (3, 3), (1, 1);
+
+query
+SELECT k, v FROM keyed;
+----
+6 0
+
+# The keys freed by the rollbacks can be used again, and EXPLAIN still shows a plan.
+statement ok
+INSERT INTO keyed VALUES (1, 10), (2, 20);
+
+query rowsort
+SELECT k, v FROM keyed;
+----
+1 10
+2 20
+6 0

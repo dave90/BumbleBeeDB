@@ -106,6 +106,9 @@ runs pipelines with morsel-parallel tasks → a `PhysicalResultCollector` sinks 
 - State lifetime: `Executor` owns all global sink states for the whole query, so a source may
   safely emit chunks that *reference* (dictionary/slice) data owned by its sink state — the
   result collector clones + normalifies every batch it stores.
+- `INSERT ... VALUES` with only literal cells into a heap table skips the planner, optimizer and pipelines
+  (`LiteralInsert`, called from `Connection::ExecuteStatement`). One computed cell sends it down the planned path, which
+  must give the same rows, types and errors.
 - Write sinks (Insert/Update/Delete) apply chunks via MVCC (`storage/mvcc/mvcc.h`) directly in
   `Sink`; first-committer-wins on write-write conflicts (throws `ExecutionException`).
 - Column pruning runs near the end of the optimizer: every `SeqScan` learns which columns some ancestor

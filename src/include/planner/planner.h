@@ -328,6 +328,23 @@ class Planner {
 
   auto PlanInsert(const InsertStatement &statement) -> AbstractPlanNodeRef;
 
+  /**
+   * @brief Check that rows with columns of the types `from` can be inserted by `statement`.
+   *
+   * @param statement The bound INSERT.
+   * @param from The type of each supplied column. An auto-generated `_id` is not supplied.
+   * @return The type each supplied column has in the table, to which its values are cast.
+   * @throws PlannerException if the number of columns or a type does not fit.
+   */
+  static auto InsertTargetTypes(const InsertStatement &statement, const std::vector<LogicalType> &from)
+      -> std::vector<LogicalType>;
+
+  /** The name of the count column in the result of an INSERT. */
+  static constexpr const char *INSERT_COUNT_COLUMN = "__bumblebee_internal.insert_rows";
+
+  /** @brief The schema of a DML statement's result: how many rows it touched. */
+  static auto MakeDmlResultSchema(const char *column_name) -> SchemaRef;
+
   auto PlanDelete(const DeleteStatement &statement) -> AbstractPlanNodeRef;
 
   auto PlanUpdate(const UpdateStatement &statement) -> AbstractPlanNodeRef;
