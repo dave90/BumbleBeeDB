@@ -197,8 +197,8 @@ class TableHeap : public TableStorage {
       -> std::unique_ptr<TableScan>;
 
   /** @brief Open a cursor over the rows, as `state` sees them, for the entries `[begin, end)` of `lookup`. */
-  auto MakeFirstRowScan(const std::shared_ptr<ParallelScanState> &state, FirstRowLookup &lookup, idx_t begin,
-                        idx_t end) -> std::unique_ptr<TableScan>;
+  auto MakeFirstRowScan(const std::shared_ptr<ParallelScanState> &state, FirstRowLookup &lookup, idx_t begin, idx_t end)
+      -> std::unique_ptr<TableScan>;
 
   void Append(DataChunk &chunk, Vector &out_rids) override;
   void Update(Vector &row_ids, DataChunk &chunk) override;

@@ -381,8 +381,8 @@ class FirstRowScan : public PickedRowScan {
   std::vector<KeyColumn> columns_;
 };
 
-auto FirstRowLookup::FindEntries(std::span<const idx_t> wanted, idx_t per_key,
-                                 std::vector<Index::FoundRow> *found) -> bool {
+auto FirstRowLookup::FindEntries(std::span<const idx_t> wanted, idx_t per_key, std::vector<Index::FoundRow> *found)
+    -> bool {
   const idx_t limit = max_rows_ - std::min(max_rows_, entries_seen_.load());
   const bool complete = index_->ScanFirstOfPrefixes(keys_, wanted, columns_, per_key, limit, found);
   entries_seen_ += found->size() + static_cast<idx_t>(!complete);  // with one too many, this gives up

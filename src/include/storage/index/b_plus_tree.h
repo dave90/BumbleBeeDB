@@ -101,8 +101,8 @@ class BPlusTree {
    * @return False if there are more than `limit`; `result` is then incomplete.
    */
   auto FindPrefixes(std::span<const KeyType> prefixes, const KeyComparator &by_prefix, size_t limit,
-                    std::vector<ValueType> *result, size_t per_prefix = SIZE_MAX,
-                    std::vector<idx_t> *owners = nullptr) -> bool;
+                    std::vector<ValueType> *result, size_t per_prefix = SIZE_MAX, std::vector<idx_t> *owners = nullptr)
+      -> bool;
   auto GetRootPageId() -> page_id_t;
   auto GetHeaderPageId() const -> page_id_t { return header_page_id_; }
 

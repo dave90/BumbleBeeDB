@@ -144,8 +144,8 @@ void BPLUSTREE_TYPE::FindSorted(std::span<const std::pair<KeyType, idx_t>> wante
 
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::FindPrefixes(std::span<const KeyType> prefixes, const KeyComparator &by_prefix, size_t limit,
-                                  std::vector<ValueType> *result, size_t per_prefix,
-                                  std::vector<idx_t> *owners) -> bool {
+                                  std::vector<ValueType> *result, size_t per_prefix, std::vector<idx_t> *owners)
+    -> bool {
   size_t next = 0;
   size_t taken = 0;  // of the entries of prefixes[next]
   // The node above the leaf being read stays latched: it leads to the leaf of the next prefix in one step,
