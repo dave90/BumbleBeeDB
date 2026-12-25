@@ -82,8 +82,11 @@ class BPlusTreeIndex : public Index {
       prefixes[i].SetFromKey(keys.At(i), keys.width_);
     }
     const ComparatorType by_prefix(&metadata_->GetKeySchema(), columns);
-    if (count > PREFIX_SAMPLE * 4 && SeemsToExceed(prefixes, by_prefix, limit)) {
-      return false;
+    if (count > PREFIX_SAMPLE * 4) {
+      if (SeemsToExceed(prefixes, by_prefix, limit)) {
+        return false;
+      }
+      limit += limit / 4;  // the guess is a bit off at times: do not throw a lookup away when it is almost done
     }
     SortUnique(prefixes, by_prefix);
     return tree_->FindPrefixes(prefixes, by_prefix, limit, rids);

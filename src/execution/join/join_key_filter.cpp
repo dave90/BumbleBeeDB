@@ -24,7 +24,7 @@
 namespace bumblebee {
 
 void JoinKeyFilter::Publish(const PRLHashTable &table) {
-  if (table.Count() > max_rows_) {
+  if (table.Count() > max_keys_) {
     return;
   }
   std::vector<data_ptr_t> rows;

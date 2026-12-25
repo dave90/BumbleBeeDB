@@ -76,7 +76,7 @@ TEST_F(JoinKeyFilterTest, FindsTheRowsOfThePublishedKeys) {
 
 TEST_F(JoinKeyFilterTest, IgnoresABuildSideThatIsTooBig) {
   JoinKeyFilter filter(instance_.GetCatalog().GetIndex("t_g", "t"), {0}, 1000);
-  std::vector<std::optional<int64_t>> keys(1000 / JoinKeyFilter::MIN_SELECTIVITY + 1, 7);
+  std::vector<std::optional<int64_t>> keys(1000 / JoinKeyFilter::MIN_KEY_SELECTIVITY + 1, 7);
   filter.Publish(*BuildTable(keys));
   std::vector<RID> rids;
   EXPECT_FALSE(filter.FindRows(1000, &rids));
@@ -90,7 +90,7 @@ TEST_F(JoinKeyFilterTest, SamplesManyKeys) {
     for (idx_t i = 0; i < KEYS; i++) {
       keys[i] = static_cast<int64_t>(i) % different;
     }
-    JoinKeyFilter filter(instance_.GetCatalog().GetIndex("t_g", "t"), {0}, KEYS * JoinKeyFilter::MIN_SELECTIVITY);
+    JoinKeyFilter filter(instance_.GetCatalog().GetIndex("t_g", "t"), {0}, KEYS * JoinKeyFilter::MIN_KEY_SELECTIVITY);
     filter.Publish(*BuildTable(keys));
     std::vector<RID> rids;
     return filter.FindRows(limit, &rids) ? std::optional(rids.size()) : std::nullopt;

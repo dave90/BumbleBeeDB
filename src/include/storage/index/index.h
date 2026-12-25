@@ -104,7 +104,7 @@ class Index {
    * @brief Append the rids of every entry whose first `columns` key columns equal those of one of the first
    * `count` keys, in no particular order. A key given twice counts once.
    *
-   * @param limit How many rids are wanted at most.
+   * @param limit How many rids are wanted at most. With thousands of keys, up to a quarter more may come.
    * @return False if there are, or seem to be, more than `limit`; `rids` is then incomplete.
    */
   [[nodiscard]] virtual auto ScanPrefixes(const IndexKeys &keys, idx_t count, uint32_t columns, idx_t limit,
