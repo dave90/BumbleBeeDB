@@ -112,7 +112,7 @@ class BPlusTreeIndex : public Index {
   }
 
  private:
-  /** How many prefixes `ScanPrefixes` tries before it sorts all of them and looks them up. */
+  /** How many prefixes `ScanPrefixes` draws to guess how many rows all of them have. */
   static constexpr idx_t PREFIX_SAMPLE = 1024;
 
   static void SortUnique(std::vector<KeyType> &keys, const ComparatorType &comparator) {
@@ -128,7 +128,7 @@ class BPlusTreeIndex : public Index {
    * Without it, a caller with too many rows would learn so only after sorting and reading `limit` of them.
    */
   auto SeemsToExceed(const std::vector<KeyType> &prefixes, const ComparatorType &by_prefix, idx_t limit) -> bool {
-    std::minstd_rand random;  // NOLINT: always the same sample, so that a query always runs the same way
+    std::minstd_rand random;  // NOLINT: the quality of the random numbers does not matter here
     std::vector<KeyType> sample;
     sample.reserve(PREFIX_SAMPLE);
     std::sample(prefixes.begin(), prefixes.end(), std::back_inserter(sample), PREFIX_SAMPLE, random);
@@ -142,12 +142,24 @@ class BPlusTreeIndex : public Index {
     const double pairs = 0.5 * PREFIX_SAMPLE * PREFIX_SAMPLE;
     const double different =
         1 / (1 / static_cast<double>(prefixes.size()) + (repeated + 3 * std::sqrt(repeated)) / pairs);
-    std::vector<RID> found;
-    if (!tree_->FindPrefixes(sample, by_prefix, limit, &found)) {
-      return true;
+
+    // Each lookup may read a page from disk, while no other thread of the query has work. So look up every 16th prefix
+    // first, and more of them only while the guess is close to the limit.
+    for (size_t step = 16;; step /= 4) {
+      std::vector<KeyType> part;
+      for (size_t i = 0; i < sample.size(); i += step) {
+        part.push_back(sample[i]);
+      }
+      std::vector<RID> found;
+      if (!tree_->FindPrefixes(part, by_prefix, limit, &found)) {
+        return true;
+      }
+      const double ratio = static_cast<double>(found.size()) * different / static_cast<double>(part.size()) /
+                           static_cast<double>(std::max<idx_t>(limit, 1));
+      if (step == 1 || ratio > 1.5 || ratio < 1 / 1.5) {
+        return ratio > 1;
+      }
     }
-    return static_cast<double>(found.size()) * different / static_cast<double>(sample.size()) >
-           static_cast<double>(limit);
   }
 
   auto SortedEntries(const IndexKeys &keys, std::span<const idx_t> rows, std::span<const RID> rids) const
