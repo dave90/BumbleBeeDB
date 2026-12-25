@@ -28,7 +28,12 @@ class SecondaryIndexEntries {
   /** @param chunk_columns Where the key columns of `index` are in the chunks to come. */
   SecondaryIndexEntries(IndexInfo &index, std::vector<uint32_t> chunk_columns);
 
-  /** @brief Add the rows of `chunk`, stored at `rids`. A row with a NULL in its key gets no entry: `=` never finds it.
+  /**
+   * @brief Add the rows of `chunk`, stored at `rids`.
+   *
+   * A row with a NULL in the first key column gets no entry: every lookup compares that column with `=`. In a later
+   * column a NULL is stored as 0, since a lookup by the columns before it has to find the row. A lookup of 0 finds it
+   * too, and the reader compares the row itself anyway.
    */
   void Add(DataChunk &chunk, const int64_t *rids);
 

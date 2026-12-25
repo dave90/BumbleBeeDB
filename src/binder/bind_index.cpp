@@ -76,6 +76,9 @@ auto Binder::BindCreateIndex(duckdb_libpgquery::PGIndexStmt *stmt) -> std::uniqu
   if (stmt->unique) {
     throw NotImplementedException("CREATE UNIQUE INDEX is not supported");
   }
+  if (stmt->concurrent) {
+    throw NotImplementedException("CREATE INDEX CONCURRENTLY is not supported");
+  }
   if (stmt->whereClause != nullptr) {
     throw NotImplementedException("CREATE INDEX ... WHERE is not supported");
   }

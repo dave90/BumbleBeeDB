@@ -250,3 +250,65 @@ query
 SELECT count(*), sum(big.id) FROM few, big WHERE few.k = big.g AND few.tag = 'a';
 ----
 1 60000
+
+# A row with a NULL in a later column of the index is still found by the columns before it.
+statement ok
+CREATE TABLE holes (id INT PRIMARY KEY, b INT, a INT);
+
+statement ok
+INSERT INTO holes SELECT x.v * 100 + y.v * 10 + z.v, x.v * 10 + y.v, CASE WHEN z.v = 3 THEN NULL ELSE z.v END FROM d x, d y, d z;
+
+statement ok
+CREATE INDEX holes_ba ON holes (b, a);
+
+statement ok
+CREATE TABLE one (k INT, z INT);
+
+statement ok
+INSERT INTO one VALUES (42, 0);
+
+query
+SELECT count(*), sum(holes.id) FROM one, holes WHERE one.k = holes.b;
+----
+10 4245
+
+query
+SELECT count(*), sum(id) FROM holes WHERE b IN (SELECT k FROM one);
+----
+10 4245
+
+query
+SELECT n FROM one, (SELECT b, count(*) AS n FROM holes GROUP BY b) c WHERE one.k = c.b;
+----
+10
+
+# The NULL does not equal 0, which is how the index stores it.
+query
+SELECT holes.id FROM one, holes WHERE one.k = holes.b AND one.z = holes.a;
+----
+420
+
+# Rows inserted and updated after the index was created.
+statement ok
+INSERT INTO holes VALUES (5000, 42, NULL), (5001, NULL, 1), (5002, NULL, NULL);
+
+statement ok
+UPDATE holes SET a = NULL WHERE id = 420;
+
+query
+SELECT count(*), sum(holes.id) FROM one, holes WHERE one.k = holes.b;
+----
+11 9245
+
+query
+SELECT count(*) FROM one, holes WHERE one.k = holes.b AND one.z = holes.a;
+----
+0
+
+statement ok
+DELETE FROM holes WHERE id IN (SELECT holes.id FROM one, holes WHERE one.k = holes.b);
+
+query
+SELECT count(*) FROM holes WHERE b = 42;
+----
+0

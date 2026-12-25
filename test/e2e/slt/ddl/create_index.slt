@@ -35,6 +35,9 @@ statement error
 CREATE INDEX t_x ON t (a) WHERE a > 1;
 
 statement error
+CREATE INDEX CONCURRENTLY t_x ON t (a);
+
+statement error
 CREATE INDEX t_x ON t USING hash (a);
 
 statement error

@@ -44,17 +44,21 @@ void SecondaryIndexEntries::Add(DataChunk &chunk, const int64_t *rids) {
   auto columns = chunk.Orrify();
   idx_t kept = start;
   for (idx_t i = 0; i < count; i++) {
-    bool has_null = false;
-    for (const auto c : chunk_columns_) {
-      const auto &column = columns[c];
-      has_null |= column.validity_ != nullptr && !column.validity_->RowIsValid(column.sel_->GetIndex(i));
-    }
-    if (has_null) {
+    const auto is_null = [&](size_t k) {
+      const auto &column = columns[chunk_columns_[k]];
+      return column.validity_ != nullptr && !column.validity_->RowIsValid(column.sel_->GetIndex(i));
+    };
+    if (is_null(0)) {
       continue;
     }
     auto *key = keys_.data() + kept * stride;
     if (kept != start + i) {
       std::memcpy(key, keys_.data() + (start + i) * stride, stride);
+    }
+    for (size_t k = 1; k < chunk_columns_.size(); k++) {
+      if (is_null(k)) {
+        std::memset(key + offsets_[k], 0, index_.key_schema_.GetColumn(k).GetStorageSize());
+      }
     }
     std::memcpy(key + rid_offset, &rids[i], sizeof(int64_t));
     rids_.emplace_back(rids[i]);

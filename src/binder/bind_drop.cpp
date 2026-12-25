@@ -31,6 +31,10 @@ auto Binder::BindDrop(duckdb_libpgquery::PGDropStmt *stmt) -> std::unique_ptr<Dr
     throw NotImplementedException("only DROP TABLE and DROP INDEX are supported");
   }
 
+  if (stmt->concurrent) {
+    throw NotImplementedException("DROP INDEX CONCURRENTLY is not supported");
+  }
+
   std::vector<std::string> names;
   for (auto *cell = stmt->objects->head; cell != nullptr; cell = cell->next) {
     // Each object is a list of name components (schema, table); `main` is the only schema.
