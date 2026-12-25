@@ -66,6 +66,20 @@ void JoinKeyFilter::Publish(const PRLHashTable &table) {
   published_ = true;
 }
 
+auto JoinKeyFilter::FirstRows(idx_t pages) const -> std::unique_ptr<FirstRowLookup> {
+  if (!published_ || key_count_ > MaxRows(pages)) {
+    return nullptr;
+  }
+  auto lookup = std::make_unique<FirstRowLookup>();
+  lookup->index_ = index_->index_.get();
+  lookup->keys_ = {keys_.data(), index_->index_->GetKeySize(), index_->key_schema_.GetInlinedStorageSize()};
+  lookup->key_count_ = key_count_;
+  lookup->columns_ = static_cast<uint32_t>(join_keys_.size());
+  lookup->max_rows_ = MaxRows(pages);
+  lookup->FindFirstEntries();
+  return lookup;
+}
+
 auto JoinKeyFilter::FindRows(idx_t limit, std::vector<RID> *rids) const -> bool {
   if (!published_) {
     return false;

@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "bumblebee_instance.h"
@@ -80,6 +81,70 @@ TEST_F(JoinKeyFilterTest, IgnoresABuildSideThatIsTooBig) {
   filter.Publish(*BuildTable(keys));
   std::vector<RID> rids;
   EXPECT_FALSE(filter.FindRows(1000, &rids));
+}
+
+/** @brief The rows `lookup` finds, as (id, g), sorted. */
+static auto ReadAll(BumbleBeeInstance &instance, FirstRowLookup &lookup) -> std::vector<std::pair<int64_t, int64_t>> {
+  auto &heap = dynamic_cast<TableHeap &>(*instance.GetCatalog().GetTable("t")->storage_);
+  auto state = heap.BeginParallelScan(nullptr, nullptr, 0);
+  std::vector<std::pair<int64_t, int64_t>> rows;
+  idx_t begin;
+  idx_t end;
+  while (lookup.NextMorsel(begin, end)) {
+    auto scan = heap.MakeFirstRowScan(state, lookup, begin, end);
+    while (true) {
+      DataChunk chunk;
+      chunk.Initialize({LogicalTypeId::BIGINT, LogicalTypeId::BIGINT});
+      if (!scan->Next(chunk, nullptr)) {
+        break;
+      }
+      for (idx_t i = 0; i < chunk.GetSize(); i++) {
+        rows.emplace_back(chunk.GetValue(0, i).GetAs<int64_t>(), chunk.GetValue(1, i).GetAs<int64_t>());
+      }
+    }
+  }
+  std::sort(rows.begin(), rows.end());
+  return rows;
+}
+
+TEST_F(JoinKeyFilterTest, FirstRowsReadsOneLiveRowPerKey) {
+  using Rows = std::vector<std::pair<int64_t, int64_t>>;
+  constexpr idx_t PAGES = 1000;
+  JoinKeyFilter filter(instance_.GetCatalog().GetIndex("t_g", "t"), {0}, 1000);
+  EXPECT_EQ(filter.FirstRows(PAGES), nullptr) << "nothing was published yet";
+  filter.Publish(*BuildTable({7, 42, 7, std::nullopt, 5000}));
+
+  auto lookup = filter.FirstRows(PAGES);
+  ASSERT_NE(lookup, nullptr);
+  EXPECT_EQ(ReadAll(instance_, *lookup), (Rows{{7, 7}, {42, 42}}));
+  EXPECT_EQ(lookup->entries_seen_, 2U);
+
+  // The entries of a deleted and of a changed row come first now.
+  instance_.ExecuteSql("DELETE FROM t WHERE id = 7", writer_);
+  instance_.ExecuteSql("UPDATE t SET g = 8 WHERE id = 107", writer_);
+  lookup = filter.FirstRows(PAGES);
+  EXPECT_EQ(ReadAll(instance_, *lookup), (Rows{{42, 42}, {207, 7}}));
+  EXPECT_FALSE(lookup->GaveUp());
+
+  instance_.ExecuteSql("DELETE FROM t WHERE g = 7", writer_);
+  lookup = filter.FirstRows(PAGES);
+  EXPECT_EQ(ReadAll(instance_, *lookup), (Rows{{42, 42}}));
+  EXPECT_FALSE(lookup->GaveUp());
+}
+
+TEST_F(JoinKeyFilterTest, FirstRowsGivesUp) {
+  JoinKeyFilter filter(instance_.GetCatalog().GetIndex("t_g", "t"), {0}, 1000);
+  filter.Publish(*BuildTable({7, 42}));
+  EXPECT_EQ(filter.FirstRows(0), nullptr) << "more keys than the table is worth";
+
+  instance_.ExecuteSql("DELETE FROM t WHERE g = 7", writer_);
+  auto lookup = filter.FirstRows(2);  // of 8 rows; but 10 entries of the key 7 are dead
+  ASSERT_NE(lookup, nullptr);
+  ReadAll(instance_, *lookup);
+  EXPECT_TRUE(lookup->GaveUp());
+  idx_t begin;
+  idx_t end;
+  EXPECT_FALSE(lookup->NextMorsel(begin, end));
 }
 
 // With thousands of keys, a sample of them decides first whether the lookup is worth it.

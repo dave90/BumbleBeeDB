@@ -13,6 +13,7 @@
 #include "storage/table/table_heap.h"
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <mutex>  // NOLINT
 #include <numeric>
@@ -188,71 +189,48 @@ class HeapScan : public TableScan {
 };
 
 /**
- * @brief A scan over one `[begin, end)` morsel of a `ParallelScanState` restricted to a list of rows.
+ * @brief The base of the scans that pick single rows instead of reading whole pages.
  *
- * The rows are spread over many pages, a few on each, so a chunk collects them from as many as it takes.
+ * Their rows are spread over many pages, a few on each, so a chunk collects them from as many as it takes.
  * They are copied, because those pages cannot all stay latched.
  */
-class RidScan : public TableScan {
- public:
-  RidScan(std::shared_ptr<ParallelScanState> state, idx_t begin, idx_t end)
-      : state_(std::move(state)), cursor_(begin), end_(std::min<idx_t>(end, state_->rids_.size())) {
-    projection_ = state_->projection_;
+class PickedRowScan : public TableScan {
+ protected:
+  explicit PickedRowScan(std::shared_ptr<ParallelScanState> state)
+      : state_(std::move(state)), projection_(state_->projection_) {
     if (projection_.empty()) {
-      projection_.resize(state_->heap_->layout_.GetColumnCount());
+      projection_.resize(state_->heap_->GetLayout().GetColumnCount());
       std::iota(projection_.begin(), projection_.end(), 0);
     }
   }
 
-  auto Next(DataChunk &out, Vector *row_ids) -> bool override {
-    auto &heap = *state_->heap_;
+  /** @brief Start a new chunk. */
+  void Clear() {
     rows_.clear();
-    size_t offsets[STANDARD_VECTOR_SIZE];
-    int64_t rids[STANDARD_VECTOR_SIZE];
-    idx_t count = 0;
-    std::optional<ReadPageGuard> guard;
-    page_id_t page_id = INVALID_PAGE_ID;
-    for (; cursor_ < end_ && count < STANDARD_VECTOR_SIZE; cursor_++) {
-      const RID rid = state_->rids_[cursor_];
-      if (rid.GetPageId() != page_id) {
-        guard.reset();  // never hold one page while waiting for another
-        page_id = rid.GetPageId();
-        guard = heap.bpm_->ReadPage(page_id);
-      }
-      if (AppendVisible(*guard->As<TablePage>(), rid, offsets[count])) {
-        rids[count++] = rid.Get();
-      }
-    }
-    guard.reset();
-    if (count == 0) {
-      return false;
-    }
-
-    auto ptrs = FlatVector::GetData<data_ptr_t>(row_ptrs_);
-    for (idx_t i = 0; i < count; i++) {
-      ptrs[i] = reinterpret_cast<data_ptr_t>(rows_.data() + offsets[i]);
-    }
-    for (idx_t k = 0; k < projection_.size(); k++) {
-      RowOperations::FullScanColumn(heap.layout_, row_ptrs_, out.data_[k], count, projection_[k],
-                                    /*copy_strings=*/true);
-    }
-    out.SetCardinality(count);
-    if (row_ids != nullptr) {
-      std::copy_n(rids, count, FlatVector::GetData<int64_t>(*row_ids));
-    }
-    return true;
+    count_ = 0;
   }
 
- private:
-  /** @brief Copy the version of `rid` the transaction sees to the end of `rows_`, unless it has none. */
-  auto AppendVisible(const TablePage &page, RID rid, size_t &offset) -> bool {
+  /**
+   * @brief Add the version of `rid` the transaction sees to the chunk, unless it has none or `accept` refuses it.
+   *
+   * Leaves the page latched in `guard`, for the next row. The rows should come in page order.
+   */
+  template <class Accept>
+  auto Pick(RID rid, std::optional<ReadPageGuard> &guard, const Accept &accept) -> bool {
+    if (!guard.has_value() || guard->GetPageId() != rid.GetPageId()) {
+      guard.reset();  // never hold one page while waiting for another
+      guard = state_->heap_->AcquireTablePageReadLock(rid);
+    }
     auto *txn = state_->txn_;
-    const auto [meta, base, size] = page.GetRow(static_cast<uint16_t>(rid.GetSlotNum()));
+    const auto [meta, base, size] = guard->As<TablePage>()->GetRow(static_cast<uint16_t>(rid.GetSlotNum()));
     const auto append = [&](const char *row, size_t bytes) {
-      if (state_->predicate_ && !state_->predicate_(state_->heap_->layout_, reinterpret_cast<const_data_ptr_t>(row))) {
+      const auto *data = reinterpret_cast<const_data_ptr_t>(row);
+      if (!accept(data) || (state_->predicate_ && !state_->predicate_(state_->heap_->GetLayout(), data))) {
         return false;
       }
-      offset = rows_.size();
+      offsets_[count_] = rows_.size();
+      rids_[count_] = rid.Get();
+      count_++;
       rows_.insert(rows_.end(), row, row + bytes);
       return true;
     };
@@ -263,14 +241,172 @@ class RidScan : public TableScan {
     return older.has_value() && append(older->data(), older->size());
   }
 
+  /** @brief Write the chunk's rows to `out`. No page may be latched. */
+  void Emit(DataChunk &out, Vector *row_ids) {
+    auto ptrs = FlatVector::GetData<data_ptr_t>(row_ptrs_);
+    for (idx_t i = 0; i < count_; i++) {
+      ptrs[i] = reinterpret_cast<data_ptr_t>(rows_.data() + offsets_[i]);
+    }
+    for (idx_t k = 0; k < projection_.size(); k++) {
+      RowOperations::FullScanColumn(state_->heap_->GetLayout(), row_ptrs_, out.data_[k], count_, projection_[k],
+                                    /*copy_strings=*/true);
+    }
+    out.SetCardinality(count_);
+    if (row_ids != nullptr) {
+      std::copy_n(rids_, count_, FlatVector::GetData<int64_t>(*row_ids));
+    }
+  }
+
   std::shared_ptr<ParallelScanState> state_;
-  idx_t cursor_;
-  idx_t end_;
+  /** How many rows the current chunk has. */
+  idx_t count_{0};
+
+ private:
   std::vector<idx_t> projection_;
   /** The rows of the current chunk, one after the other. */
   std::vector<char> rows_;
+  size_t offsets_[STANDARD_VECTOR_SIZE];
+  int64_t rids_[STANDARD_VECTOR_SIZE];
   Vector row_ptrs_{MakePointerVector()};
 };
+
+/** @brief A scan over one `[begin, end)` morsel of a `ParallelScanState` restricted to a list of rows. */
+class RidScan : public PickedRowScan {
+ public:
+  RidScan(std::shared_ptr<ParallelScanState> state, idx_t begin, idx_t end)
+      : PickedRowScan(std::move(state)), cursor_(begin), end_(std::min<idx_t>(end, state_->rids_.size())) {}
+
+  auto Next(DataChunk &out, Vector *row_ids) -> bool override {
+    Clear();
+    std::optional<ReadPageGuard> guard;
+    for (; cursor_ < end_ && count_ < STANDARD_VECTOR_SIZE; cursor_++) {
+      Pick(state_->rids_[cursor_], guard, [](const_data_ptr_t /*row*/) { return true; });
+    }
+    guard.reset();
+    if (count_ == 0) {
+      return false;
+    }
+    Emit(out, row_ids);
+    return true;
+  }
+
+ private:
+  idx_t cursor_;
+  idx_t end_;
+};
+
+/** @brief A scan over the entries `[begin, end)` of a `FirstRowLookup`. */
+class FirstRowScan : public PickedRowScan {
+ public:
+  FirstRowScan(std::shared_ptr<ParallelScanState> state, FirstRowLookup &lookup, idx_t begin, idx_t end)
+      : PickedRowScan(std::move(state)), lookup_(lookup), cursor_(begin), end_(end) {
+    const auto &metadata = *lookup_.index_->GetMetadata();
+    for (uint32_t c = 0; c < lookup_.columns_; c++) {
+      const auto &column = metadata.GetKeySchema().GetColumn(c);
+      const auto attr = metadata.GetKeyAttrs()[c];
+      columns_.push_back(
+          {attr, state_->heap_->GetLayout().GetOffsets()[attr], column.GetOffset(), column.GetStorageSize()});
+    }
+  }
+
+  auto Next(DataChunk &out, Vector *row_ids) -> bool override {
+    Clear();
+    while (count_ == 0 && cursor_ < end_ && !lookup_.GaveUp()) {
+      const idx_t begin = cursor_;
+      cursor_ = std::min<idx_t>(begin + STANDARD_VECTOR_SIZE, end_);
+      FindRows(std::span(lookup_.first_).subspan(begin, cursor_ - begin));
+    }
+    if (count_ == 0) {
+      return false;
+    }
+    Emit(out, row_ids);
+    return true;
+  }
+
+ private:
+  struct KeyColumn {
+    idx_t row_column_;
+    size_t row_offset_;
+    size_t key_offset_;
+    size_t size_;
+  };
+
+  /** @brief Pick a row for the key of each of the entries `first`, no more than a chunk holds. */
+  void FindRows(std::span<const Index::FoundRow> first) {
+    std::vector<idx_t> open;
+    {
+      std::optional<ReadPageGuard> guard;
+      for (const auto &found : first) {
+        if (!PickIfKey(found, guard)) {
+          open.push_back(found.key_);
+        }
+      }
+    }
+    // Rare: the first entry of a key led to no row. Try more of them, from the start: entries are added meanwhile, so
+    // there is no position to go on from.
+    std::vector<Index::FoundRow> entries;
+    for (idx_t per_key = FirstRowLookup::GROWTH; !open.empty(); per_key *= FirstRowLookup::GROWTH) {
+      entries.clear();
+      if (!lookup_.FindEntries(open, per_key, &entries)) {
+        return;
+      }
+      open.clear();
+      for (size_t begin = 0, end = 0; begin < entries.size(); begin = end) {
+        const idx_t key = entries[begin].key_;
+        bool picked = false;
+        std::optional<ReadPageGuard> guard;
+        for (; end < entries.size() && entries[end].key_ == key; end++) {
+          picked = picked || PickIfKey(entries[end], guard);
+        }
+        if (!picked && end - begin == per_key) {
+          open.push_back(key);  // it may have more entries
+        }
+      }
+    }
+  }
+
+  /** @brief `Pick` the row unless it has another key by now: an UPDATE leaves the old entry in the index. */
+  auto PickIfKey(const Index::FoundRow &found, std::optional<ReadPageGuard> &guard) -> bool {
+    const auto *key = lookup_.keys_.At(found.key_);
+    return Pick(found.rid_, guard, [&](const_data_ptr_t row) {
+      return std::all_of(columns_.begin(), columns_.end(), [&](const KeyColumn &c) {
+        return RowIsValid(row, c.row_column_) && std::memcmp(row + c.row_offset_, key + c.key_offset_, c.size_) == 0;
+      });
+    });
+  }
+
+  FirstRowLookup &lookup_;
+  idx_t cursor_;
+  idx_t end_;
+  std::vector<KeyColumn> columns_;
+};
+
+auto FirstRowLookup::FindEntries(std::span<const idx_t> wanted, idx_t per_key, std::vector<Index::FoundRow> *found)
+    -> bool {
+  const idx_t limit = max_rows_ - std::min(max_rows_, entries_seen_.load());
+  const bool complete = index_->ScanFirstOfPrefixes(keys_, wanted, columns_, per_key, limit, found);
+  entries_seen_ += found->size() + static_cast<idx_t>(!complete);  // with one too many, this gives up
+  return complete;
+}
+
+void FirstRowLookup::FindFirstEntries() {
+  std::vector<idx_t> all(key_count_);
+  std::iota(all.begin(), all.end(), 0);
+  if (!FindEntries(all, /*per_key=*/1, &first_)) {
+    first_.clear();
+    return;
+  }
+  std::sort(first_.begin(), first_.end(), [](const auto &a, const auto &b) { return a.rid_.Get() < b.rid_.Get(); });
+}
+
+auto FirstRowLookup::NextMorsel(idx_t &begin, idx_t &end) -> bool {
+  if (GaveUp()) {
+    return false;
+  }
+  begin = next_.fetch_add(MORSEL_ENTRIES, std::memory_order_relaxed);
+  end = std::min(begin + MORSEL_ENTRIES, first_.size());
+  return begin < first_.size();
+}
 
 void ParallelScanState::RestrictTo(std::vector<RID> rids) {
   // In page order, each page is latched once and a table larger than the buffer pool is read forwards.
@@ -364,6 +500,11 @@ auto TableHeap::MakeMorselScan(const std::shared_ptr<ParallelScanState> &state, 
     return std::make_unique<RidScan>(state, begin, end);
   }
   return std::make_unique<HeapScan>(state, begin, end);
+}
+
+auto TableHeap::MakeFirstRowScan(const std::shared_ptr<ParallelScanState> &state, FirstRowLookup &lookup, idx_t begin,
+                                 idx_t end) -> std::unique_ptr<TableScan> {
+  return std::make_unique<FirstRowScan>(state, lookup, begin, end);
 }
 
 auto TableHeap::MakeScan(const std::vector<idx_t> &projection) -> std::unique_ptr<TableScan> {

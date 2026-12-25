@@ -22,6 +22,7 @@
 #include "catalog/schema.h"
 #include "concurrency/transaction.h"  // ScanPredicate
 #include "storage/buffer/buffer_pool_manager.h"
+#include "storage/index/index.h"
 #include "storage/page/page_guard.h"
 #include "storage/row/row_layout.h"
 #include "storage/table/rid.h"
@@ -31,7 +32,6 @@
 namespace bumblebee {
 
 class HeapScan;
-class RidScan;
 class TableHeap;
 class TransactionManager;
 class Transaction;
@@ -83,6 +83,52 @@ struct ParallelScanState {
   auto NumPages() const -> idx_t { return pages_.size(); }
 };
 
+/**
+ * @brief A parallel scan that returns, for each of some keys, one row that has it: the first one an index leads to.
+ *
+ * For readers that only ask whether there is such a row. A key can have any number of rows, all but one of which are
+ * then left alone. An index entry alone does not answer the question: the row may be deleted, changed, or not visible
+ * to the transaction. So the row is read too, and if it does not count, the next entries of the key are tried.
+ *
+ * The scan gives up when it has looked at `max_rows_` entries. The reader must then read the whole table, on top of the
+ * rows it already got.
+ */
+struct FirstRowLookup {
+  /** Index entries handed out per morsel. */
+  static constexpr idx_t MORSEL_ENTRIES = 1024;
+  /** How many times more entries of a key are tried each time none of them led to a row. */
+  static constexpr idx_t GROWTH = 16;
+
+  Index *index_{nullptr};
+  /** The keys, in the format of `index_`. They have to outlive the scan. */
+  IndexKeys keys_{};
+  idx_t key_count_{0};
+  /** How many of the first key columns are compared. */
+  uint32_t columns_{0};
+  idx_t max_rows_{0};
+
+  /** The first index entry of every key that has one, in page order. */
+  std::vector<Index::FoundRow> first_;
+  std::atomic<idx_t> next_{0};
+  std::atomic<idx_t> entries_seen_{0};
+
+  /**
+   * @brief Fill `first_`. Call once, before any `NextMorsel`.
+   *
+   * One task does it alone. The walk along the index does little but fetch pages, for which tasks would queue at the
+   * buffer pool. And it takes all entries to put the rows in page order.
+   */
+  void FindFirstEntries();
+
+  /** @brief Append the first `per_key` entries of each wanted key. @return False if there are too many: it gave up. */
+  auto FindEntries(std::span<const idx_t> wanted, idx_t per_key, std::vector<Index::FoundRow> *found) -> bool;
+
+  /** @brief Claim the next `[begin, end)` of `first_`. @return false when there are none, or the scan gave up. */
+  auto NextMorsel(idx_t &begin, idx_t &end) -> bool;
+
+  auto GaveUp() const -> bool { return entries_seen_.load(std::memory_order_relaxed) > max_rows_; }
+};
+
 /** @brief What a closed heap saves so that opening it does not have to read its pages. */
 struct HeapDirectory {
   /** Every page of the heap in link order; empty when nothing was saved. */
@@ -100,7 +146,6 @@ struct HeapDirectory {
  */
 class TableHeap : public TableStorage {
   friend class HeapScan;
-  friend class RidScan;
 
  public:
   TableHeap(BufferPoolManager *bpm, SchemaRef schema);
@@ -149,6 +194,10 @@ class TableHeap : public TableStorage {
 
   /** @brief Open a `TableScan` cursor over the `[begin, end)` morsel of a parallel scan. */
   auto MakeMorselScan(const std::shared_ptr<ParallelScanState> &state, idx_t begin, idx_t end)
+      -> std::unique_ptr<TableScan>;
+
+  /** @brief Open a cursor over the rows, as `state` sees them, for the entries `[begin, end)` of `lookup`. */
+  auto MakeFirstRowScan(const std::shared_ptr<ParallelScanState> &state, FirstRowLookup &lookup, idx_t begin, idx_t end)
       -> std::unique_ptr<TableScan>;
 
   void Append(DataChunk &chunk, Vector &out_rids) override;
