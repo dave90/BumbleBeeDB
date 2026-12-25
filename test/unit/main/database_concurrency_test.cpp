@@ -441,8 +441,8 @@ TEST(DatabaseConcurrencyTest, DurableCloseWaitsForAdmittedWriteAndFlushesIt) {
   std::filesystem::remove(path);
 }
 
-// EXISTS reads one row per key, through an index. A writer keeps replacing the rows of the keys, so the first entry of a
-// key soon leads to a deleted row, and to more of them later. Every snapshot has a row for each key.
+// EXISTS reads one row per key, through an index. A writer keeps replacing the rows of the keys, so the first entry of
+// a key soon leads to a deleted row, and to more of them later. Every snapshot has a row for each key.
 TEST(DatabaseConcurrencyTest, ExistsThroughAnIndexSeesOneSnapshot) {
   auto database = std::make_shared<DatabaseInstance>();
   auto writer = DatabaseInstance::CreateConnection(database);
