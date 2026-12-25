@@ -98,3 +98,9 @@ CREATE TABLE t (a INT);
 
 statement ok
 CREATE INDEX t_a ON t (a);
+
+statement ok
+CREATE TABLE flags (b BOOLEAN);
+
+statement ok
+CREATE INDEX flags_b ON flags (b);

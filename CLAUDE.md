@@ -255,7 +255,7 @@ Current limitations to keep in mind (several are pinned by tests in `test/e2e/sl
   BEGIN...COMMIT; the manifest swap is the commit point, one writer at a time — a concurrent writer fails
   immediately).
 - `CREATE INDEX [IF NOT EXISTS] name ON t (cols)` / `DROP INDEX`: non-unique B+trees whose key ends with the RID. Only
-  integer, DECIMAL, DATE and TIMESTAMP columns; no UNIQUE, partial or expression indexes, no DESC. Only joins read
+  integer, BOOLEAN, DECIMAL, DATE and TIMESTAMP columns; no UNIQUE, partial or expression indexes, no DESC. Only joins read
   them: `WHERE col = 5` still scans. INSERT and UPDATE add entries, nothing removes them (readers skip rows that no
   longer match, and an old snapshot may still need them), and a row whose first key column is NULL has no entry.
 - Durability is clean-shutdown only (no WAL yet). Persistent instances write `bb.db` (or `--db`).

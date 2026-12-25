@@ -44,8 +44,9 @@ static auto MakeIndex(const std::string &index_name, const std::string &table_na
 
 auto Catalog::CreateSecondaryIndex(const std::string &index_name, const std::string &table_name,
                                    const std::vector<uint32_t> &key_attrs) -> std::shared_ptr<IndexInfo> {
-  // Sorting before inserting fills the tree front to back; this many rows at a time take about 200 MB.
-  constexpr idx_t ROWS_PER_BATCH = 4 * 1024 * 1024;
+  // Sorting before inserting fills the tree front to back. The rows sorted at a time are bounded by this, not by the
+  // query's memory budget.
+  constexpr idx_t BATCH_BYTES = 192 * 1024 * 1024;
 
   std::lock_guard lk(latch_);
   auto table = GetTable(table_name);
@@ -67,6 +68,8 @@ auto Catalog::CreateSecondaryIndex(const std::string &index_name, const std::str
     chunk.Initialize(TableColumnTypes(Schema::CopySchema(&table->schema_, key_attrs)));
     Vector row_ids{LogicalType{LogicalTypeId::BIGINT}};
     SecondaryIndexEntries batch(*info, chunk_columns);
+    // Each row is held as a key and its RID, and once more while it is sorted.
+    const idx_t rows_per_batch = BATCH_BYTES / (2 * (info->index_->GetKeySize() + sizeof(RID)));
     bool more = true;
     while (more) {
       chunk.Reset();
@@ -74,7 +77,7 @@ auto Catalog::CreateSecondaryIndex(const std::string &index_name, const std::str
       if (more) {
         batch.Add(chunk, FlatVector::GetData<int64_t>(row_ids));
       }
-      if (!more || batch.Count() >= ROWS_PER_BATCH) {
+      if (!more || batch.Count() >= rows_per_batch) {
         batch.Insert();
       }
     }

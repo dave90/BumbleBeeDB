@@ -62,9 +62,9 @@ static auto BindIndexColumn(const duckdb_libpgquery::PGIndexElem &item, const Sc
       continue;
     }
     if (!IsIndexableType(column.GetType())) {
-      throw NotImplementedException(
-          fmt::format("cannot index column '{}': {} is not supported, only integers, dates, timestamps and DECIMAL",
-                      item.name, column.GetType().ToString()));
+      throw NotImplementedException(fmt::format(
+          "cannot index column '{}': {} is not supported, only integers, booleans, dates, timestamps and DECIMAL",
+          item.name, column.GetType().ToString()));
     }
     return i;
   }
