@@ -441,4 +441,42 @@ TEST(DatabaseConcurrencyTest, DurableCloseWaitsForAdmittedWriteAndFlushesIt) {
   std::filesystem::remove(path);
 }
 
+// EXISTS reads one row per key, through an index. A writer keeps replacing the rows of the keys, so the first entry of a
+// key soon leads to a deleted row, and to more of them later. Every snapshot has a row for each key.
+TEST(DatabaseConcurrencyTest, ExistsThroughAnIndexSeesOneSnapshot) {
+  auto database = std::make_shared<DatabaseInstance>();
+  auto writer = DatabaseInstance::CreateConnection(database);
+  constexpr int ROWS = 4000;
+  constexpr int KEYS = 20;
+  static_cast<void>(writer->ExecuteSqlResults("CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT);"));
+  static_cast<void>(writer->ExecuteSqlResults(ValuesSql(ROWS)));  // one row for each g = 0, 10, 20...
+  static_cast<void>(writer->ExecuteSqlResults("CREATE INDEX t_g ON t (g); CREATE TABLE few (k BIGINT);"));
+  for (int k = 0; k < KEYS; k++) {
+    static_cast<void>(writer->ExecuteSqlResults("INSERT INTO few VALUES (" + std::to_string(k * 10) + ");"));
+  }
+
+  std::atomic<bool> done{false};
+  const auto read = [&] {
+    auto connection = DatabaseInstance::CreateConnection(database);
+    int queries = 0;
+    while (!done || queries < 5) {
+      EXPECT_EQ(ScalarInt(*connection, "SELECT count(*) FROM few WHERE NOT EXISTS (SELECT * FROM t WHERE g = k);"), 0);
+      queries++;
+    }
+  };
+  auto first = std::async(std::launch::async, read);
+  auto second = std::async(std::launch::async, read);
+  for (int i = 0; i < 400; i++) {
+    const int key = i % KEYS;
+    const int old_id = i < KEYS ? key : ROWS + i - KEYS;
+    static_cast<void>(writer->ExecuteSqlResults("BEGIN; INSERT INTO t VALUES (" + std::to_string(ROWS + i) + "," +
+                                                std::to_string(key * 10) +
+                                                "); DELETE FROM t WHERE id = " + std::to_string(old_id) + "; COMMIT;"));
+  }
+  done = true;
+  first.get();
+  second.get();
+  EXPECT_EQ(ScalarInt(*writer, "SELECT count(*) FROM few WHERE k IN (SELECT g FROM t);"), KEYS);
+}
+
 }  // namespace bumblebee
