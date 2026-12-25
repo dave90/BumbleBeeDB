@@ -126,7 +126,7 @@ runs pipelines with morsel-parallel tasks → a `PhysicalResultCollector` sinks 
 - A join with a small build side looks its rows up through an index instead of scanning the probe table. The physical
   plan generator traces the join key down to heap scans (`FindSourceScan`, `join_index=` in EXPLAIN); at run time the
   finished build publishes its keys (`JoinKeyFilter`), and the scan uses the index only if the keys are under 1/32 of the
-  table's rows, and the rows they find under 1/16 of them and under 4 per page. The scan's pipeline therefore depends on
+  table's rows, and the rows they find under about 1/16 of them and 4 per page. The scan's pipeline therefore depends on
   the build's pipeline. The join still compares every row, so an index may hold stale entries. No planner estimate is
   involved.
 - Conditions every branch of an OR repeats are pulled out of it (`factor_or.cpp`). A filter's terms are tested one after

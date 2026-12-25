@@ -62,7 +62,9 @@ static void ApplyKeyFilters(const std::vector<std::shared_ptr<JoinKeyFilter>> &f
   for (const auto &filter : filters) {
     std::vector<RID> rids;
     const idx_t limit = filter->MaxRows(scan.NumPages());
-    if (filter->FindRows(found ? std::min<idx_t>(best.size(), limit) : limit, &rids)) {
+    // FindRows may return some more rows than asked for, so compare them too.
+    if (filter->FindRows(found ? std::min<idx_t>(best.size(), limit) : limit, &rids) &&
+        (!found || rids.size() < best.size())) {
       best = std::move(rids);
       found = true;
     }
