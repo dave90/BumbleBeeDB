@@ -92,6 +92,32 @@ class BPlusTreeIndex : public Index {
     return tree_->FindPrefixes(prefixes, by_prefix, limit, rids);
   }
 
+  [[nodiscard]] auto ScanFirstOfPrefixes(const IndexKeys &keys, std::span<const idx_t> wanted, uint32_t columns,
+                                         idx_t per_key, idx_t limit, std::vector<FoundRow> *found) -> bool override {
+    std::vector<std::pair<KeyType, idx_t>> sorted(wanted.size());
+    for (idx_t i = 0; i < wanted.size(); i++) {
+      sorted[i].first.SetFromKey(keys.At(wanted[i]), keys.width_);
+      sorted[i].second = wanted[i];
+    }
+    const ComparatorType by_prefix(&metadata_->GetKeySchema(), columns);
+    std::sort(sorted.begin(), sorted.end(),
+              [&](const auto &a, const auto &b) { return by_prefix(a.first, b.first) < 0; });
+    sorted.erase(std::unique(sorted.begin(), sorted.end(),
+                             [&](const auto &a, const auto &b) { return by_prefix(a.first, b.first) == 0; }),
+                 sorted.end());
+    std::vector<KeyType> prefixes(sorted.size());
+    std::transform(sorted.begin(), sorted.end(), prefixes.begin(), [](const auto &key) { return key.first; });
+
+    std::vector<RID> rids;
+    std::vector<idx_t> owners;
+    const bool complete = tree_->FindPrefixes(prefixes, by_prefix, limit, &rids, per_key, &owners);
+    found->reserve(found->size() + rids.size());
+    for (idx_t i = 0; i < rids.size(); i++) {
+      found->push_back({rids[i], sorted[owners[i]].second});
+    }
+    return complete;
+  }
+
   void ScanKeys(const IndexKeys &keys, std::span<RID> rids) override {
     std::vector<std::pair<KeyType, idx_t>> wanted(rids.size());
     for (idx_t i = 0; i < wanted.size(); i++) {

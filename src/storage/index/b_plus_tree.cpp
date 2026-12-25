@@ -144,21 +144,40 @@ void BPLUSTREE_TYPE::FindSorted(std::span<const std::pair<KeyType, idx_t>> wante
 
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::FindPrefixes(std::span<const KeyType> prefixes, const KeyComparator &by_prefix, size_t limit,
-                                  std::vector<ValueType> *result) -> bool {
+                                  std::vector<ValueType> *result, size_t per_prefix,
+                                  std::vector<idx_t> *owners) -> bool {
   size_t next = 0;
+  size_t taken = 0;  // of the entries of prefixes[next]
+  // The node above the leaf being read stays latched: it leads to the leaf of the next prefix in one step,
+  // where another descent reads a page per level. Sorted prefixes mostly stay below the same node.
+  std::optional<ReadPageGuard> parent;
+  // The child of `node` where the entries of a prefix would start. A separator equal to the prefix does not say
+  // that: the entries may begin at the end of the leaf before.
+  const auto child_of = [&](const ReadPageGuard &node, const KeyType &prefix) {
+    return BPlusTreePage::BisectLeft(*node.As<InternalPage>(), prefix, by_prefix, 1) - 1;
+  };
   while (next < prefixes.size()) {
-    // Descend to the leaf where the entries of this prefix would start. A separator equal to it does not
-    // say that: the entries may begin at the end of the leaf before.
-    ReadPageGuard guard = bpm_->ReadPage(header_page_id_);
-    const auto root = guard.As<BPlusTreeHeaderPage>()->root_page_id_;
-    if (root == INVALID_PAGE_ID) {
-      return true;
+    ReadPageGuard guard;
+    if (parent.has_value()) {
+      const auto *internal = parent->As<InternalPage>();
+      const int idx = child_of(*parent, prefixes[next]);
+      if (idx + 1 < internal->GetSize()) {
+        guard = bpm_->ReadPage(internal->ValueAt(idx));
+      } else {
+        parent.reset();  // its last child: the prefix may as well be past this node
+      }
     }
-    guard = bpm_->ReadPage(root);
-    while (!guard.As<BPlusTreePage>()->IsLeafPage()) {
-      const auto *internal = guard.As<InternalPage>();
-      const int idx = BPlusTreePage::BisectLeft(*internal, prefixes[next], by_prefix, 1) - 1;
-      guard = bpm_->ReadPage(internal->ValueAt(idx));  // the parent stays latched until the child is
+    if (!parent.has_value()) {
+      guard = bpm_->ReadPage(header_page_id_);
+      const auto root = guard.As<BPlusTreeHeaderPage>()->root_page_id_;
+      if (root == INVALID_PAGE_ID) {
+        return true;
+      }
+      guard = bpm_->ReadPage(root);
+      while (!guard.As<BPlusTreePage>()->IsLeafPage()) {
+        parent = std::move(guard);  // latched until the child is
+        guard = bpm_->ReadPage(parent->As<InternalPage>()->ValueAt(child_of(*parent, prefixes[next])));
+      }
     }
 
     int position = BPlusTreePage::BisectLeft(*guard.As<LeafPage>(), prefixes[next], by_prefix);
@@ -179,13 +198,21 @@ auto BPLUSTREE_TYPE::FindPrefixes(std::span<const KeyType> prefixes, const KeyCo
           return false;
         }
         result->push_back(leaf->ValueAt(position));
+        if (owners != nullptr) {
+          owners->push_back(next);
+        }
         position++;
+        if (++taken == per_prefix) {
+          next++;
+          taken = 0;
+        }
       } else if (order > 0) {
         next++;  // past this prefix; the next one may be on this leaf too
+        taken = 0;
       } else {
         position = BPlusTreePage::BisectLeft(*leaf, prefixes[next], by_prefix, position);
         if (position == leaf->GetSize()) {
-          break;  // on a later leaf, maybe a far one: descend again
+          break;  // on a later leaf, maybe a far one: search for it from above
         }
       }
     }

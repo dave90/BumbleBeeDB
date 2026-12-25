@@ -21,6 +21,7 @@
 #include "common/config.h"
 #include "execution/prl_hash_table.h"
 #include "storage/table/rid.h"
+#include "storage/table/table_heap.h"
 
 namespace bumblebee {
 
@@ -68,10 +69,27 @@ class JoinKeyFilter {
    */
   auto FindRows(idx_t limit, std::vector<RID> *rids) const -> bool;
 
+  /**
+   * @brief Look up one row for each key, instead of all of them. For the scan, once its pipeline runs.
+   *
+   * @param pages The number of pages of the scanned table.
+   * @return Null if the scan should do without this filter. Otherwise it lives no longer than this filter.
+   */
+  auto FirstRows(idx_t pages) const -> std::unique_ptr<FirstRowLookup>;
+
   /** @return How many rows a scan of `pages` pages should look up at most. */
   auto MaxRows(idx_t pages) const -> idx_t { return std::min(max_rows_, pages * MAX_ROWS_PER_PAGE); }
 
+  /** @return How many keys of the join are looked up. */
+  auto KeyColumns() const -> idx_t { return join_keys_.size(); }
+
   auto GetIndex() const -> const IndexInfo & { return *index_; }
+
+  /**
+   * Whether the join only asks if a key has a row, all columns of the key are looked up, and no row is dropped between
+   * the scan and the join. The scan then uses `FirstRows`.
+   */
+  bool first_row_only_{false};
 
   /** The scan that uses it. Its pipeline must wait for the build. */
   const PhysicalOperator *scan_{nullptr};

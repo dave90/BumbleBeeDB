@@ -455,6 +455,14 @@ auto PhysicalPlanGenerator::CreateHashJoin(const AbstractPlanNodeRef &plan) -> s
       std::iota(live.begin(), live.end(), idx_t{0});
     }
     auto filters = CreateKeyFilters(*right, right_keys, left_keys);
+    // A right row only marks the left rows with its key, so a second one with the same key does nothing.
+    const PhysicalOperator *source = right.get();
+    while (dynamic_cast<const PhysicalProjection *>(source) != nullptr) {
+      source = source->children_[0].get();
+    }
+    for (const auto &filter : filters) {
+      filter->first_row_only_ = filter->scan_ == source && filter->KeyColumns() == right_keys.size();
+    }
     auto semi_join =
         std::make_unique<PhysicalBuildLeftSemiJoin>(plan->output_schema_, left_keys, right_keys, hj.GetJoinType(),
                                                     std::move(live), std::move(left), std::move(right));

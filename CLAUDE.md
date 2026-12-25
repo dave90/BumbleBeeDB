@@ -129,6 +129,10 @@ runs pipelines with morsel-parallel tasks → a `PhysicalResultCollector` sinks 
   table's rows, and the rows they find under about 1/16 of them and 4 per page. The scan's pipeline therefore depends on
   the build's pipeline. The join still compares every row, so an index may hold stale entries. No planner estimate is
   involved.
+- A `build=left` join only needs one row per key. When all its keys are in the index and nothing filters the right side,
+  the scan reads the row of the first index entry of each key (`FirstRowLookup`, `(first row)` in EXPLAIN), and tries more
+  entries only if that row is deleted, changed or invisible. The row has to be read: the index knows nothing of MVCC.
+  Page reads all take the buffer pool's one latch, so fewer of them count for more than more tasks.
 - Conditions every branch of an OR repeats are pulled out of it (`factor_or.cpp`). A filter's terms are tested one after
   the other, each only on the rows still undecided (`ExpressionExecutor::SelectNarrowed`).
 - Join ordering (`src/optimizer/join_order/`) works from row counts alone. The columns of a key shared by two tables

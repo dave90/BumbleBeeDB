@@ -96,10 +96,13 @@ class BPlusTree {
    * @param prefixes Keys of which only the columns `by_prefix` compares are set, sorted ascending by it.
    * @param by_prefix Compares the first columns of a key, so it orders the tree's keys as the tree does.
    * @param limit How many values are wanted at most.
+   * @param per_prefix Take only the first entries of each prefix, this many (at least one).
+   * @param owners If given, gets the position in `prefixes` that each value was found for.
    * @return False if there are more than `limit`; `result` is then incomplete.
    */
   auto FindPrefixes(std::span<const KeyType> prefixes, const KeyComparator &by_prefix, size_t limit,
-                    std::vector<ValueType> *result) -> bool;
+                    std::vector<ValueType> *result, size_t per_prefix = SIZE_MAX,
+                    std::vector<idx_t> *owners = nullptr) -> bool;
   auto GetRootPageId() -> page_id_t;
   auto GetHeaderPageId() const -> page_id_t { return header_page_id_; }
 
