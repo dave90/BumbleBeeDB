@@ -14,13 +14,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iterator>
 #include <memory>
-#include <random>
 #include <span>
 #include <utility>
 #include <vector>
 
+#include "common/hash.h"
 #include "storage/buffer/buffer_pool_manager.h"
 #include "storage/index/b_plus_tree.h"
 #include "storage/index/generic_key.h"
@@ -112,8 +113,10 @@ class BPlusTreeIndex : public Index {
   }
 
  private:
-  /** How many prefixes `ScanPrefixes` draws to guess how many rows all of them have. */
+  /** About how many prefixes `ScanPrefixes` draws to guess how many rows all of them have. */
   static constexpr idx_t PREFIX_SAMPLE = 1024;
+  /** How many of those it looks up before the first guess. */
+  static constexpr size_t MIN_LOOKUPS = 16;
 
   static void SortUnique(std::vector<KeyType> &keys, const ComparatorType &comparator) {
     std::sort(keys.begin(), keys.end(), [&](const KeyType &a, const KeyType &b) { return comparator(a, b) < 0; });
@@ -123,29 +126,32 @@ class BPlusTreeIndex : public Index {
   }
 
   /**
-   * @brief Guess from a random sample whether more than `limit` entries have one of `prefixes`.
+   * @brief Guess from a sample whether more than `limit` entries have one of `prefixes`.
    *
    * Without it, a caller with too many rows would learn so only after sorting and reading `limit` of them.
    */
   auto SeemsToExceed(const std::vector<KeyType> &prefixes, const ComparatorType &by_prefix, idx_t limit) -> bool {
-    std::minstd_rand random;  // NOLINT: the quality of the random numbers does not matter here
+    // Sample by hash: a key is drawn with all its repetitions or not at all, so the sample counts the different ones.
+    // It also depends on the keys alone, not on the order in which a parallel build left them. A query that runs again
+    // looks up the same ones, and finds their pages in the buffer pool.
+    const double fraction = static_cast<double>(PREFIX_SAMPLE) / static_cast<double>(prefixes.size());
+    const auto max_hash = static_cast<uint64_t>(fraction * 0x1p64);
     std::vector<KeyType> sample;
-    sample.reserve(PREFIX_SAMPLE);
-    std::sample(prefixes.begin(), prefixes.end(), std::back_inserter(sample), PREFIX_SAMPLE, random);
+    std::copy_if(prefixes.begin(), prefixes.end(), std::back_inserter(sample),
+                 [&](const KeyType &key) { return HashPrefix(key) < max_hash; });
     SortUnique(sample, by_prefix);
-    const auto repeated = static_cast<double>(PREFIX_SAMPLE - sample.size());
-    if (repeated > PREFIX_SAMPLE / 4.0) {
+    const auto drawn = static_cast<double>(sample.size());
+    if (sample.size() < 2 * MIN_LOOKUPS) {
       return false;  // few different keys: looking them all up is cheap
     }
-    // How often the sample draws a key twice tells how many different ones there are (the birthday problem).
-    // Assume more repetitions than were seen, hence fewer keys: a needless full scan costs more than a needless lookup.
-    const double pairs = 0.5 * PREFIX_SAMPLE * PREFIX_SAMPLE;
-    const double different =
-        1 / (1 / static_cast<double>(prefixes.size()) + (repeated + 3 * std::sqrt(repeated)) / pairs);
+    // Assume that chance drew too many keys, hence that there are fewer: a needless full scan costs more than a
+    // needless lookup.
+    const double different = (drawn - 3 * std::sqrt(drawn)) / fraction;
 
-    // Each lookup may read a page from disk, while no other thread of the query has work. So look up every 16th prefix
+    // Each lookup may read a page from disk, while no other thread of the query has work. So look a few prefixes up
     // first, and more of them only while the guess is close to the limit.
-    for (size_t step = 16;; step /= 4) {
+    for (size_t lookups = MIN_LOOKUPS;; lookups *= 4) {
+      const size_t step = std::max<size_t>(1, sample.size() / lookups);
       std::vector<KeyType> part;
       for (size_t i = 0; i < sample.size(); i += step) {
         part.push_back(sample[i]);
@@ -160,6 +166,18 @@ class BPlusTreeIndex : public Index {
         return ratio > 1;
       }
     }
+  }
+
+  /** @brief Hash the bytes of a prefix. Those after it are zero. */
+  static auto HashPrefix(const KeyType &key) -> uint64_t {
+    uint64_t hash = 0;
+    for (size_t offset = 0; offset < KeySize; offset += sizeof(uint64_t)) {
+      uint64_t word = 0;
+      std::memcpy(&word, key.data_ + offset, std::min(sizeof(word), KeySize - offset));
+      hash = MurmurHash64(hash ^ word);
+      hash ^= hash >> 32;  // the multiplication mixes upwards only
+    }
+    return MurmurHash64(hash);
   }
 
   auto SortedEntries(const IndexKeys &keys, std::span<const idx_t> rows, std::span<const RID> rids) const

@@ -44,8 +44,8 @@ static auto MakeIndex(const std::string &index_name, const std::string &table_na
 
 auto Catalog::CreateSecondaryIndex(const std::string &index_name, const std::string &table_name,
                                    const std::vector<uint32_t> &key_attrs) -> std::shared_ptr<IndexInfo> {
-  // Sorting before inserting fills the tree front to back. The rows sorted at a time are bounded by this, not by the
-  // query's memory budget.
+  // Sorting before inserting fills the tree front to back. This bounds the keys sorted at a time; growing vectors can
+  // take twice as much for a moment. None of it is reserved against the query's memory budget.
   constexpr idx_t BATCH_BYTES = 192 * 1024 * 1024;
 
   std::lock_guard lk(latch_);
