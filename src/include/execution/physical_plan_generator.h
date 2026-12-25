@@ -14,7 +14,10 @@
 
 #include <memory>
 #include <unordered_set>
+#include <vector>
 
+#include "execution/expressions/abstract_expression.h"
+#include "execution/join/join_key_filter.h"
 #include "execution/physical_operator.h"
 #include "storage/table/table_storage.h"
 #include "execution/plans/abstract_plan.h"
@@ -53,6 +56,17 @@ class PhysicalPlanGenerator {
   auto CreateUpdate(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator>;
   auto CreateAggregation(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator>;
   auto CreateHashJoin(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator>;
+  /**
+   * @brief Let the heap scans under `probe` use an index on the join keys, once the build side is known.
+   *
+   * @param probe The operator that produces the rows a hash join probes with.
+   * @param probe_keys The join keys over its output.
+   * @param build_keys The keys of the build side, positionally matched.
+   * @return The filters the join must publish its keys to; empty if no scan has a fitting index.
+   */
+  auto CreateKeyFilters(PhysicalOperator &probe, const std::vector<AbstractExpressionRef> &probe_keys,
+                        const std::vector<AbstractExpressionRef> &build_keys)
+      -> std::vector<std::shared_ptr<JoinKeyFilter>>;
   auto CreateNestedLoopJoin(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator>;
   auto CreateSort(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator>;
   auto CreateLimit(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator>;

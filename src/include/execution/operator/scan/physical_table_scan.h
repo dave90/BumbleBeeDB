@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "concurrency/transaction.h"  // ScanPredicate
+#include "execution/join/join_key_filter.h"
 #include "execution/physical_operator.h"
 
 namespace bumblebee {
@@ -63,6 +64,11 @@ class PhysicalTableScan : public PhysicalOperator {
   std::string table_name_;
   ScanPredicate predicate_;
   std::vector<idx_t> projection_;
+  /**
+   * The keys of the hash joins these rows are going to, each with an index they can be looked up in. If
+   * one leaves few enough rows, the scan reads only those.
+   */
+  std::vector<std::shared_ptr<JoinKeyFilter>> key_filters_;
   /** When true, the scan appends each row's RID as a trailing BIGINT column (for Update/Delete). */
   bool emit_rids_;
 };

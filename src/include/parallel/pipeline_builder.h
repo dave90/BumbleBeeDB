@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -59,6 +60,16 @@ class PipelineBuilder {
   static void AddDependency(Pipeline &dependent, Pipeline &dependency) {
     dependent.dependencies_.push_back(&dependency);
     dependency.dependents_.push_back(&dependent);
+  }
+
+  /** @brief Make the pipeline that reads `source` wait for `dependency`, if it does not already. */
+  void AddDependencyOfSource(const PhysicalOperator &source, Pipeline &dependency) {
+    for (auto &pipeline : pipelines_) {
+      const auto &known = pipeline->dependencies_;
+      if (pipeline->source_ == &source && std::find(known.begin(), known.end(), &dependency) == known.end()) {
+        AddDependency(*pipeline, dependency);
+      }
+    }
   }
 
   std::vector<std::unique_ptr<Pipeline>> pipelines_;

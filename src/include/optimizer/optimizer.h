@@ -36,8 +36,8 @@ struct PlanSize {
  * Rewrites a plan tree into an equivalent, cheaper one.
  *
  * Every rule is a bottom-up tree rewrite: it recurses into the children first,
- * then tries to match at the current node. The rules are purely structural — there
- * are no indexes and no table statistics yet, so nothing here is cost-based.
+ * then tries to match at the current node. No rule looks at an index: a
+ * join decides at run time, once it knows its keys, whether to look its rows up (see `JoinKeyFilter`).
  */
 class Optimizer {
  public:

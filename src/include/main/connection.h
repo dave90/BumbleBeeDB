@@ -34,6 +34,7 @@ namespace bumblebee {
 
 class BoundStatement;
 class ClientContext;
+class CreateIndexStatement;
 class CreateStatement;
 class DropStatement;
 class ExplainStatement;
@@ -163,6 +164,8 @@ class Connection {
 
   auto HandleCreateStatement(const CreateStatement &stmt) -> QueryResult;
   auto HandleCreateExternalTable(const CreateStatement &stmt) -> QueryResult;
+  auto HandleCreateIndexStatement(const CreateIndexStatement &stmt) -> QueryResult;
+  auto DropIndexes(const DropStatement &stmt) -> QueryResult;
   auto HandleDropStatement(const DropStatement &stmt) -> QueryResult;
   auto HandleTransactionStatement(const TransactionStatement &stmt) -> QueryResult;
   auto HandleExplainStatement(const ExplainStatement &stmt) -> QueryResult;

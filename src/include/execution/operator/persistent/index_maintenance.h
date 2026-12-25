@@ -69,4 +69,13 @@ void InsertOrRevive(TransactionManager *txn_mgr, Transaction *txn, table_oid_t o
  */
 auto PrimaryKeyChanged(IndexInfo &pk, DataChunk &old_chunk, DataChunk &new_chunk) -> std::vector<bool>;
 
+/**
+ * @brief Give the rows of `chunk`, just written at `rids`, their entries in the table's secondary indexes.
+ *
+ * Call it after every write that may change an indexed column, before the transaction commits. The entries
+ * of the values a row had before stay: older snapshots still need them.
+ * @param chunk Full-width rows (all table columns).
+ */
+void InsertSecondaryEntries(Catalog &catalog, const TableInfo &table, DataChunk &chunk, Vector &rids);
+
 }  // namespace bumblebee

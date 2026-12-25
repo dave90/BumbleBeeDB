@@ -123,6 +123,12 @@ runs pipelines with morsel-parallel tasks → a `PhysicalResultCollector` sinks 
 - `IN` / `EXISTS` become SEMI/ANTI joins above the FROM clause; a SEMI join is then pushed below the joins under it, onto
   the table its key comes from. SEMI and `NOT EXISTS` joins hash the LEFT side when it is estimated 4x smaller
   (`PhysicalBuildLeftSemiJoin`, `build=left` in EXPLAIN): build, mark, emit, in three pipelines.
+- A join with a small build side looks its rows up through an index instead of scanning the probe table. The physical
+  plan generator traces the join key down to heap scans (`FindSourceScan`, `join_index=` in EXPLAIN); at run time the
+  finished build publishes its keys (`JoinKeyFilter`), and the scan uses the index only if the keys are under 1/32 of the
+  table's rows, and the rows they find under about 1/16 of them and 4 per page. The scan's pipeline therefore depends on
+  the build's pipeline. The join still compares every row, so an index may hold stale entries. No planner estimate is
+  involved.
 - Conditions every branch of an OR repeats are pulled out of it (`factor_or.cpp`). A filter's terms are tested one after
   the other, each only on the rows still undecided (`ExpressionExecutor::SelectNarrowed`).
 - Join ordering (`src/optimizer/join_order/`) works from row counts alone. The columns of a key shared by two tables
@@ -204,7 +210,7 @@ node and retries (`prefer_external` forces the out-of-core variants up front).
 
 ## SQL surface: supported & known limitations
 
-Supported: CREATE/DROP TABLE (incl. external parquet tables via `WITH (format='parquet',
+Supported: CREATE/DROP INDEX, CREATE/DROP TABLE (incl. external parquet tables via `WITH (format='parquet',
 location=...)`), INSERT/UPDATE/DELETE, SELECT with joins (inner/left/right), GROUP BY + aggregates
 (also over DISTINCT arguments: `COUNT(DISTINCT x)`),
 DISTINCT, ORDER BY (multi-key ASC/DESC), LIMIT / OFFSET, subqueries, BEGIN/COMMIT/ROLLBACK (autocommit
@@ -245,11 +251,16 @@ Current limitations to keep in mind (several are pinned by tests in `test/e2e/sl
   keeps `m + n` rows — bounded memory, never spills, no cost-based cutoff for huge n or m. An OFFSET
   without a LIMIT stays a full Sort under a streaming Limit.
 - Every HEAP table has a primary key: a visible auto `BIGINT _id` (column 0, usable unquoted) is
-  added when none is declared; a B+tree index enforces PK uniqueness; index maintenance is
-  INSERT-only. External parquet tables have NO `_id`, PK, or index, and their writes are
-  non-transactional (refused inside BEGIN...COMMIT; the manifest swap is the commit point, one
-  writer at a time — a concurrent writer fails immediately).
-- Durability is clean-shutdown only (no WAL yet). Persistent instances write `bb.db` (or `--db`).
+  added when none is declared; a B+tree index enforces PK uniqueness. External
+  parquet tables have NO `_id`, PK, or index, and their writes are non-transactional (refused inside
+  BEGIN...COMMIT; the manifest swap is the commit point, one writer at a time — a concurrent writer fails
+  immediately).
+- `CREATE INDEX [IF NOT EXISTS] name ON t (cols)` / `DROP INDEX`: non-unique B+trees whose key ends with the RID. Only
+  integer, BOOLEAN, DECIMAL, DATE and TIMESTAMP columns; no UNIQUE, partial or expression indexes, no DESC. Only joins read
+  them: `WHERE col = 5` still scans. INSERT and UPDATE add entries, nothing removes them (readers skip rows that no
+  longer match, and an old snapshot may still need them), and a row whose first key column is NULL has no entry.
+- Durability is clean-shutdown only (no WAL yet). Persistent instances write `bb.db` (or `--db`). Closing a database
+  saves it in the newest catalog format (`Database::kVersion`), which older builds refuse to open.
 - Concurrency: MVCC snapshot isolation by default, Serializable via commit-time validation; no
   lock manager. Transaction timeout is GC-driven only (`\gc` / `--txn-timeout`); nothing runs GC
   in the background.

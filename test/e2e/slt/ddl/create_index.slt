@@ -1,0 +1,106 @@
+# CREATE INDEX and DROP INDEX.
+
+statement ok
+CREATE TABLE t (a INT, b BIGINT, day DATE, price DECIMAL(10, 2), s VARCHAR, f DOUBLE);
+
+statement ok
+INSERT INTO t VALUES (1, 10, DATE '2024-01-01', CAST(1.5 AS DECIMAL(10, 2)), 'x', 0.5), (NULL, NULL, NULL, NULL, NULL, NULL);
+
+statement ok
+CREATE INDEX t_a ON t (a);
+
+statement ok
+CREATE INDEX t_many ON t USING btree (day, price, b);
+
+statement error
+CREATE INDEX t_a ON t (b);
+
+statement ok
+CREATE INDEX IF NOT EXISTS t_a ON t (b);
+
+# What an index cannot do is refused, not ignored.
+statement error
+CREATE UNIQUE INDEX t_u ON t (a);
+
+statement error
+CREATE INDEX t_x ON t (a + 1);
+
+statement error
+CREATE INDEX t_x ON t (a DESC);
+
+statement error
+CREATE INDEX t_x ON t (a NULLS FIRST);
+
+statement error
+CREATE INDEX t_x ON t (a) WHERE a > 1;
+
+statement error
+CREATE INDEX CONCURRENTLY t_x ON t (a);
+
+statement error
+CREATE INDEX t_x ON t USING hash (a);
+
+statement error
+CREATE INDEX t_x ON t (s);
+
+statement error
+CREATE INDEX t_x ON t (f);
+
+statement error
+CREATE INDEX t_x ON t (missing);
+
+statement error
+CREATE INDEX t_x ON t (a, a);
+
+statement error
+CREATE INDEX t_x ON missing (a);
+
+statement error
+CREATE INDEX _pk_x ON t (a);
+
+# Not inside a transaction, like the other DDL.
+statement ok
+BEGIN;
+
+statement error
+CREATE INDEX t_x ON t (a);
+
+statement ok
+ROLLBACK;
+
+statement error
+DROP INDEX missing;
+
+statement ok
+DROP INDEX IF EXISTS missing;
+
+statement error
+DROP INDEX _pk_t;
+
+statement ok
+DROP INDEX t_a;
+
+statement error
+DROP INDEX t_a;
+
+statement ok
+CREATE INDEX t_a ON t (a);
+
+# The indexes go with their table.
+statement ok
+DROP TABLE t;
+
+statement error
+DROP INDEX t_a;
+
+statement ok
+CREATE TABLE t (a INT);
+
+statement ok
+CREATE INDEX t_a ON t (a);
+
+statement ok
+CREATE TABLE flags (b BOOLEAN);
+
+statement ok
+CREATE INDEX flags_b ON flags (b);

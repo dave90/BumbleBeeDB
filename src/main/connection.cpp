@@ -25,6 +25,7 @@
 
 #include "binder/binder.h"
 #include "binder/bound_statement.h"
+#include "binder/statement/create_index_statement.h"
 #include "binder/statement/create_statement.h"
 #include "binder/statement/drop_statement.h"
 #include "binder/statement/insert_statement.h"
@@ -187,6 +188,8 @@ auto RawStatementType(duckdb_libpgquery::PGNode *node) -> StatementType {
   switch (node->type) {
     case duckdb_libpgquery::T_PGCreateStmt:
       return StatementType::CREATE_STATEMENT;
+    case duckdb_libpgquery::T_PGIndexStmt:
+      return StatementType::CREATE_INDEX_STATEMENT;
     case duckdb_libpgquery::T_PGDropStmt:
       return StatementType::DROP_STATEMENT;
     case duckdb_libpgquery::T_PGTransactionStmt:
@@ -451,11 +454,11 @@ void Connection::CmdDescribeTable(const std::string &table_name, ResultWriter &w
     writer.EndHeader();
     for (const auto &idx : table_indexes) {
       std::string key_cols;
-      for (const auto &col : idx->key_schema_.GetColumns()) {
+      for (const auto attr : idx->index_->GetMetadata()->GetKeyAttrs()) {
         if (!key_cols.empty()) {
           key_cols += ", ";
         }
-        key_cols += col.GetName();
+        key_cols += table_info->schema_.GetColumn(attr).GetName();
       }
       writer.BeginRow();
       writer.WriteCell(idx->name_);
@@ -661,9 +664,49 @@ auto Connection::VacuumTableInternal(const std::string &table_name) -> size_t {
   return removed;
 }
 
-auto Connection::HandleDropStatement(const DropStatement &stmt) -> QueryResult {
+auto Connection::HandleCreateIndexStatement(const CreateIndexStatement &stmt) -> QueryResult {
+  std::string message;
+  if (catalog_->FindIndex(stmt.index_) != NULL_INDEX_INFO) {
+    if (!stmt.if_not_exists_) {
+      throw Exception(fmt::format("failed to create index {}: it already exists", stmt.index_));
+    }
+    message = fmt::format("Index {} already exists", stmt.index_);
+  } else {
+    const auto info = catalog_->CreateSecondaryIndex(stmt.index_, stmt.table_, stmt.key_attrs_);
+    if (info == NULL_INDEX_INFO) {
+      throw ExecutionException(
+          fmt::format("failed to create index {}: table {} has no storage", stmt.index_, stmt.table_));
+    }
+    message = fmt::format("Index created with id = {}", info->oid_);
+  }
+  return QueryResult::Command("CREATE INDEX", message, std::nullopt, StatementType::CREATE_INDEX_STATEMENT);
+}
+
+auto Connection::DropIndexes(const DropStatement &stmt) -> QueryResult {
   size_t dropped = 0;
-  for (const auto &table : stmt.tables_) {
+  for (const auto &name : stmt.names_) {
+    const auto info = catalog_->FindIndex(name);
+    if (info == NULL_INDEX_INFO) {
+      if (!stmt.if_exists_) {
+        throw Exception(fmt::format("cannot drop index {}: it does not exist", name));
+      }
+      continue;
+    }
+    if (!info->IsSecondary()) {
+      throw Exception(fmt::format("cannot drop index {}: it is the primary key of table {}", name, info->table_name_));
+    }
+    dropped += catalog_->DropIndex(name, info->table_name_) ? 1 : 0;
+  }
+  return QueryResult::Command("DROP INDEX", fmt::format("Dropped {} index(es)", dropped), static_cast<int64_t>(dropped),
+                              StatementType::DROP_STATEMENT);
+}
+
+auto Connection::HandleDropStatement(const DropStatement &stmt) -> QueryResult {
+  if (stmt.is_index_) {
+    return DropIndexes(stmt);
+  }
+  size_t dropped = 0;
+  for (const auto &table : stmt.names_) {
     // DropTable removes the table and every index defined on it (including the auto primary-key index).
     if (catalog_->DropTable(table)) {
       dropped++;
@@ -1537,7 +1580,8 @@ auto Connection::ExecuteSqlResultsInternal(const std::string &sql, bool annotate
     auto *raw_statement = binder.statement_nodes_[statement_index];
     try {
       const auto raw_type = RawStatementType(raw_statement);
-      const bool ddl = raw_type == StatementType::CREATE_STATEMENT || raw_type == StatementType::DROP_STATEMENT;
+      const bool ddl = raw_type == StatementType::CREATE_STATEMENT ||
+                       raw_type == StatementType::CREATE_INDEX_STATEMENT || raw_type == StatementType::DROP_STATEMENT;
       if (ddl && active_txn_ != nullptr) {
         throw ProgrammingException("DDL is not supported inside an explicit transaction");
       }
@@ -1571,6 +1615,10 @@ auto Connection::ExecuteSqlResultsInternal(const std::string &sql, bool annotate
       switch (statement->type_) {
         case StatementType::CREATE_STATEMENT: {
           results.push_back(HandleCreateStatement(dynamic_cast<const CreateStatement &>(*statement)));
+          continue;
+        }
+        case StatementType::CREATE_INDEX_STATEMENT: {
+          results.push_back(HandleCreateIndexStatement(dynamic_cast<const CreateIndexStatement &>(*statement)));
           continue;
         }
         case StatementType::DROP_STATEMENT: {

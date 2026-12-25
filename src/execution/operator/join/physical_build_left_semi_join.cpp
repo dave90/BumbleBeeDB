@@ -220,6 +220,9 @@ auto PhysicalBuildLeftSemiJoin::Finalize(ClientContext & /*context*/, GlobalSink
     gs.ht_->BuildDirectoryPartitions();
   } else {
     gs.ht_->BuildDirectory();
+    for (const auto &filter : key_filters_) {
+      filter->Publish(*gs.ht_);
+    }
   }
   if (gs.finalized_.fetch_add(1, std::memory_order_acq_rel) + 1 == task_count) {
     gs.phase_ = BuildLeftGlobalSinkState::Phase::MARK;
@@ -321,6 +324,9 @@ void PhysicalBuildLeftSemiJoin::BuildPipelines(Pipeline &current, PipelineBuilde
   auto &mark = builder.CreateChildPipeline(current, *this);
   children_[1]->BuildPipelines(mark, builder);
   PipelineBuilder::AddDependency(mark, build);
+  for (const auto &filter : key_filters_) {
+    builder.AddDependencyOfSource(*filter->scan_, build);
+  }
 }
 
 }  // namespace bumblebee

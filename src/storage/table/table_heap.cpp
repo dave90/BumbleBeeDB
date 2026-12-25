@@ -12,6 +12,7 @@
 
 #include "storage/table/table_heap.h"
 
+#include <algorithm>
 #include <memory>
 #include <mutex>  // NOLINT
 #include <numeric>
@@ -186,13 +187,109 @@ class HeapScan : public TableScan {
   std::vector<std::vector<char>> recon_buffers_;
 };
 
+/**
+ * @brief A scan over one `[begin, end)` morsel of a `ParallelScanState` restricted to a list of rows.
+ *
+ * The rows are spread over many pages, a few on each, so a chunk collects them from as many as it takes.
+ * They are copied, because those pages cannot all stay latched.
+ */
+class RidScan : public TableScan {
+ public:
+  RidScan(std::shared_ptr<ParallelScanState> state, idx_t begin, idx_t end)
+      : state_(std::move(state)), cursor_(begin), end_(std::min<idx_t>(end, state_->rids_.size())) {
+    projection_ = state_->projection_;
+    if (projection_.empty()) {
+      projection_.resize(state_->heap_->layout_.GetColumnCount());
+      std::iota(projection_.begin(), projection_.end(), 0);
+    }
+  }
+
+  auto Next(DataChunk &out, Vector *row_ids) -> bool override {
+    auto &heap = *state_->heap_;
+    rows_.clear();
+    size_t offsets[STANDARD_VECTOR_SIZE];
+    int64_t rids[STANDARD_VECTOR_SIZE];
+    idx_t count = 0;
+    std::optional<ReadPageGuard> guard;
+    page_id_t page_id = INVALID_PAGE_ID;
+    for (; cursor_ < end_ && count < STANDARD_VECTOR_SIZE; cursor_++) {
+      const RID rid = state_->rids_[cursor_];
+      if (rid.GetPageId() != page_id) {
+        guard.reset();  // never hold one page while waiting for another
+        page_id = rid.GetPageId();
+        guard = heap.bpm_->ReadPage(page_id);
+      }
+      if (AppendVisible(*guard->As<TablePage>(), rid, offsets[count])) {
+        rids[count++] = rid.Get();
+      }
+    }
+    guard.reset();
+    if (count == 0) {
+      return false;
+    }
+
+    auto ptrs = FlatVector::GetData<data_ptr_t>(row_ptrs_);
+    for (idx_t i = 0; i < count; i++) {
+      ptrs[i] = reinterpret_cast<data_ptr_t>(rows_.data() + offsets[i]);
+    }
+    for (idx_t k = 0; k < projection_.size(); k++) {
+      RowOperations::FullScanColumn(heap.layout_, row_ptrs_, out.data_[k], count, projection_[k],
+                                    /*copy_strings=*/true);
+    }
+    out.SetCardinality(count);
+    if (row_ids != nullptr) {
+      std::copy_n(rids, count, FlatVector::GetData<int64_t>(*row_ids));
+    }
+    return true;
+  }
+
+ private:
+  /** @brief Copy the version of `rid` the transaction sees to the end of `rows_`, unless it has none. */
+  auto AppendVisible(const TablePage &page, RID rid, size_t &offset) -> bool {
+    auto *txn = state_->txn_;
+    const auto [meta, base, size] = page.GetRow(static_cast<uint16_t>(rid.GetSlotNum()));
+    const auto append = [&](const char *row, size_t bytes) {
+      if (state_->predicate_ && !state_->predicate_(state_->heap_->layout_, reinterpret_cast<const_data_ptr_t>(row))) {
+        return false;
+      }
+      offset = rows_.size();
+      rows_.insert(rows_.end(), row, row + bytes);
+      return true;
+    };
+    if (txn == nullptr || IsBaseVisible(txn, meta)) {
+      return !meta.is_deleted_ && append(reinterpret_cast<const char *>(base), size);
+    }
+    const auto older = ReconstructVisible(state_->txn_mgr_, txn, meta, base, size, state_->txn_mgr_->GetUndoLink(rid));
+    return older.has_value() && append(older->data(), older->size());
+  }
+
+  std::shared_ptr<ParallelScanState> state_;
+  idx_t cursor_;
+  idx_t end_;
+  std::vector<idx_t> projection_;
+  /** The rows of the current chunk, one after the other. */
+  std::vector<char> rows_;
+  Vector row_ptrs_{MakePointerVector()};
+};
+
+void ParallelScanState::RestrictTo(std::vector<RID> rids) {
+  // In page order, each page is latched once and a table larger than the buffer pool is read forwards.
+  std::sort(rids.begin(), rids.end(), [](const RID &a, const RID &b) { return a.Get() < b.Get(); });
+  rids.erase(std::unique(rids.begin(), rids.end()), rids.end());
+  rids_ = std::move(rids);
+  by_rid_ = true;
+}
+
 auto ParallelScanState::NextMorsel(idx_t &begin, idx_t &end) -> bool {
-  const idx_t start = next_page_idx_.fetch_add(morsel_pages_, std::memory_order_relaxed);
-  if (start >= pages_.size()) {
+  constexpr idx_t RIDS_PER_PAGE = 64;  // a row read alone costs more than one of a whole page
+  const idx_t size = by_rid_ ? rids_.size() : pages_.size();
+  const idx_t step = by_rid_ ? morsel_pages_ * RIDS_PER_PAGE : morsel_pages_;
+  const idx_t start = next_page_idx_.fetch_add(step, std::memory_order_relaxed);
+  if (start >= size) {
     return false;
   }
   begin = start;
-  end = std::min<idx_t>(start + morsel_pages_, pages_.size());
+  end = std::min<idx_t>(start + step, size);
   return true;
 }
 
@@ -263,6 +360,9 @@ auto TableHeap::BeginParallelScan(TransactionManager *txn_mgr, Transaction *txn,
 
 auto TableHeap::MakeMorselScan(const std::shared_ptr<ParallelScanState> &state, idx_t begin, idx_t end)
     -> std::unique_ptr<TableScan> {
+  if (state->by_rid_) {
+    return std::make_unique<RidScan>(state, begin, end);
+  }
   return std::make_unique<HeapScan>(state, begin, end);
 }
 
