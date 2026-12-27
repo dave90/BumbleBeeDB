@@ -13,11 +13,15 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iterator>
 #include <memory>
 #include <span>
 #include <utility>
 #include <vector>
 
+#include "common/hash.h"
 #include "storage/buffer/buffer_pool_manager.h"
 #include "storage/index/b_plus_tree.h"
 #include "storage/index/generic_key.h"
@@ -64,13 +68,28 @@ class BPlusTreeIndex : public Index {
 
   [[nodiscard]] auto InsertEntries(const IndexKeys &keys, std::span<const idx_t> rows, std::span<const RID> rids)
       -> bool override {
-    std::vector<std::pair<KeyType, RID>> entries(rows.size());
-    for (idx_t i = 0; i < entries.size(); i++) {
-      entries[i].first.SetFromKey(keys.At(rows[i]), keys.width_);
-      entries[i].second = rids[i];
+    return tree_->InsertSorted(SortedEntries(keys, rows, rids));
+  }
+
+  void InsertMissingEntries(const IndexKeys &keys, std::span<const idx_t> rows, std::span<const RID> rids) override {
+    tree_->InsertSorted(SortedEntries(keys, rows, rids), /*skip_existing=*/true);
+  }
+
+  [[nodiscard]] auto ScanPrefixes(const IndexKeys &keys, idx_t count, uint32_t columns, idx_t limit,
+                                  std::vector<RID> *rids) -> bool override {
+    std::vector<KeyType> prefixes(count);
+    for (idx_t i = 0; i < count; i++) {
+      prefixes[i].SetFromKey(keys.At(i), keys.width_);
     }
-    SortByKey(entries);
-    return tree_->InsertSorted(entries);
+    const ComparatorType by_prefix(&metadata_->GetKeySchema(), columns);
+    if (count > PREFIX_SAMPLE * 4) {
+      if (SeemsToExceed(prefixes, by_prefix, limit)) {
+        return false;
+      }
+      limit += limit / 4;  // the guess is a bit off at times: do not throw a lookup away when it is almost done
+    }
+    SortUnique(prefixes, by_prefix);
+    return tree_->FindPrefixes(prefixes, by_prefix, limit, rids);
   }
 
   void ScanKeys(const IndexKeys &keys, std::span<RID> rids) override {
@@ -97,6 +116,84 @@ class BPlusTreeIndex : public Index {
   }
 
  private:
+  /** About how many prefixes `ScanPrefixes` draws to guess how many rows all of them have. */
+  static constexpr idx_t PREFIX_SAMPLE = 1024;
+  /** How many of those it looks up before the first guess. */
+  static constexpr size_t MIN_LOOKUPS = 16;
+
+  static void SortUnique(std::vector<KeyType> &keys, const ComparatorType &comparator) {
+    std::sort(keys.begin(), keys.end(), [&](const KeyType &a, const KeyType &b) { return comparator(a, b) < 0; });
+    keys.erase(std::unique(keys.begin(), keys.end(),
+                           [&](const KeyType &a, const KeyType &b) { return comparator(a, b) == 0; }),
+               keys.end());
+  }
+
+  /**
+   * @brief Guess from a sample whether more than `limit` entries have one of `prefixes`.
+   *
+   * Without it, a caller with too many rows would learn so only after sorting and reading `limit` of them.
+   */
+  auto SeemsToExceed(const std::vector<KeyType> &prefixes, const ComparatorType &by_prefix, idx_t limit) -> bool {
+    // Sample by hash: a key is drawn with all its repetitions or not at all, so the sample counts the different ones.
+    // It also depends on the keys alone, not on the order in which a parallel build left them. A query that runs again
+    // looks up the same ones, and finds their pages in the buffer pool.
+    const double fraction = static_cast<double>(PREFIX_SAMPLE) / static_cast<double>(prefixes.size());
+    const auto max_hash = static_cast<uint64_t>(fraction * 0x1p64);
+    std::vector<KeyType> sample;
+    std::copy_if(prefixes.begin(), prefixes.end(), std::back_inserter(sample),
+                 [&](const KeyType &key) { return HashPrefix(key) < max_hash; });
+    SortUnique(sample, by_prefix);
+    const auto drawn = static_cast<double>(sample.size());
+    if (sample.size() < 2 * MIN_LOOKUPS) {
+      return false;  // few different keys: looking them all up is cheap
+    }
+    // Assume that chance drew too many keys, hence that there are fewer: a needless full scan costs more than a
+    // needless lookup.
+    const double different = (drawn - 3 * std::sqrt(drawn)) / fraction;
+
+    // Each lookup may read a page from disk, while no other thread of the query has work. So look a few prefixes up
+    // first, and more of them only while the guess is close to the limit.
+    for (size_t lookups = MIN_LOOKUPS;; lookups *= 4) {
+      const size_t step = std::max<size_t>(1, sample.size() / lookups);
+      std::vector<KeyType> part;
+      for (size_t i = 0; i < sample.size(); i += step) {
+        part.push_back(sample[i]);
+      }
+      std::vector<RID> found;
+      if (!tree_->FindPrefixes(part, by_prefix, limit, &found)) {
+        return true;
+      }
+      const double ratio = static_cast<double>(found.size()) * different / static_cast<double>(part.size()) /
+                           static_cast<double>(std::max<idx_t>(limit, 1));
+      if (step == 1 || ratio > 1.5 || ratio < 1 / 1.5) {
+        return ratio > 1;
+      }
+    }
+  }
+
+  /** @brief Hash the bytes of a prefix. Those after it are zero. */
+  static auto HashPrefix(const KeyType &key) -> uint64_t {
+    uint64_t hash = 0;
+    for (size_t offset = 0; offset < KeySize; offset += sizeof(uint64_t)) {
+      uint64_t word = 0;
+      std::memcpy(&word, key.data_ + offset, std::min(sizeof(word), KeySize - offset));
+      hash = MurmurHash64(hash ^ word);
+      hash ^= hash >> 32;  // the multiplication mixes upwards only
+    }
+    return MurmurHash64(hash);
+  }
+
+  auto SortedEntries(const IndexKeys &keys, std::span<const idx_t> rows, std::span<const RID> rids) const
+      -> std::vector<std::pair<KeyType, RID>> {
+    std::vector<std::pair<KeyType, RID>> entries(rows.size());
+    for (idx_t i = 0; i < entries.size(); i++) {
+      entries[i].first.SetFromKey(keys.At(rows[i]), keys.width_);
+      entries[i].second = rids[i];
+    }
+    SortByKey(entries);
+    return entries;
+  }
+
   /** @brief Order by key. Keys mostly arrive ascending (every generated `_id` does), so check that first. */
   template <class T>
   void SortByKey(std::vector<std::pair<KeyType, T>> &entries) const {

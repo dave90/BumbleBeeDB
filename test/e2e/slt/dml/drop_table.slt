@@ -81,7 +81,7 @@ SELECT id, v FROM p;
 ----
 1 999
 
-# Only DROP TABLE is supported — DROP INDEX / VIEW / etc. are rejected.
+# There is no such index (see ddl/create_index.slt); DROP VIEW and the like are rejected.
 statement error
 DROP INDEX some_index;
 

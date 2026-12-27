@@ -12,9 +12,11 @@
 
 #include "execution/physical_plan_generator.h"
 
+#include <algorithm>
 #include <memory>
 #include <numeric>
 #include <utility>
+#include <vector>
 
 #include "catalog/catalog.h"
 #include "catalog/column.h"
@@ -299,6 +301,128 @@ static void CoerceJoinKeys(std::vector<AbstractExpressionRef> &left_keys,
   }
 }
 
+/**
+ * @brief The heap scan that `op`'s output column `column` is read from, and that column's index in it.
+ *
+ * Only looks through operators where leaving out scan rows with some value of the column does no more than
+ * leave out the output rows with that value. That holds for a GROUP BY key, but not below a LIMIT, or on
+ * the padded side of a LEFT join.
+ */
+static auto FindSourceScan(PhysicalOperator *op, idx_t column) -> std::pair<PhysicalTableScan *, idx_t> {
+  constexpr std::pair<PhysicalTableScan *, idx_t> NONE{nullptr, 0};
+  const auto through = [&](const std::vector<AbstractExpressionRef> &expressions) {
+    const auto *ref =
+        column < expressions.size() ? dynamic_cast<const ColumnValueExpression *>(expressions[column].get()) : nullptr;
+    return ref != nullptr && ref->GetTupleIdx() == 0 ? FindSourceScan(op->children_[0].get(), ref->GetColIdx()) : NONE;
+  };
+  const auto through_join = [&](JoinType type, idx_t left_columns) {
+    if (column < left_columns) {
+      return FindSourceScan(op->children_[0].get(), column);
+    }
+    return type == JoinType::INNER ? FindSourceScan(op->children_[1].get(), column - left_columns) : NONE;
+  };
+
+  if (auto *scan = dynamic_cast<PhysicalTableScan *>(op); scan != nullptr) {
+    return {scan, column};
+  }
+  if (dynamic_cast<PhysicalFilter *>(op) != nullptr || dynamic_cast<PhysicalBuildLeftSemiJoin *>(op) != nullptr) {
+    return FindSourceScan(op->children_[0].get(), column);
+  }
+  if (const auto *projection = dynamic_cast<PhysicalProjection *>(op); projection != nullptr) {
+    return through(projection->expressions_);
+  }
+  if (const auto *aggregate = dynamic_cast<PhysicalHashAggregate *>(op); aggregate != nullptr) {
+    return through(aggregate->group_bys_);
+  }
+  if (const auto *join = dynamic_cast<PhysicalHashJoin *>(op); join != nullptr) {
+    return through_join(join->join_type_, join->left_column_count_);
+  }
+  if (const auto *join = dynamic_cast<PhysicalGraceHashJoin *>(op); join != nullptr) {
+    return through_join(join->join_type_, join->left_column_count_);
+  }
+  return NONE;
+}
+
+/** @return True if equal values of `type` are equal bytes, so that an index finds what a join would match. */
+static auto IsIndexLookupType(const LogicalType &type) -> bool {
+  switch (type.GetPhysicalType()) {
+    case PhysicalType::TINYINT:
+    case PhysicalType::SMALLINT:
+    case PhysicalType::INTEGER:
+    case PhysicalType::BIGINT:
+    case PhysicalType::UTINYINT:
+    case PhysicalType::USMALLINT:
+    case PhysicalType::UINTEGER:
+    case PhysicalType::UBIGINT:
+      return true;
+    default:
+      return false;
+  }
+}
+
+auto PhysicalPlanGenerator::CreateKeyFilters(PhysicalOperator &probe,
+                                             const std::vector<AbstractExpressionRef> &probe_keys,
+                                             const std::vector<AbstractExpressionRef> &build_keys)
+    -> std::vector<std::shared_ptr<JoinKeyFilter>> {
+  // For each scan the probe keys come from: which of its columns are join keys.
+  std::vector<std::pair<PhysicalTableScan *, std::vector<std::pair<uint32_t, idx_t>>>> sources;
+  for (idx_t k = 0; k < probe_keys.size(); k++) {
+    const auto *key = dynamic_cast<const ColumnValueExpression *>(probe_keys[k].get());
+    if (key == nullptr) {
+      continue;
+    }
+    const auto [scan, column] = FindSourceScan(&probe, key->GetColIdx());
+    if (scan == nullptr) {
+      continue;
+    }
+    const auto &type = scan->output_schema_->GetColumn(column).GetType();
+    if (!IsIndexLookupType(type) || type != build_keys[k]->GetReturnType().GetType()) {
+      continue;
+    }
+    auto source = std::find_if(sources.begin(), sources.end(), [&](const auto &s) { return s.first == scan; });
+    if (source == sources.end()) {
+      source = sources.insert(sources.end(), {scan, {}});
+    }
+    source->second.emplace_back(static_cast<uint32_t>(column), k);
+  }
+
+  std::vector<std::shared_ptr<JoinKeyFilter>> filters;
+  for (auto &[scan, columns] : sources) {
+    const auto table = context_.catalog_.GetTable(scan->table_oid_);
+    if (table == NULL_TABLE_INFO || table->storage_ == nullptr) {
+      continue;
+    }
+    // The index with the most leading columns among the join keys; the oldest one of several.
+    std::shared_ptr<IndexInfo> best;
+    std::vector<idx_t> best_keys;
+    for (auto &index : context_.catalog_.GetTableIndexes(table->name_)) {
+      std::vector<idx_t> keys;
+      for (const auto attr : index->index_->GetMetadata()->GetKeyAttrs()) {
+        const auto column =
+            std::find_if(columns.begin(), columns.end(), [&](const auto &c) { return c.first == attr; });
+        if (column == columns.end()) {
+          break;
+        }
+        keys.push_back(column->second);
+      }
+      if (keys.size() > best_keys.size() ||
+          (!keys.empty() && keys.size() == best_keys.size() && index->oid_ < best->oid_)) {
+        best = std::move(index);
+        best_keys = std::move(keys);
+      }
+    }
+    if (best == nullptr) {
+      continue;
+    }
+    auto filter =
+        std::make_shared<JoinKeyFilter>(std::move(best), std::move(best_keys), table->storage_->EstimatedRowCount());
+    filter->scan_ = scan;
+    scan->key_filters_.push_back(filter);
+    filters.push_back(std::move(filter));
+  }
+  return filters;
+}
+
 auto PhysicalPlanGenerator::CreateHashJoin(const AbstractPlanNodeRef &plan) -> std::unique_ptr<PhysicalOperator> {
   const auto &hj = dynamic_cast<const HashJoinPlanNode &>(*plan);
   auto left = CreatePlan(hj.GetLeftPlan());    // child 0 = left input
@@ -330,8 +454,12 @@ auto PhysicalPlanGenerator::CreateHashJoin(const AbstractPlanNodeRef &plan) -> s
       live.resize(left_cols);
       std::iota(live.begin(), live.end(), idx_t{0});
     }
-    op = std::make_unique<PhysicalBuildLeftSemiJoin>(plan->output_schema_, left_keys, right_keys, hj.GetJoinType(),
-                                                     std::move(live), std::move(left), std::move(right));
+    auto filters = CreateKeyFilters(*right, right_keys, left_keys);
+    auto semi_join =
+        std::make_unique<PhysicalBuildLeftSemiJoin>(plan->output_schema_, left_keys, right_keys, hj.GetJoinType(),
+                                                    std::move(live), std::move(left), std::move(right));
+    semi_join->key_filters_ = std::move(filters);
+    op = std::move(semi_join);
   } else {
     auto hash_join = std::make_unique<PhysicalHashJoin>(plan->output_schema_, left_keys, right_keys, hj.GetJoinType(),
                                                         left_cols, std::move(left), std::move(right));
@@ -340,6 +468,11 @@ auto PhysicalPlanGenerator::CreateHashJoin(const AbstractPlanNodeRef &plan) -> s
       hash_join->SetLiveBuildColumns(hj.build_live_columns_);
     }
     hash_join->residual_ = hj.residual_;
+    // LEFT and ANTI joins emit the probe rows that match nothing, so those need all of them.
+    if (hj.GetJoinType() == JoinType::INNER || hj.GetJoinType() == JoinType::SEMI) {
+      hash_join->key_filters_ = CreateKeyFilters(*hash_join->children_[hash_join->ProbeChildIdx()],
+                                                 hash_join->ProbeKeys(), hash_join->BuildKeys());
+    }
     op = std::move(hash_join);
   }
   op->logical_source_ = plan.get();  // so a build overflow can name this node for the retry

@@ -77,11 +77,13 @@ inline auto CompareScalar(const_data_ptr_t a, const_data_ptr_t b, size_t offset)
 template <size_t KeySize>
 class GenericComparator {
  public:
-  explicit GenericComparator(const Schema *key_schema) : key_schema_(key_schema) {}
+  explicit GenericComparator(const Schema *key_schema) : GenericComparator(key_schema, key_schema->GetColumnCount()) {}
+  /** @brief Compare the first `columns` key columns only. */
+  GenericComparator(const Schema *key_schema, uint32_t columns) : key_schema_(key_schema), columns_(columns) {}
   GenericComparator(const GenericComparator &other) = default;
 
   auto operator()(const GenericKey<KeySize> &lhs, const GenericKey<KeySize> &rhs) const -> int {
-    for (uint32_t i = 0; i < key_schema_->GetColumnCount(); i++) {
+    for (uint32_t i = 0; i < columns_; i++) {
       const auto &col = key_schema_->GetColumn(i);
       auto off = col.GetOffset();
       int cmp = 0;
@@ -128,6 +130,7 @@ class GenericComparator {
 
  private:
   const Schema *key_schema_;
+  uint32_t columns_;
 };
 
 }  // namespace bumblebee

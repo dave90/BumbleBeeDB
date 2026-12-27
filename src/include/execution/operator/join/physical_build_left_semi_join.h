@@ -18,6 +18,7 @@
 
 #include "binder/table_ref/bound_join_ref.h"
 #include "execution/expressions/abstract_expression.h"
+#include "execution/join/join_key_filter.h"
 #include "execution/physical_operator.h"
 
 namespace bumblebee {
@@ -85,6 +86,8 @@ class PhysicalBuildLeftSemiJoin : public PhysicalOperator {
   std::vector<idx_t> live_columns_;
   /** The left columns that are not. */
   std::vector<idx_t> dead_columns_;
+  /** Filters made of this join's build keys, for scans that feed its right side (see JoinKeyFilter). */
+  std::vector<std::shared_ptr<JoinKeyFilter>> key_filters_;
 };
 
 }  // namespace bumblebee

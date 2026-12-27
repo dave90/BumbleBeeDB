@@ -31,6 +31,7 @@
 namespace bumblebee {
 
 class HeapScan;
+class RidScan;
 class TableHeap;
 class TransactionManager;
 class Transaction;
@@ -64,8 +65,19 @@ struct ParallelScanState {
   std::atomic<idx_t> next_page_idx_{0};
   /** Heap pages handed out per morsel (>= 1). Seeded from `ClientConfig::morsel_pages_` at scan open. */
   idx_t morsel_pages_{MORSEL_PAGES};
+  /** When `by_rid_`: the rows to read, sorted. Morsels are then ranges of this list, not of `pages_`. */
+  std::vector<RID> rids_;
+  bool by_rid_{false};
 
-  /** @brief Claim the next `[begin, end)` page-index morsel. @return false when the cursor is exhausted. */
+  /**
+   * @brief Read only the rows `rids` names (in any order, repeats allowed) instead of every page.
+   *
+   * Must be called before the first `NextMorsel`. The rows still go through visibility and the predicate,
+   * so a RID may be stale. It may not be of a row the scanning statement itself added.
+   */
+  void RestrictTo(std::vector<RID> rids);
+
+  /** @brief Claim the next `[begin, end)` morsel. @return false when the cursor is exhausted. */
   auto NextMorsel(idx_t &begin, idx_t &end) -> bool;
 
   auto NumPages() const -> idx_t { return pages_.size(); }
@@ -88,6 +100,7 @@ struct HeapDirectory {
  */
 class TableHeap : public TableStorage {
   friend class HeapScan;
+  friend class RidScan;
 
  public:
   TableHeap(BufferPoolManager *bpm, SchemaRef schema);
@@ -134,7 +147,7 @@ class TableHeap : public TableStorage {
   auto BeginParallelScan(TransactionManager *txn_mgr, Transaction *txn, table_oid_t oid, ScanPredicate predicate = {},
                          const std::vector<idx_t> &projection = {}) -> std::shared_ptr<ParallelScanState>;
 
-  /** @brief Open a `TableScan` cursor over the `[begin, end)` page-index morsel of a parallel scan. */
+  /** @brief Open a `TableScan` cursor over the `[begin, end)` morsel of a parallel scan. */
   auto MakeMorselScan(const std::shared_ptr<ParallelScanState> &state, idx_t begin, idx_t end)
       -> std::unique_ptr<TableScan>;
 

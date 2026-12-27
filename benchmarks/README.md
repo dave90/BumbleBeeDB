@@ -114,12 +114,14 @@ the marker. **No test carries one today**: every ported TPC-H and ClickBench que
 ## Results (2026-12-23, Release, best of runs)
 
 Apple M4 (10 cores, 16 GB), DuckDB v1.4.1 and SQLite 3.45.3, each run in the same sitting as BumbleBeeDB. Ratio =
-BumbleBeeDB ÷ the other engine: below 1 is faster. DML was measured again on 2026-12-24, after #72.
+BumbleBeeDB ÷ the other engine: below 1 is faster. DML was measured again on 2026-12-24, after #72, and TPC-H on
+stored tables on 2026-12-25, after #59.
 
 | Benchmark | Compared with | Geometric mean | Total time | Faster in | Previous run (2026-12-22) |
 |---|---|---:|---:|---:|---:|
 | ClickBench, 42 queries | DuckDB | **1.25x** | 39.8 s vs 31.7 s | 10 | 1.27x |
 | TPC-H, 21 queries | DuckDB | **1.57x** | 5.0 s vs 3.1 s | 0 | 1.87x (18 queries) |
+| TPC-H on stored tables, 21 queries | SQLite | **0.40x** | 3.5 s vs 15.9 s | 15 | 0.65x (before the index lookups) |
 | DML, 12 tests | SQLite | **0.62x** | 0.11 s vs 0.31 s | 10 | 1.91x |
 
 Every result matches DuckDB's except ClickBench q03, a known overflow in `AVG(UserID)`.
@@ -237,56 +239,60 @@ both engines from the same files:
 **Data:** TPC-H at **scale factor 1** (8.7M rows, 6,001,215 in `lineitem`), loaded into each engine's own
 tables, and the same rows as parquet (345 MB).
 
-These numbers come from a different machine than the ones above: a 4-core Linux cloud VM (Xeon 2.1 GHz, 16 GB),
-SQLite 3.45.1, all measured in the same sitting on 2026-12-24. Compare them with each other only. Best of 3 runs per
-query, all of them returning SQLite's rows.
-
-Both engines have a 2 GB page cache, which holds all the tables.
+Measured on 2026-12-25 on the same Mac as the benchmarks above, on battery, all in the same sitting. Best of the runs
+per query (9 of BumbleBeeDB, 6 of SQLite, 3 on parquet), all of them returning SQLite's rows. Both engines have a 2 GB
+page cache.
 
 | | BumbleBeeDB stored | SQLite stored | BumbleBeeDB parquet |
 |---|---:|---:|---:|
-| Total, 21 queries | 10.1 s | 48.4 s | 2.5 s |
-| BumbleBeeDB stored ÷ the other (geometric mean) | | **0.49x** | **3.88x** |
+| Total, 21 queries | 3.5 s | 15.9 s | 0.9 s |
+| BumbleBeeDB stored ÷ the other (geometric mean) | | **0.40x** | **2.98x** |
 
-* **The previous sitting** (2026-12-23) gave 0.70x SQLite, 11.4 s vs 39.0 s. It ran on a faster VM (Xeon 2.3 GHz):
-  SQLite and the parquet queries take about a quarter longer now, so compare the ratios and not the times.
+* **Faster than SQLite on 15 of 21 queries, and at most 2x slower on the others**: q02, q04, q05, q07, q22 and mq07. q22
+  is the closest to 2x: it took between 1.87x and 2.0x in the last two sittings.
+* **A join with few rows on one side now looks up its matches in an index** instead of reading the whole table. The
+  version before that change, measured in the same sitting, takes 5.0 s and has a mean of 0.65x: q17 went from 0.366 s to
+  0.020 s, q19 from 0.313 s to 0.017 s and q02 from 0.058 s to 0.015 s. q05 and q07 are about 5% slower than before.
+* **Both engines have the same indexes**: the primary keys, `l_partkey` and `o_custkey`. Until now only SQLite had the
+  last two, because BumbleBeeDB had no `CREATE INDEX`.
 * **Stored vs parquet** is the cost of our row storage: same engine, same queries, same rows.
-* **The cache has to hold the tables.** With BumbleBeeDB's default of 512 MB, the same queries take 21.2 s in total,
-  0.78x SQLite with the same cache (geometric mean).
-* **Opening** the stored database takes 0.008 s (SQLite: 0.005 s). It is the `open` row, which the other rows and the
+* **The cache matters.** With BumbleBeeDB's default of 512 MB, the same queries take 9.6 s in total, 0.72x SQLite with
+  the same cache (geometric mean), and SQLite is faster on 11 of them. The database takes 2.3 GB on disk (SQLite's: 1.3
+  GB), so a 2 GB cache does not hold all of it either.
+* **Opening** the stored database takes 0.007 s (SQLite: 0.008 s). It is the `open` row, which the other rows and the
   averages leave out.
-* **Loading** takes 6.0 s, against 22.1 s for SQLite. Each uses its own default cache here, and BumbleBeeDB reads parquet
-  while SQLite reads CSV, so this is a rough comparison.
+* **Loading**, with the indexes, takes 17 s, against 24 s for SQLite. Each uses its own default cache here, and
+  BumbleBeeDB reads parquet while SQLite reads CSV, so this is a rough comparison.
 
 <details>
 <summary>Show the time of each query</summary>
 
 | Query | BumbleBeeDB stored (s) | SQLite stored (s) | vs SQLite | BumbleBeeDB parquet (s) | stored vs parquet |
 |---|---:|---:|---:|---:|---:|
-| open | 0.008 | 0.005 | 1.68x | 0.005 | 1.55x |
-| q01 | 0.691 | 5.129 | 0.13x | 0.187 | 3.70x |
-| q02 | 0.092 | 0.028 | 3.26x | 0.028 | 3.33x |
-| q03 | 0.423 | 1.431 | 0.30x | 0.107 | 3.93x |
-| q04 | 0.477 | 0.324 | 1.48x | 0.079 | 6.07x |
-| q05 | 0.635 | 0.854 | 0.74x | 0.140 | 4.54x |
-| q06 | 0.269 | 0.799 | 0.34x | 0.063 | 4.30x |
-| q07 | 0.602 | 0.868 | 0.69x | 0.125 | 4.82x |
-| q08 | 0.552 | 23.973 | 0.02x | 0.148 | 3.72x |
-| q09 | 1.587 | 2.053 | 0.77x | 0.318 | 4.99x |
-| q10 | 0.655 | 3.134 | 0.21x | 0.186 | 3.51x |
-| q11 | 0.151 | 0.424 | 0.36x | 0.035 | 4.27x |
-| q12 | 0.389 | 1.357 | 0.29x | 0.085 | 4.56x |
-| q13 | 0.273 | 2.697 | 0.10x | 0.284 | 0.96x |
-| q14 | 0.233 | 0.813 | 0.29x | 0.067 | 3.50x |
-| q15 | 0.563 | 2.057 | 0.27x | 0.124 | 4.55x |
-| q16 | 0.118 | 0.154 | 0.77x | 0.054 | 2.17x |
-| q17 | 0.543 | 0.092 | 5.91x | 0.107 | 5.09x |
-| q18 | 0.554 | 0.739 | 0.75x | 0.139 | 3.99x |
-| q19 | 0.554 | 0.701 | 0.79x | 0.104 | 5.31x |
-| q22 | 0.093 | 0.080 | 1.16x | 0.026 | 3.54x |
-| mq07 | 0.667 | 0.734 | 0.91x | 0.125 | 5.34x |
-| **Total, 21 queries** | 10.123 | 48.440 | 0.21x | 2.531 | 4.00x |
-| **Geometric mean** | | | 0.49x | | 3.88x |
+| open | 0.007 | 0.008 | 0.97x | 0.006 | 1.15x |
+| q01 | 0.372 | 2.307 | 0.16x | 0.071 | 5.25x |
+| q02 | 0.015 | 0.009 | 1.74x | 0.013 | 1.15x |
+| q03 | 0.223 | 0.403 | 0.55x | 0.044 | 5.12x |
+| q04 | 0.188 | 0.150 | 1.25x | 0.038 | 4.90x |
+| q05 | 0.298 | 0.237 | 1.26x | 0.054 | 5.51x |
+| q06 | 0.196 | 0.371 | 0.53x | 0.031 | 6.25x |
+| q07 | 0.285 | 0.254 | 1.12x | 0.051 | 5.55x |
+| q08 | 0.111 | 6.455 | 0.02x | 0.059 | 1.89x |
+| q09 | 0.236 | 0.655 | 0.36x | 0.073 | 3.26x |
+| q10 | 0.156 | 1.004 | 0.15x | 0.067 | 2.34x |
+| q11 | 0.074 | 0.193 | 0.39x | 0.018 | 4.21x |
+| q12 | 0.191 | 0.701 | 0.27x | 0.043 | 4.40x |
+| q13 | 0.056 | 1.008 | 0.06x | 0.040 | 1.39x |
+| q14 | 0.178 | 0.355 | 0.50x | 0.033 | 5.35x |
+| q15 | 0.336 | 0.714 | 0.47x | 0.062 | 5.45x |
+| q16 | 0.060 | 0.079 | 0.76x | 0.025 | 2.42x |
+| q17 | 0.020 | 0.036 | 0.56x | 0.047 | 0.43x |
+| q18 | 0.189 | 0.335 | 0.56x | 0.053 | 3.55x |
+| q19 | 0.017 | 0.379 | 0.05x | 0.049 | 0.35x |
+| q22 | 0.054 | 0.027 | 1.99x | 0.013 | 4.13x |
+| mq07 | 0.283 | 0.258 | 1.10x | 0.052 | 5.40x |
+| **Total, 21 queries** | 3.537 | 15.930 | 0.22x | 0.936 | 3.78x |
+| **Geometric mean** | | | 0.40x | | 2.98x |
 
 </details>
 
@@ -356,9 +362,8 @@ two engines (`dml_report.py`, SQLite 3.45.3, M4 on mains power). A second run ga
   configs use the `session` driver: the database is opened before the clock starts. Only `tpch_open` times a new
   process. The first try of a query can find a colder cache than the next ones; the report uses the best.
 * **SQLite is set up to do well.** It gets the primary keys of the TPC-H specification (as BumbleBeeDB does), `ANALYZE`,
-  the same cache size as BumbleBeeDB, and indexes on `l_partkey` and `o_custkey`. BumbleBeeDB has no secondary
-  indexes. Without those two, SQLite's q17 and q22 grow with the square of the data
-  (29 s and 7 s at scale factor 0.1).
+  the same cache size as BumbleBeeDB, and indexes on `l_partkey` and `o_custkey`, which BumbleBeeDB has too. Without
+  those two, SQLite's q17 and q22 grow with the square of the data (8 s and 2 s at scale factor 0.1).
 * **SQLite spellings** (`queries/olap/tpch_sqlite/`): it has no `extract()` or `regexp_replace()`, so q07, q08, q09 and
   q22 use `substr()`. q14 tells it to scan `lineitem`, because it picks the `l_partkey` index, over 10x slower.
 * SQLite runs a query on one thread and BumbleBeeDB on all cores, so a win on a big scan says little by itself.

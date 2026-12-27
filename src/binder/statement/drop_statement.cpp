@@ -21,11 +21,14 @@
 
 namespace bumblebee {
 
-DropStatement::DropStatement(std::vector<std::string> tables, bool if_exists)
-    : BoundStatement(StatementType::DROP_STATEMENT), tables_(std::move(tables)), if_exists_(if_exists) {}
+DropStatement::DropStatement(std::vector<std::string> names, bool if_exists, bool is_index)
+    : BoundStatement(StatementType::DROP_STATEMENT),
+      names_(std::move(names)),
+      if_exists_(if_exists),
+      is_index_(is_index) {}
 
 auto DropStatement::ToString() const -> std::string {
-  return fmt::format("BoundDrop {{\n  tables={}\n  if_exists={}\n}}", tables_, if_exists_);
+  return fmt::format("BoundDrop {{\n  {}={}\n  if_exists={}\n}}", is_index_ ? "indexes" : "tables", names_, if_exists_);
 }
 
 }  // namespace bumblebee

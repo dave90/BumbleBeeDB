@@ -32,7 +32,9 @@ enum class StatementType : uint8_t {
   DELETE_STATEMENT,
   /** CREATE TABLE. */
   CREATE_STATEMENT,
-  /** DROP TABLE. */
+  /** CREATE INDEX. */
+  CREATE_INDEX_STATEMENT,
+  /** DROP TABLE, DROP INDEX. */
   DROP_STATEMENT,
   /** EXPLAIN. */
   EXPLAIN_STATEMENT,

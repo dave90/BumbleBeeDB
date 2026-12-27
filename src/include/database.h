@@ -76,8 +76,9 @@ class Database {
                          const std::vector<uint32_t> &key_attrs, const Schema &key_schema, page_id_t header_page_id);
 
   static constexpr uint32_t kMagic = 0xB0BDB001;    // identifies a catalog root page
-  // Catalog record format (v2: +last_commit_ts; v3: +PK/_id; v4: +external location; v5: +heap page lists).
-  static constexpr uint32_t kVersion = 5;
+  // Catalog record format (v2: +last_commit_ts; v3: +PK/_id; v4: +external location; v5: +heap page lists;
+  // v6: same bytes, but indexes may be secondary, which an older build would not maintain).
+  static constexpr uint32_t kVersion = 6;
   static constexpr uint32_t kMinVersion = 4;        // the oldest format this build still opens
   static constexpr page_id_t kCatalogRootPage = 0;  // page 0 is reserved for the catalog chain head
   // Page 0 reserves magic(4) + total-length(4) + next(4); an overflow page reserves only next(4).

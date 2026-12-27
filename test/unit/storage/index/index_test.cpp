@@ -10,9 +10,12 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <memory>
+#include <random>
 #include <thread>  // NOLINT
 #include <vector>
 
@@ -23,6 +26,7 @@
 #include "gtest/gtest.h"
 #include "storage/buffer/buffer_pool_manager.h"
 #include "storage/disk/memory_disk_manager.h"
+#include "storage/index/b_plus_tree_index.h"
 #include "storage/index/generic_key.h"
 #include "type/value.h"
 #include "type/vector/data_chunk.h"
@@ -63,6 +67,66 @@ TEST(GenericComparatorTest, OrdersIntegerKeys) {
   EXPECT_LT(cmp(a, b), 0);
   EXPECT_GT(cmp(b, a), 0);
   EXPECT_EQ(cmp(a, a), 0);
+}
+
+/** @brief Counts the pages that a buffer pool has to read. */
+class CountingDiskManager : public MemoryDiskManager {
+ public:
+  using MemoryDiskManager::MemoryDiskManager;
+  auto ReadPage(page_id_t page_id, data_ptr_t page_data) -> bool override {
+    reads_++;
+    return MemoryDiskManager::ReadPage(page_id, page_data);
+  }
+  std::atomic<int> reads_{0};
+};
+
+// A lookup of many prefixes samples them first, to give up early when they have too many entries.
+TEST(BPlusTreeIndexTest, ScanPrefixesSamplesManyKeys) {
+  constexpr int32_t kIds = 10000;
+  constexpr int32_t kPerId = 4;
+  constexpr uint32_t kWidth = 8;
+  const auto metadata = [] {
+    return std::make_unique<IndexMetadata>("i", "t", MakeSchema(), std::vector<uint32_t>{0, 1});
+  };
+  CountingDiskManager dm(1024);
+  page_id_t header_page_id;
+  {
+    BufferPoolManager bpm(1024, &dm);
+    BPlusTreeIndex<8> index(metadata(), &bpm);
+    header_page_id = index.GetHeaderPageId();
+    for (int32_t i = 0; i < kIds * kPerId; i++) {
+      const int32_t key[] = {i / kPerId, i % kPerId};
+      ASSERT_TRUE(index.InsertEntry(reinterpret_cast<const_data_ptr_t>(key), kWidth, RID(i, 0)));
+    }
+    bpm.FlushAllPages();
+  }
+
+  dm.reads_ = 0;
+  BufferPoolManager bpm(1024, &dm);
+  BPlusTreeIndex<8> index(metadata(), &bpm, header_page_id);
+  std::vector<std::array<int32_t, 2>> ids(kIds);
+  for (int32_t i = 0; i < kIds; i++) {
+    ids[i] = {i, 0};
+  }
+  std::mt19937 random(1);  // NOLINT: the same order in every run
+  const auto scan = [&](idx_t limit, std::vector<RID> *rids) {
+    std::shuffle(ids.begin(), ids.end(), random);
+    const IndexKeys keys{reinterpret_cast<const_data_ptr_t>(ids.data()), kWidth, kWidth};
+    return index.ScanPrefixes(keys, kIds, 1, limit, rids);
+  };
+
+  std::vector<RID> rids;
+  EXPECT_FALSE(scan(kIds, &rids));
+  EXPECT_TRUE(rids.empty()) << "it should give up before it collects rows";
+  const int reads = dm.reads_;
+  EXPECT_LT(reads, 50);
+
+  // The same keys in another order take the same sample, so nothing is read from disk again.
+  EXPECT_FALSE(scan(kIds, &rids));
+  EXPECT_EQ(dm.reads_, reads);
+
+  EXPECT_TRUE(scan(kIds * kPerId * 2, &rids));
+  EXPECT_EQ(rids.size(), kIds * kPerId);
 }
 
 // Bug #7: building an index over a table with deleted rows must index only the live rows.

@@ -142,6 +142,57 @@ void BPLUSTREE_TYPE::FindSorted(std::span<const std::pair<KeyType, idx_t>> wante
   }
 }
 
+INDEX_TEMPLATE_ARGUMENTS
+auto BPLUSTREE_TYPE::FindPrefixes(std::span<const KeyType> prefixes, const KeyComparator &by_prefix, size_t limit,
+                                  std::vector<ValueType> *result) -> bool {
+  size_t next = 0;
+  while (next < prefixes.size()) {
+    // Descend to the leaf where the entries of this prefix would start. A separator equal to it does not
+    // say that: the entries may begin at the end of the leaf before.
+    ReadPageGuard guard = bpm_->ReadPage(header_page_id_);
+    const auto root = guard.As<BPlusTreeHeaderPage>()->root_page_id_;
+    if (root == INVALID_PAGE_ID) {
+      return true;
+    }
+    guard = bpm_->ReadPage(root);
+    while (!guard.As<BPlusTreePage>()->IsLeafPage()) {
+      const auto *internal = guard.As<InternalPage>();
+      const int idx = BPlusTreePage::BisectLeft(*internal, prefixes[next], by_prefix, 1) - 1;
+      guard = bpm_->ReadPage(internal->ValueAt(idx));  // the parent stays latched until the child is
+    }
+
+    int position = BPlusTreePage::BisectLeft(*guard.As<LeafPage>(), prefixes[next], by_prefix);
+    while (next < prefixes.size()) {
+      const auto *leaf = guard.As<LeafPage>();
+      if (position == leaf->GetSize()) {
+        const auto next_page = leaf->GetNextPageId();
+        if (next_page == INVALID_PAGE_ID) {
+          return true;  // every prefix left is past the last key
+        }
+        guard = bpm_->ReadPage(next_page);
+        position = 0;
+        continue;
+      }
+      const int order = by_prefix(leaf->KeyAt(position), prefixes[next]);
+      if (order == 0) {
+        if (result->size() == limit) {
+          return false;
+        }
+        result->push_back(leaf->ValueAt(position));
+        position++;
+      } else if (order > 0) {
+        next++;  // past this prefix; the next one may be on this leaf too
+      } else {
+        position = BPlusTreePage::BisectLeft(*leaf, prefixes[next], by_prefix, position);
+        if (position == leaf->GetSize()) {
+          break;  // on a later leaf, maybe a far one: descend again
+        }
+      }
+    }
+  }
+  return true;
+}
+
 /*****************************************************************************
  * INSERTION
  *****************************************************************************/
@@ -322,7 +373,7 @@ auto BPLUSTREE_TYPE::InsertPessimistic(const KeyType &key, const ValueType &valu
 }
 
 INDEX_TEMPLATE_ARGUMENTS
-auto BPLUSTREE_TYPE::InsertSorted(std::span<const std::pair<KeyType, ValueType>> entries) -> bool {
+auto BPLUSTREE_TYPE::InsertSorted(std::span<const std::pair<KeyType, ValueType>> entries, bool skip_existing) -> bool {
   size_t next = 0;
   while (next < entries.size()) {
     {
@@ -340,7 +391,11 @@ auto BPLUSTREE_TYPE::InsertSorted(std::span<const std::pair<KeyType, ValueType>>
                      ? size
                      : BPlusTreePage::BisectRight(*leaf, key, comparator_, from);
           if (from > 0 && comparator_(leaf->KeyAt(from - 1), key) == 0) {
-            return false;
+            if (!skip_existing) {
+              return false;
+            }
+            next++;
+            continue;
           }
           leaf->Insert(from, key, value);
           from++;
@@ -353,7 +408,7 @@ auto BPLUSTREE_TYPE::InsertSorted(std::span<const std::pair<KeyType, ValueType>>
     }
     // The next key's leaf is full, or belongs to another one, or there is no tree yet. One insert
     // that may split or create pages does what it has to, and the descent after it finds room.
-    if (!InsertPessimistic(entries[next].first, entries[next].second)) {
+    if (!InsertPessimistic(entries[next].first, entries[next].second) && !skip_existing) {
       return false;
     }
     next++;
