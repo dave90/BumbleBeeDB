@@ -336,6 +336,29 @@ TEST(BPlusTreeTest, FindPrefixesMatchesBruteForce) {
       result.clear();
       ASSERT_FALSE(tree.FindPrefixes(prefixes, by_a, expected.size() - 1, &result));
     }
+
+    // Only the first entries of each prefix. Repeated prefixes are not allowed here.
+    prefixes.erase(std::unique(prefixes.begin(), prefixes.end(),
+                               [&](const WideKey &x, const WideKey &y) { return by_a(x, y) == 0; }),
+                   prefixes.end());
+    wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+    const int64_t per_prefix = 1 + round % 5;
+    std::vector<std::pair<int64_t, idx_t>> first;
+    for (idx_t i = 0; i < wanted.size(); i++) {
+      const int64_t count = wanted[i] >= -20 && wanted[i] < 120 && wanted[i] % 2 == 0 ? std::abs(wanted[i] % 14) : 0;
+      for (int64_t b = 0; b < std::min(count, per_prefix); b++) {
+        first.emplace_back(RID(static_cast<page_id_t>(wanted[i] + 100), static_cast<uint32_t>(b)).Get(), i);
+      }
+    }
+    result.clear();
+    std::vector<idx_t> owners;
+    ASSERT_TRUE(tree.FindPrefixes(prefixes, by_a, first.size(), &result, per_prefix, &owners));
+    std::vector<std::pair<int64_t, idx_t>> actual_first;
+    ASSERT_EQ(result.size(), owners.size());
+    for (idx_t i = 0; i < result.size(); i++) {
+      actual_first.emplace_back(result[i].Get(), owners[i]);
+    }
+    ASSERT_EQ(actual_first, first);
   }
 }
 

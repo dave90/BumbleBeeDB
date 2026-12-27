@@ -248,8 +248,10 @@ page cache.
 | Total, 21 queries | 3.5 s | 15.9 s | 0.9 s |
 | BumbleBeeDB stored ÷ the other (geometric mean) | | **0.40x** | **2.98x** |
 
-* **Faster than SQLite on 15 of 21 queries, and at most 2x slower on the others**: q02, q04, q05, q07, q22 and mq07. q22
-  is the closest to 2x: it took between 1.87x and 2.0x in the last two sittings.
+* **Faster than SQLite on 15 of 21 queries, and at most 2x slower on the others**: q02, q04, q05, q07, q22 and mq07.
+* **q22 is about level with SQLite since then.** `NOT EXISTS` now reads one order per customer. Measured later on the same
+  Mac, on battery, the median went from 0.056 s to 0.027 s, against 0.029 s for SQLite. No other query changed by more
+  than the noise, so the table below and the averages are still those of the sitting above.
 * **A join with few rows on one side now looks up its matches in an index** instead of reading the whole table. The
   version before that change, measured in the same sitting, takes 5.0 s and has a mean of 0.65x: q17 went from 0.366 s to
   0.020 s, q19 from 0.313 s to 0.017 s and q02 from 0.058 s to 0.015 s. q05 and q07 are about 5% slower than before.

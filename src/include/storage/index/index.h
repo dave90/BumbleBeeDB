@@ -110,6 +110,24 @@ class Index {
   [[nodiscard]] virtual auto ScanPrefixes(const IndexKeys &keys, idx_t count, uint32_t columns, idx_t limit,
                                           std::vector<RID> *rids) -> bool = 0;
 
+  /** @brief A rid that `ScanFirstOfPrefixes` found, and the position in `keys` of the key it is for. */
+  struct FoundRow {
+    RID rid_;
+    idx_t key_;
+  };
+
+  /**
+   * @brief Append the first `per_key` entries, or all if there are fewer, for the first columns of each wanted key.
+   *
+   * @param wanted The positions of the keys in `keys`, in any order. Of keys that are equal, only one gets entries.
+   * @param columns How many of the first key columns have to be equal.
+   * @param limit How many entries are wanted at most.
+   * @param found Gets the entries of one key after the other.
+   * @return False if there are more than `limit`; `found` is then incomplete.
+   */
+  [[nodiscard]] virtual auto ScanFirstOfPrefixes(const IndexKeys &keys, std::span<const idx_t> wanted, uint32_t columns,
+                                                 idx_t per_key, idx_t limit, std::vector<FoundRow> *found) -> bool = 0;
+
   /** @brief Delete the entry for `key`. */
   virtual void DeleteEntry(const_data_ptr_t key, uint32_t key_len, RID rid) = 0;
 
