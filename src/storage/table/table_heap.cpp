@@ -404,7 +404,7 @@ auto FirstRowLookup::NextMorsel(idx_t &begin, idx_t &end) -> bool {
     return false;
   }
   begin = next_.fetch_add(MORSEL_ENTRIES, std::memory_order_relaxed);
-  end = std::min(begin + MORSEL_ENTRIES, first_.size());
+  end = std::min<idx_t>(begin + MORSEL_ENTRIES, first_.size());
   return begin < first_.size();
 }
 
