@@ -62,6 +62,17 @@ TEST(TransactionTest, AbortDoesNotAdvanceCommitTs) {
   EXPECT_EQ(tm.GetLastCommitTs(), 1) << "abort must not bump the commit clock";
 }
 
+// Several tasks of one statement can each run into a conflict, and each taints the transaction.
+TEST(TransactionTest, TaintingTwiceIsAllowed) {
+  TransactionManager tm;
+  auto *txn = tm.Begin();
+  txn->SetTainted();
+  EXPECT_NO_THROW(txn->SetTainted());
+  EXPECT_EQ(txn->GetTransactionState(), TransactionState::TAINTED);
+  tm.Abort(txn);
+  EXPECT_THROW(txn->SetTainted(), Exception);
+}
+
 // The watermark tracks the oldest live read ts, then follows the commit clock once all are done.
 TEST(TransactionTest, WatermarkTracksLiveThenCommit) {
   TransactionManager tm;
