@@ -12,8 +12,10 @@
 
 #include <atomic>
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>  // NOLINT
 #include <vector>
@@ -620,6 +622,123 @@ TEST(MvccWriteTest, ConcurrentWriteWriteExactlyOneWins) {
 
   auto *reader = f.tm.Begin();
   EXPECT_EQ(f.Read(reader, rid)->second, "wonn") << "the winner's value is durable";
+}
+
+// The room a transaction frees by shortening rows is still there when it rolls back, whoever else is
+// short of space in the page: other transactions, or its own longer rows and inserts.
+TEST(MvccWriteTest, AbortRestoresRowsThatWereShortened) {
+  const std::string old_name(PAGE_SIZE / 3 - 150, 'o');
+  MvccFixture f;
+  auto *seed = f.tm.Begin();
+  const auto rids = f.InsertBatch(seed, {{0, old_name}, {1, old_name}, {2, old_name}});
+  ASSERT_EQ(rids[0].GetPageId(), rids[2].GetPageId());
+  ASSERT_TRUE(f.tm.Commit(seed));
+
+  auto *t = f.tm.Begin();
+  f.Update(t, rids[0], 0, "a");
+  auto *other = f.tm.Begin();
+  const auto elsewhere = f.Insert(other, 9, std::string(1000, 'n'));
+  EXPECT_NE(elsewhere.GetPageId(), rids[0].GetPageId());
+  EXPECT_THROW(f.Update(other, rids[1], 1, old_name + std::string(1000, 'n')), ExecutionException);
+  f.tm.Abort(other);
+  f.Update(t, rids[1], 1, old_name + std::string(1000, 'n'));  // into the room of its own row
+  f.tm.Abort(t);
+
+  const std::vector<std::pair<int32_t, std::string>> expected{{0, old_name}, {1, old_name}, {2, old_name}};
+  EXPECT_EQ(f.ScanAll(f.tm.Begin()), expected);
+
+  // The row that took the room is one the transaction inserted itself.
+  auto *t2 = f.tm.Begin();
+  f.Update(t2, rids[0], 0, "a");
+  f.Delete(t2, rids[1]);
+  f.Update(t2, rids[1], 1, "b");
+  f.Update(t2, rids[1], 1, old_name + std::string(1500, 'n'));
+  f.tm.Abort(t2);
+  EXPECT_EQ(f.ScanAll(f.tm.Begin()), expected);
+}
+
+// Random inserts, updates of any size and deletes by several open transactions, in a few nearly full pages.
+// Whatever aborts, a new snapshot always sees exactly the committed rows, and an open one its own version.
+TEST(MvccWriteTest, RandomResizesCommitAndAbort) {
+  using Rows = std::map<int64_t, std::pair<int32_t, std::string>>;  // by RID
+  struct Open {
+    Transaction *txn_{nullptr};
+    Rows sees_;
+    std::map<int64_t, bool> wrote_;
+  };
+  idx_t aborted_by_user = 0;
+  for (uint32_t seed = 0; seed < 60; seed++) {
+    std::mt19937 rng(seed);
+    const auto pick = [&](size_t n) { return static_cast<size_t>(rng() % n); };
+    MvccFixture f;
+    Rows committed;
+    std::vector<Open> open(3);
+    int32_t next_id = 0;
+    const auto name = [&] {
+      return std::string(pick(4) == 0 ? pick(2000) : pick(300), static_cast<char>('a' + pick(26)));
+    };
+    const auto contents = [](const Rows &rows) {
+      std::vector<std::pair<int32_t, std::string>> out;
+      for (const auto &[rid, row] : rows) {
+        out.push_back(row);
+      }
+      return out;
+    };
+
+    for (int step = 0; step < 400; step++) {
+      auto &t = open[pick(open.size())];
+      if (t.txn_ == nullptr) {
+        t = Open{f.tm.Begin(), committed, {}};
+      }
+      const auto action = pick(20);
+      if (action < 2) {
+        const bool commit = action == 0;
+        if (commit) {
+          ASSERT_TRUE(f.tm.Commit(t.txn_));
+          for (const auto &[rid, unused] : t.wrote_) {
+            committed.erase(rid);
+            if (const auto row = t.sees_.find(rid); row != t.sees_.end()) {
+              committed.insert(*row);
+            }
+          }
+        } else {
+          ASSERT_NO_THROW(f.tm.Abort(t.txn_)) << "seed " << seed << " step " << step;
+          aborted_by_user++;
+        }
+        t.txn_ = nullptr;
+        auto *reader = f.tm.Begin();
+        ASSERT_EQ(f.ScanAll(reader), contents(committed)) << "seed " << seed << " step " << step;
+        ASSERT_TRUE(f.tm.Commit(reader));
+        continue;
+      }
+      if (action < 6 || t.sees_.empty()) {
+        const auto row = std::pair(next_id++, name());
+        const auto rid = f.Insert(t.txn_, row.first, row.second).Get();
+        t.sees_[rid] = row;
+        t.wrote_[rid] = true;
+        continue;
+      }
+      const auto target = std::next(t.sees_.begin(), static_cast<int64_t>(pick(t.sees_.size())));
+      const auto rid = target->first;
+      try {
+        if (action < 9) {
+          f.Delete(t.txn_, RID(rid));
+          t.sees_.erase(target);
+        } else {
+          const auto row = std::pair(target->second.first, name());
+          f.Update(t.txn_, RID(rid), row.first, row.second);
+          target->second = row;
+        }
+        t.wrote_[rid] = true;
+      } catch (const Exception &) {  // a conflict, or no space left in the page
+        ASSERT_NO_THROW(f.tm.Abort(t.txn_)) << "seed " << seed << " step " << step;
+        t.txn_ = nullptr;
+        continue;
+      }
+      ASSERT_EQ(f.ScanAll(t.txn_), contents(t.sees_)) << "seed " << seed << " step " << step;
+    }
+  }
+  EXPECT_GT(aborted_by_user, 100u);
 }
 
 }  // namespace bumblebee

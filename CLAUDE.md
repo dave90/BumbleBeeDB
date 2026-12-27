@@ -109,6 +109,10 @@ runs pipelines with morsel-parallel tasks → a `PhysicalResultCollector` sinks 
 - `INSERT ... VALUES` with only literal cells into a heap table skips the planner, optimizer and pipelines
   (`LiteralInsert`, called from `Connection::ExecuteStatement`). One computed cell sends it down the planned path, which
   must give the same rows, types and errors.
+- An error in one task ends the others in the middle of their scan. They skip `Combine`; in every other case the
+  source's local state is destroyed before `Combine`, because UPDATE and DELETE write there the pages the scan latched.
+- A row that an update makes shorter keeps its bytes in the page (`TablePage::GetRoom`) until the transaction has ended,
+  so that a rollback always fits. Only then may other rows take them.
 - Write sinks (Insert/Update/Delete) apply chunks via MVCC (`storage/mvcc/mvcc.h`) directly in
   `Sink`; first-committer-wins on write-write conflicts (throws `ExecutionException`).
 - Column pruning runs near the end of the optimizer: every `SeqScan` learns which columns some ancestor

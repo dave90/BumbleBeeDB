@@ -649,7 +649,7 @@ void TableHeap::Delete(Vector &row_ids, idx_t count) {
 
 void TableHeap::Update(Vector &row_ids, DataChunk &chunk) {
   // Same-RID update: the row keeps its slot (and RID) so index entries and MVCC version chains stay
-  // valid. A size-changing row is absorbed by compacting the page in place; only a row too large for
+  // valid. A longer row takes free space of its page; only a row too large for
   // the page's free space is rejected (a cross-page move would break the stable RID — out of scope).
   auto count = chunk.GetSize();
   auto scattered = ScatterChunk(chunk);
