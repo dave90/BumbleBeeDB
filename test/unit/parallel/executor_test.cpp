@@ -417,13 +417,13 @@ class MockLatchedScan : public MockWideScan {
     idx_t task_;
     bool read_{false};
   };
-  auto GetLocalSourceState(ExecutionContext & /*ctx*/,
-                           GlobalSourceState & /*g*/) const -> std::unique_ptr<LocalSourceState> override {
+  auto GetLocalSourceState(ExecutionContext & /*ctx*/, GlobalSourceState & /*g*/) const
+      -> std::unique_ptr<LocalSourceState> override {
     return std::make_unique<LocalState>(*this);
   }
 
-  auto GetData(ExecutionContext & /*ctx*/, DataChunk &output, GlobalSourceState & /*g*/,
-               LocalSourceState &lstate) const -> SourceResultType override {
+  auto GetData(ExecutionContext & /*ctx*/, DataChunk &output, GlobalSourceState & /*g*/, LocalSourceState &lstate) const
+      -> SourceResultType override {
     auto &ls = static_cast<LocalState &>(lstate);
     if (fail_ && ls.task_ == threads_ - 1) {
       while (reading_.load() < threads_ - 1) {
@@ -453,8 +453,8 @@ class MockLatchingSink : public MockCollector {
   MockLatchingSink(std::unique_ptr<MockLatchedScan> scan, SinkResultType result)
       : MockCollector(std::move(scan)), result_(result) {}
 
-  auto Sink(ExecutionContext & /*ctx*/, DataChunk & /*input*/, GlobalSinkState & /*g*/,
-            LocalSinkState & /*l*/) const -> SinkResultType override {
+  auto Sink(ExecutionContext & /*ctx*/, DataChunk & /*input*/, GlobalSinkState & /*g*/, LocalSinkState & /*l*/) const
+      -> SinkResultType override {
     return result_;
   }
   void Combine(ExecutionContext & /*ctx*/, GlobalSinkState & /*g*/, LocalSinkState & /*l*/) const override {
