@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/config.h"
+#include "common/helper.h"
 #include "storage/row/row_layout.h"
 #include "type/logical_type.h"
 #include "type/vector/data_chunk.h"
@@ -159,5 +160,76 @@ inline void RowSetValid(data_ptr_t row, idx_t col_no) { row[col_no >> 3] |= uint
 inline auto RowIsValid(const_data_ptr_t row, idx_t col_no) -> bool {
   return (row[col_no >> 3] & (uint8_t(1) << (col_no & 7))) != 0;
 }
+
+/**
+ * @brief Compares the leading key columns of two rows of one layout, straight from row to row.
+ *
+ * `RowOperations::Match` compares rows with column vectors. When both sides already are rows (a merge of
+ * hash tables), gathering one side into vectors first would cost more than the comparison itself. NULL
+ * equals NULL and NaN equals NaN: the semantics of GROUP BY.
+ *
+ * Integer keys compare as whole words, NULLs included. For that, a NULL's slot in the row must hold zeros,
+ * which is what `BuildKeyWords` produces.
+ */
+class RowKeyComparator {
+ public:
+  /** @param key_count How many leading columns of `layout` form the key. */
+  RowKeyComparator(const RowLayout &layout, idx_t key_count);
+
+  /** @return True if `a` and `b` hold the same key. */
+  auto operator()(const_data_ptr_t a, const_data_ptr_t b) const -> bool {
+    switch (masks_.size()) {
+      case 0:
+        return EqualByColumn(a, b);
+      case 1:
+        return WordsEqual<1>(a, b);
+      case 2:
+        return WordsEqual<2>(a, b);
+      default:
+        return WordsEqual<0>(a, b);
+    }
+  }
+
+  /** @return True if every key column is an integer, so that keys are compared as words. */
+  auto IsWordwise() const -> bool { return !masks_.empty(); }
+  /** @return How many 8-byte words from the start of the row the key (with its validity bits) reaches into. */
+  auto KeyWords() const -> idx_t { return masks_.size(); }
+  /** @return The bits of word `w` that belong to the key. The rest are payload. */
+  auto KeyMask(idx_t w) const -> uint64_t { return masks_[w]; }
+
+  /** @brief The word-by-word comparison. @tparam WORDS The number of words, or 0 to look it up. */
+  template <idx_t WORDS>
+  auto WordsEqual(const_data_ptr_t a, const_data_ptr_t b) const -> bool {
+    const idx_t words = WORDS == 0 ? masks_.size() : WORDS;
+    uint64_t diff = 0;
+    for (idx_t w = 0; w < words; w++) {
+      diff |= (Load<uint64_t>(a + w * sizeof(uint64_t)) ^ Load<uint64_t>(b + w * sizeof(uint64_t))) & masks_[w];
+    }
+    return diff == 0;
+  }
+
+  /**
+   * @brief Lay out the first `KeyWords()` words of the rows of `count` keys, one after the other.
+   *
+   * Only for a wordwise key. Bits outside the key are zero.
+   *
+   * @param keys At least the key columns.
+   * @param words Out: `count * KeyWords()` words.
+   */
+  void BuildKeyWords(DataChunk &keys, idx_t count, uint64_t *words) const;
+
+ private:
+  /** @brief The general case: strings, floats. */
+  auto EqualByColumn(const_data_ptr_t a, const_data_ptr_t b) const -> bool;
+
+  struct Column {
+    PhysicalType type_;
+    idx_t offset_;
+    idx_t width_;
+  };
+  std::vector<Column> columns_;
+  /** The key bits of each word; empty if the key is not wordwise. */
+  std::vector<uint64_t> masks_;
+};
 
 }  // namespace bumblebee

@@ -196,6 +196,9 @@ auto PhysicalPlanGenerator::CreateSeqScan(const AbstractPlanNodeRef &plan) -> st
     auto parquet_scan = std::make_unique<PhysicalParquetScan>(
         plan->output_schema_, scan.GetTableOid(), scan.table_name_, plan->output_schema_->GetColumnCount(),
         scan.emit_rids_, scan.filter_predicate_, scan.pruned_columns_);
+    if (scan.count_only_) {
+      parquet_scan->CountOnly();
+    }
     if (scan.emit_rids_) {
       parquet_scan->FilterWithRids();
     }

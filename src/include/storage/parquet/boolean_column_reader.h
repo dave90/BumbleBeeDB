@@ -33,6 +33,9 @@ class BooleanColumnReader : public TemplatedColumnReader<uint8_t, BooleanParquet
     byte_pos_ = 0;
     TemplatedColumnReader<uint8_t, BooleanParquetValueConversion>::InitializeRead(columns, protocol);
   }
+
+ protected:
+  void BeginDataPage() override { byte_pos_ = 0; }
 };
 
 struct BooleanParquetValueConversion {

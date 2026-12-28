@@ -50,7 +50,12 @@ class StringColumnReader : public TemplatedColumnReader<string_t, StringParquetV
   /** @brief Validate UTF8; returns the possibly-truncated length (NULL bytes truncate). */
   auto VerifyString(const char *str_data, uint32_t str_len) -> uint32_t;
 
+  /** @brief Copies the selected rows' handles out of the dictionary; a NULL is marked in the validity mask. */
+  void Offsets(uint32_t *offsets, uint8_t *defines, idx_t num_values, parquet_filter_t &filter, idx_t result_offset,
+               Vector &result) override;
+
  protected:
+  auto FilterableDictionary() -> data_ptr_t override { return reinterpret_cast<data_ptr_t>(dict_strings_.get()); }
   void DictReference(Vector &result) override;
   void PlainReference(std::shared_ptr<ByteBuffer> plain_data, Vector &result) override;
 };

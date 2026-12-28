@@ -129,12 +129,14 @@ static auto PruneColumns(const AbstractPlanNodeRef &plan, std::set<idx_t> requir
       }
       // The storage backends cannot express a zero-column scan (an empty projection means "all"
       // to the heap), so COUNT(*)-style plans keep one column alive.
-      if (required.empty()) {
+      const bool count_only = required.empty();
+      if (count_only) {
         required.insert(0);
       }
       auto pruned = std::make_shared<SeqScanPlanNode>(scan.output_schema_, scan.table_oid_, scan.table_name_,
                                                       scan.filter_predicate_);
       pruned->pruned_columns_.assign(required.begin(), required.end());
+      pruned->count_only_ = count_only;
       return pruned;
     }
     case PlanType::Projection: {

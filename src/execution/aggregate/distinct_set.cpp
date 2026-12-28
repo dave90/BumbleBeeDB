@@ -94,7 +94,7 @@ void DistinctSet::Publish(LocalDistinctSet &local) {
   }
   for (idx_t p = 0; p < kMergePartitions; p++) {
     auto &rows = table->ht_.PartitionRowsOf(p);
-    if (rows.addrs_.empty()) {
+    if (rows.empty()) {
       continue;
     }
     auto &partition = partitions_[p];
@@ -106,7 +106,7 @@ void DistinctSet::Publish(LocalDistinctSet &local) {
 auto DistinctSet::PartitionRowCount(const Partition &partition) -> idx_t {
   idx_t rows = 0;
   for (const auto &slice : partition.slices_) {
-    rows += slice.rows_.addrs_.size();
+    rows += slice.rows_.size();
   }
   return rows;
 }
@@ -129,56 +129,35 @@ void DistinctSet::Deduplicate(ClientContext &context, const std::vector<Partitio
   DistinctTable table(key_types_, capacity, context.mem_);
   table.ReserveGrowth();
 
-  DataChunk keys;
-  keys.Initialize(key_types_);
   DataChunk distinct;
-  distinct.InitializeEmpty(key_types_);
-  Vector rows{LogicalType{LogicalTypeId::UBIGINT}, STANDARD_VECTOR_SIZE};
-  Vector hashes{LogicalType{LogicalTypeId::UBIGINT}, STANDARD_VECTOR_SIZE};
-  Vector addresses{LogicalType{LogicalTypeId::UBIGINT}, STANDARD_VECTOR_SIZE};
-  auto *row_buf = FlatVector::GetData<data_ptr_t>(rows);
-  auto *hash_buf = FlatVector::GetData<hash_t>(hashes);
-  SelectionVector new_sel(STANDARD_VECTOR_SIZE);
-
-  idx_t fill = 0;
-  const auto flush = [&]() {
-    if (fill == 0) {
-      return;
-    }
-    keys.Reset();
-    for (idx_t c = 0; c < key_types_.size(); c++) {
-      RowOperations::FullScanColumn(table.ht_.GetLayout(), rows, keys.data_[c], fill, c, /*copy_strings=*/false);
-    }
-    keys.SetCardinality(fill);
-    idx_t new_count = 0;
-    table.ht_.FindOrCreateGroups(hashes, keys, addresses, &new_sel, &new_count);
-    table.ReserveGrowth();
-    fill = 0;
-    if (new_count > 0) {
-      distinct.Slice(keys, new_sel, new_count);
-      distinct.SetCardinality(new_count);
-      fold(distinct);
-    }
+  distinct.Initialize(key_types_);
+  std::vector<data_ptr_t> duplicates(STANDARD_VECTOR_SIZE);
+  std::vector<data_ptr_t> groups(STANDARD_VECTOR_SIZE);
+  idx_t folded = 0;
+  const auto fold_next = [&]() {
+    distinct.Reset();
+    folded += table.ht_.Scan(folded, distinct);
+    fold(distinct);
   };
 
-  // Batches are filled across slices: every sink table has the same row layout, and a slice is often
-  // much smaller than a vector. The slices stay alive until the last batch that reads them is done.
+  // The table only indexes the rows: they stay in the sink tables, which the slices keep alive. Distinct
+  // rows are passed on a vector at a time, soon after they were found, while they are still in the cache.
   for (auto *partition : partitions) {
     for (const auto &slice : partition->slices_) {
-      const auto &addrs = slice.rows_.addrs_;
-      for (idx_t start = 0; start < addrs.size();) {
-        const idx_t take = std::min<idx_t>(STANDARD_VECTOR_SIZE - fill, addrs.size() - start);
-        std::copy_n(addrs.data() + start, take, row_buf + fill);
-        std::copy_n(slice.rows_.hashes_.data() + start, take, hash_buf + fill);
-        fill += take;
-        start += take;
-        if (fill == STANDARD_VECTOR_SIZE) {
-          flush();
+      const auto &rows = slice.rows_;
+      for (idx_t start = 0; start < rows.size(); start += STANDARD_VECTOR_SIZE) {
+        const idx_t count = std::min<idx_t>(STANDARD_VECTOR_SIZE, rows.size() - start);
+        table.ht_.AdoptRows(rows.data() + start, count, duplicates.data(), groups.data());
+        table.ReserveGrowth();
+        while (table.ht_.Count() - folded >= STANDARD_VECTOR_SIZE) {
+          fold_next();
         }
       }
     }
   }
-  flush();
+  while (folded < table.ht_.Count()) {
+    fold_next();
+  }
 }
 
 void DistinctSet::ForEachDistinct(ClientContext &context, const std::function<void(DataChunk &)> &fold) {

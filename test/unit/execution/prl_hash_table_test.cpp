@@ -15,9 +15,11 @@
 #include <algorithm>
 #include <functional>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <thread>  // NOLINT
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -329,15 +331,14 @@ TEST(PRLHashTableTest, PartitionRowsListsEveryRowUnderItsHashPartition) {
   std::vector<int> seen(kGroups, 0);
   for (idx_t p = 0; p < kParts; p++) {
     const auto &rows = ht.PartitionRowsOf(p);
-    ASSERT_EQ(rows.addrs_.size(), rows.hashes_.size());
-    for (idx_t k = 0; k < rows.addrs_.size(); k++) {
-      const auto key = Load<int32_t>(rows.addrs_[k] + ht.GetLayout().GetOffsets()[0]);
+    for (idx_t k = 0; k < rows.size(); k++) {
+      const auto key = Load<int32_t>(rows[k].row_ + ht.GetLayout().GetOffsets()[0]);
       ASSERT_GE(key, 0);
       ASSERT_LT(key, static_cast<int32_t>(kGroups));
       seen[key]++;
-      EXPECT_EQ((rows.hashes_[k] >> kShift) & (kParts - 1), p) << "row filed under the wrong partition";
+      EXPECT_EQ((rows[k].hash_ >> kShift) & (kParts - 1), p) << "row filed under the wrong partition";
       if (k > 0) {
-        EXPECT_LT(Load<int32_t>(rows.addrs_[k - 1] + ht.GetLayout().GetOffsets()[0]), key)
+        EXPECT_LT(Load<int32_t>(rows[k - 1].row_ + ht.GetLayout().GetOffsets()[0]), key)
             << "a partition's rows are listed in insertion order";
       }
     }
@@ -374,7 +375,7 @@ TEST(PRLHashTableTest, CapDirectoryClearsInsteadOfGrowing) {
   std::vector<int> per_key(kKeys, 0);
   const auto &offsets = ht.GetLayout().GetOffsets();
   for (idx_t p = 0; p < 4; p++) {
-    for (const auto row : ht.PartitionRowsOf(p).addrs_) {
+    for (const auto &[hash, row] : ht.PartitionRowsOf(p)) {
       const auto k = Load<int32_t>(row + offsets[0]);
       ASSERT_EQ(Load<int64_t>(row + offsets[1]), static_cast<int64_t>(k) * 10);
       per_key[k]++;
@@ -770,6 +771,177 @@ TEST(PRLHashTableTest, PatternedKeysSpreadOverThePartitions) {
     }
     EXPECT_LT(*std::max_element(rows.begin(), rows.end()), 1500U) << name << ": 1000 each would be even";
   }
+}
+
+// While nearly every row is new, a capped table appends rows without looking them up. It checks again from time to
+// time, so once keys repeat they are grouped again.
+TEST(PRLHashTableTest, CapDirectoryAppendsWhileRowsAreNew) {
+  std::vector<LogicalType> types{LogicalTypeId::INTEGER, LogicalTypeId::BIGINT};
+  PRLHashTable ht(types, 1, /*null_equal_keys=*/true);
+  ht.PartitionRows(4, 62);
+  ht.CapDirectory(PRLHashTable::INITIAL_CAPACITY);
+  constexpr idx_t kUnique = 20000;
+  for (idx_t base = 0; base < kUnique; base += 200) {
+    InsertIntGroups(ht, types, base, 200);
+  }
+  EXPECT_EQ(ht.Count(), kUnique);
+  // One batch in 8 is looked up even now, so the repeating keys are noticed after two of those: at most 16
+  // batches of these 100000 rows are appended, and the others find their group.
+  for (int round = 0; round < 500; round++) {
+    InsertIntGroups(ht, types, 0, 200);
+  }
+  EXPECT_LE(ht.Count(), kUnique + 18 * 200);
+
+  std::vector<int> seen(kUnique, 0);
+  const auto &offsets = ht.GetLayout().GetOffsets();
+  idx_t listed = 0;
+  for (idx_t p = 0; p < 4; p++) {
+    for (const auto &[hash, row] : ht.PartitionRowsOf(p)) {
+      const auto key = Load<int32_t>(row + offsets[0]);
+      ASSERT_EQ(Load<int64_t>(row + offsets[1]), static_cast<int64_t>(key) * 10);
+      ASSERT_EQ((hash >> 62) & 3, p);
+      seen[key]++;
+      listed++;
+    }
+  }
+  EXPECT_EQ(listed, ht.Count());
+  EXPECT_GE(*std::min_element(seen.begin(), seen.end()), 1);
+}
+
+/** Rows (key columns, then a BIGINT payload) of 3 key columns with NULLs, floats' NaN and long strings. */
+static void FillMixedKeys(DataChunk &rows, idx_t base) {
+  for (idx_t i = 0; i < STANDARD_VECTOR_SIZE; i++) {
+    const idx_t key = (base + i) % 700;
+    rows.SetValue(0, i, key % 7 == 0 ? Value::Null(LogicalTypeId::INTEGER) : Value(static_cast<int32_t>(key)));
+    rows.SetValue(
+        1, i, key % 5 == 0 ? Value::Null(LogicalTypeId::STRING) : Value("a rather long key " + std::to_string(key)));
+    rows.SetValue(2, i, key % 3 == 0 ? Value(std::nan("")) : Value(static_cast<double>(key)));
+    rows.SetValue(3, i, Value(static_cast<int64_t>(key)));
+  }
+  rows.SetCardinality(STANDARD_VECTOR_SIZE);
+}
+
+static void InsertGroups(PRLHashTable &ht, DataChunk &rows, idx_t key_count) {
+  DataChunk keys;
+  std::vector<LogicalType> key_types = rows.GetTypes();
+  key_types.resize(key_count);
+  keys.InitializeEmpty(key_types);
+  for (idx_t c = 0; c < key_count; c++) {
+    keys.data_[c].Reference(rows.data_[c]);
+  }
+  keys.SetCardinality(rows.GetSize());
+  auto hashes = HashOf(keys);
+  Vector addresses{LogicalType{LogicalTypeId::UBIGINT}, rows.GetSize()};
+  ht.FindOrCreateGroups(hashes, rows, addresses);
+}
+
+// Adopting the rows of two tables with overlapping keys: the first row of a key becomes the group, in place, and
+// every other one is reported with it.
+TEST(PRLHashTableTest, AdoptRowsReportsDuplicatesInPlace) {
+  std::vector<LogicalType> types{LogicalTypeId::INTEGER, LogicalTypeId::STRING, LogicalTypeId::DOUBLE,
+                                 LogicalTypeId::BIGINT};
+  PRLHashTable first(types, 3, /*null_equal_keys=*/true);
+  PRLHashTable second(types, 3, /*null_equal_keys=*/true);
+  for (auto *ht : {&first, &second}) {
+    ht->PartitionRows(4, 62);
+    DataChunk rows;
+    rows.Initialize(types);
+    FillMixedKeys(rows, 0);
+    InsertGroups(*ht, rows, 3);
+  }
+  const idx_t distinct = first.Count();
+  ASSERT_EQ(second.Count(), distinct);
+  ASSERT_LE(distinct, 700U);
+  ASSERT_GT(distinct, 500U);
+
+  PRLHashTable merged(types, 3, /*null_equal_keys=*/true);
+  std::vector<data_ptr_t> duplicates(STANDARD_VECTOR_SIZE);
+  std::vector<data_ptr_t> groups(STANDARD_VECTOR_SIZE);
+  std::set<data_ptr_t> adopted;
+  const auto payload = merged.GetLayout().GetOffsets()[3];
+  for (auto *ht : {&first, &second}) {
+    idx_t reported = 0;
+    for (idx_t p = 0; p < 4; p++) {
+      const auto &rows = ht->PartitionRowsOf(p);
+      ASSERT_LE(rows.size(), STANDARD_VECTOR_SIZE);
+      const idx_t count = merged.AdoptRows(rows.data(), rows.size(), duplicates.data(), groups.data());
+      for (idx_t i = 0; i < count; i++) {
+        EXPECT_EQ(Load<int64_t>(duplicates[i] + payload), Load<int64_t>(groups[i] + payload));
+        EXPECT_TRUE(adopted.contains(groups[i])) << "a group's row is the first table's own";
+      }
+      reported += count;
+      if (ht == &first) {
+        for (const auto &entry : rows) {
+          adopted.insert(entry.row_);
+        }
+      }
+    }
+    EXPECT_EQ(reported, ht == &first ? 0 : distinct);
+  }
+  EXPECT_EQ(merged.Count(), distinct);
+
+  DataChunk out;
+  out.Initialize(types);
+  idx_t scanned = 0;
+  while (true) {
+    out.Reset();
+    const idx_t n = merged.Scan(scanned, out);
+    if (n == 0) {
+      break;
+    }
+    scanned += n;
+  }
+  EXPECT_EQ(scanned, distinct);
+}
+
+// Keys of integers only take their own path: NULL is a value of its own, distinct from 0, in each key column, and
+// the payload that shares a word with the key does not count.
+TEST(PRLHashTableTest, IntegerKeyGroupsWithNulls) {
+  std::vector<LogicalType> types{LogicalTypeId::INTEGER, LogicalTypeId::SMALLINT, LogicalTypeId::BIGINT,
+                                 LogicalTypeId::INTEGER};
+  PRLHashTable ht(types, 3, /*null_equal_keys=*/true);
+  std::set<std::tuple<OptInt, OptInt, OptInt>> expected;
+  std::mt19937 gen(3);
+  for (int round = 0; round < 5; round++) {
+    DataChunk rows;
+    rows.Initialize(types);
+    for (idx_t i = 0; i < STANDARD_VECTOR_SIZE; i++) {
+      const auto pick = [&](uint32_t range) {
+        return gen() % 4 == 0 ? OptInt{} : OptInt{static_cast<int32_t>(gen() % range) - 2};
+      };
+      const auto a = pick(20);
+      const auto b = pick(5);
+      const auto c = pick(6);
+      expected.emplace(a, b, c);
+      rows.SetValue(0, i, a.has_value() ? Value(*a) : Value::Null(LogicalTypeId::INTEGER));
+      rows.SetValue(1, i, b.has_value() ? Value(static_cast<int16_t>(*b)) : Value::Null(LogicalTypeId::SMALLINT));
+      rows.SetValue(2, i, c.has_value() ? Value(static_cast<int64_t>(*c)) : Value::Null(LogicalTypeId::BIGINT));
+      rows.SetValue(3, i, Value(static_cast<int32_t>(gen())));
+    }
+    rows.SetCardinality(STANDARD_VECTOR_SIZE);
+    InsertGroups(ht, rows, 3);
+    ASSERT_EQ(ht.Count(), expected.size());
+  }
+  DataChunk out;
+  out.Initialize(types);
+  std::set<std::tuple<OptInt, OptInt, OptInt>> found;
+  for (idx_t offset = 0;;) {
+    out.Reset();
+    const idx_t n = ht.Scan(offset, out);
+    if (n == 0) {
+      break;
+    }
+    for (idx_t i = 0; i < n; i++) {
+      const auto a = out.GetValue(0, i);
+      const auto b = out.GetValue(1, i);
+      const auto c = out.GetValue(2, i);
+      found.emplace(a.IsNull() ? OptInt{} : OptInt{a.GetAs<int32_t>()},
+                    b.IsNull() ? OptInt{} : OptInt{b.GetAs<int16_t>()},
+                    c.IsNull() ? OptInt{} : OptInt{static_cast<int32_t>(c.GetAs<int64_t>())});
+    }
+    offset += n;
+  }
+  EXPECT_EQ(found, expected);
 }
 
 }  // namespace bumblebee

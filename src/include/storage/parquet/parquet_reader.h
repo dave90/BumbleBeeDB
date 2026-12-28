@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "common/allocator.h"
+#include "common/limits.h"
 #include "storage/parquet/column_reader.h"
 #include "storage/parquet/parquet_file.h"
 #include "storage/parquet/parquet_file_metadata_cache.h"
@@ -64,6 +65,9 @@ struct ParquetReaderScanState {
   struct FilterStage {
     std::vector<idx_t> columns_;  // output-column indexes first needed by this step
     std::function<void(DataChunk &chunk, idx_t count, parquet_filter_t &mask)> filter_;
+    /** Optional, for a stage that reads one column and depends on nothing else: the same test on that
+     * column's values alone. Rows of a dictionary-encoded page are then filtered by this instead. */
+    ColumnReader::dictionary_filter_t dictionary_filter_{};
   };
 
   /** In-scan filter pushdown (empty = decode everything, the default). The scan runs the stages
@@ -110,8 +114,9 @@ class ParquetReader {
                       std::vector<idx_t> groups_to_read);
 
   /** @brief Decode the next chunk (up to STANDARD_VECTOR_SIZE rows) into `output`. Sets an empty
-   * cardinality when the scan is exhausted. */
-  void Scan(ParquetReaderScanState &state, DataChunk &output);
+   * cardinality when the scan is exhausted (`state.finished_`), or when the filters left no row of
+   * `max_batches` batches in a row. */
+  void Scan(ParquetReaderScanState &state, DataChunk &output, idx_t max_batches = NumericLimits<idx_t>::Maximum());
 
   /** @return Total rows in the file. */
   auto NumRows() -> idx_t;
@@ -125,10 +130,12 @@ class ParquetReader {
  private:
   void InitializeSchema();
   auto ScanInternal(ParquetReaderScanState &state, DataChunk &output) -> bool;
-  auto CreateReader(const format::FileMetaData *file_meta_data) -> std::unique_ptr<ColumnReader>;
-  auto CreateReaderRecursive(const format::FileMetaData *file_meta_data, idx_t depth, idx_t max_define,
-                             idx_t max_repeat, idx_t &next_schema_idx, idx_t &next_file_idx)
+  /** @param wanted The file columns to create a reader for (null = all). */
+  auto CreateReader(const format::FileMetaData *file_meta_data, const std::vector<bool> *wanted = nullptr)
       -> std::unique_ptr<ColumnReader>;
+  auto CreateReaderRecursive(const format::FileMetaData *file_meta_data, idx_t depth, idx_t max_define,
+                             idx_t max_repeat, idx_t &next_schema_idx, idx_t &next_file_idx,
+                             const std::vector<bool> *wanted) -> std::unique_ptr<ColumnReader>;
   auto GetGroup(ParquetReaderScanState &state) -> const format::RowGroup &;
   void PrepareRowGroupBuffer(ParquetReaderScanState &state, idx_t out_col_idx);
   auto DeriveLogicalType(const format::SchemaElement &s_ele) -> LogicalType;

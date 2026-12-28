@@ -1,0 +1,196 @@
+# A WHERE term that compares one string column with constants is tested once per dictionary entry, and
+# the pages of the other columns are skipped where no row passes. The file (written by pyarrow, in 3 row
+# groups with small pages) has: block, one value per 1500 rows, stored as runs; model, mostly '' with NULLs;
+# url, whose dictionary overflows, so that later pages are PLAIN; flag, booleans with NULLs; n with NULLs;
+# id and d, PLAIN. Expected values come from DuckDB over the same file.
+# fixture: strings_dict.parquet
+
+statement ok
+CREATE TABLE s () WITH (format='parquet', location='${TMPDIR}');
+
+query
+SELECT COUNT(*) FROM s;
+----
+12000
+
+query
+SELECT COUNT(*), SUM(id), COUNT(n), SUM(n), SUM(d) FROM s WHERE model <> '';
+----
+955 5776075 818 204620 2888037.5
+
+query rowsort
+SELECT model, COUNT(*), MIN(id), MAX(id), SUM(n) FROM s WHERE model <> '' GROUP BY model;
+----
+' nokia' 199 315 11930 42330
+'Nokia 3310' 186 285 11890 40765
+'a phone with a long name' 162 50 11895 32935
+'galaxy' 214 20 11975 46640
+'iphone' 194 35 11850 41950
+
+# A NULL never passes, whatever the comparison.
+query
+SELECT COUNT(*), COUNT(model) FROM s WHERE model = '';
+----
+10921 10921
+
+query
+SELECT COUNT(*) FROM s WHERE model IS NULL;
+----
+124
+
+query
+SELECT COUNT(*) FROM s WHERE model = NULL;
+----
+0
+
+query
+SELECT COUNT(*), SUM(id) FROM s WHERE 'iphone' = model;
+----
+194 1082295
+
+query
+SELECT COUNT(*), SUM(id) FROM s WHERE model > 'galaxy';
+----
+194 1082295
+
+query
+SELECT COUNT(*), SUM(id), SUM(n) FROM s WHERE model IN ('galaxy', 'iphone', 'none');
+----
+408 2498460 88590
+
+query
+SELECT COUNT(*), SUM(id) FROM s WHERE model NOT IN ('galaxy', '');
+----
+741 4359910
+
+query
+SELECT COUNT(*), SUM(id) FROM s WHERE model LIKE '%phone%';
+----
+356 2051420
+
+query
+SELECT COUNT(*), SUM(id) FROM s WHERE model NOT LIKE '%o%';
+----
+11135 66894368
+
+# Whole batches, and whole pages, that fail or pass as one run.
+query
+SELECT COUNT(*), SUM(id), SUM(n), SUM(d), COUNT(flag), MIN(url), MAX(url), MIN(model) FROM s WHERE block = 'block3';
+----
+1500 7874250 320500 3937125 1364 'http://example.com/1/xxxxxxxxxxxx' 'http://example.com/998/x' ''
+
+query
+SELECT COUNT(*), SUM(id), SUM(n), SUM(d), COUNT(model), MIN(url), MAX(url) FROM s WHERE block <> 'block3';
+----
+10500 64119750 2245715 32059875 10391 'http://example.com/0/' 'http://example.com/999/xxxxxxxxx'
+
+query rowsort
+SELECT flag, COUNT(*), SUM(id) FROM s WHERE block IN ('block1', 'block7') GROUP BY flag;
+----
+NULL 272 1835592
+false 1818 12271773
+true 910 6141135
+
+query
+SELECT COUNT(*) FROM s WHERE block = 'block33';
+----
+0
+
+# Dictionary pages and PLAIN pages in one column.
+query
+SELECT id, url FROM s WHERE url = 'http://example.com/17/xxx' ORDER BY id;
+----
+7543 'http://example.com/17/xxx'
+
+query
+SELECT COUNT(*), SUM(id), SUM(n) FROM s WHERE url LIKE '%/1%/xx';
+----
+341 2038107 71183
+
+query
+SELECT COUNT(*), SUM(id) FROM s WHERE url < 'http://example.com/15';
+----
+2228 13371776
+
+# A second term sees only the rows the first left; its column and the others are skipped otherwise.
+query
+SELECT COUNT(*), SUM(id), SUM(d) FROM s WHERE block = 'block5' AND model = 'galaxy' AND n > 100;
+----
+19 158520 79260
+
+query
+SELECT COUNT(*), SUM(id), COUNT(flag), SUM(n) FROM s WHERE id >= 7300 AND id < 7310;
+----
+10 73045 9 2436
+
+query
+SELECT id, block, model, code, url, flag, n, d FROM s WHERE id IN (3, 4999, 5000, 9998, 11999) ORDER BY id;
+----
+3 'block0' '' 'BB' 'http://example.com/2757/xxx' true 3 1.5
+4999 'block3' '' 'BB' 'http://example.com/2081/xxxxxxx' false 499 2499.5
+5000 'block3' '' 'BB' 'http://example.com/1000/xxxxxxxx' false 0 2500
+9998 'block6' '' 'CC' 'http://example.com/1162/x' false 498 4999
+11999 'block7' '' 'AA' 'http://example.com/1081/' false 499 5999.5
+
+query
+SELECT id, n, flag, d, url FROM s WHERE n = 499 AND flag ORDER BY id;
+----
+999 499 true 499.5 'http://example.com/81/xxxxxxxxxxx'
+3999 499 true 1999.5 'http://example.com/81/xxxxxxxx'
+5499 499 true 2749.5 'http://example.com/1581/'
+6999 499 true 3499.5 'http://example.com/81/xxxxx'
+8499 499 true 4249.5 'http://example.com/1581/xxxxxxxxxx'
+11499 499 true 5749.5 'http://example.com/1581/xxxxxxx'
+
+query
+SELECT COUNT(*), SUM(id) FROM s WHERE flag AND code = 'AA';
+----
+1208 7238589
+
+# Two columns, or anything but a column and constants, is tested row by row.
+query
+SELECT COUNT(*) FROM s WHERE model = block OR code = 'AA';
+----
+4070
+
+query
+SELECT COUNT(*) FROM s WHERE upper(model) = 'IPHONE';
+----
+194
+
+# Few rows per batch: they are merged into larger chunks, in order.
+query
+SELECT id, model FROM s WHERE model = 'Nokia 3310' AND code = 'BB' ORDER BY id LIMIT 8;
+----
+375 'Nokia 3310'
+520 'Nokia 3310'
+590 'Nokia 3310'
+705 'Nokia 3310'
+780 'Nokia 3310'
+1215 'Nokia 3310'
+1280 'Nokia 3310'
+1315 'Nokia 3310'
+
+query
+SELECT id FROM s WHERE model = 'galaxy' LIMIT 3;
+----
+20
+135
+140
+
+# The row ids of the rows found match, so the late fetch reads the right rows.
+query
+SELECT id, block, model, code, url, flag, n, d FROM s WHERE model = 'iphone' ORDER BY id DESC LIMIT 4;
+----
+11850 'block7' 'iphone' 'AA' 'http://example.com/150/xxxxxxx' true 350 5925
+11845 'block7' 'iphone' 'CC' 'http://example.com/2555/xx' false 345 5922.5
+11780 'block7' 'iphone' 'AA' 'http://example.com/820/xx' false 280 5890
+11770 'block7' 'iphone' 'AA' 'http://example.com/2630/xxxxx' NULL 270 5885
+
+query
+SELECT id, block, model, code, url, flag, n, d FROM s WHERE url LIKE '%xxxx' ORDER BY url, id LIMIT 4;
+----
+9000 'block6' 'a phone with a long name' 'BB' 'http://example.com/0/xxxx' true 0 4500
+6000 'block4' '' 'AA' 'http://example.com/0/xxxxxxx' true 0 3000
+3000 'block2' '' 'AA' 'http://example.com/0/xxxxxxxxxx' true 0 1500
+10679 'block7' '' 'CC' 'http://example.com/1/xxxxxx' false 179 5339.5

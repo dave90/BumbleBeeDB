@@ -33,7 +33,7 @@ namespace bumblebee {
  * Evicted rows are not erased eagerly; Reduce() compacts `payload_` (and the key bytes)
  * down to the live entries once enough dead rows accumulate, keeping memory O(limit).
  *
- * When the first sort key is an integer, a prefilter maps it to a monotonic order-code:
+ * When the first sort key is an integer or a string, a prefilter maps it to a monotonic order-code:
  * once the heap is full, rows (often whole chunks) whose first-column code cannot beat the
  * current worst entry are dropped before their sort keys are even built.
  */
@@ -78,7 +78,7 @@ class TopNHeap {
   /**
    * @brief The first sort key's order-code of the current worst kept row, once the heap is full:
    * a row whose first key codes higher can never enter. False while the heap is not full, the
-   * first key is not an integer, or the worst row's first key is NULL.
+   * first key has no order-code, or the worst row's first key is NULL.
    */
   auto Threshold(uint64_t &code) const -> bool {
     if (!prefilter_enabled_ || limit_ == 0 || heap_.size() < limit_ || !heap_.front().first_valid_) {
@@ -124,8 +124,8 @@ class TopNHeap {
   void SinkRows(DataChunk &input, DataChunk &keys, const SelectionVector *sel, idx_t count);
 
   /**
-   * @brief The value of row `i` of `v` (flat, integer) as a uint64 preserving sort order:
-   * a smaller code sorts earlier under the first key's ASC/DESC.
+   * @brief The value of row `i` of `v` (flat, integer or string) as a uint64 preserving sort order:
+   * a smaller code sorts earlier under the first key's ASC/DESC. Two different strings can share a code.
    */
   auto OrderCodeAt(Vector &v, idx_t i) const -> uint64_t;
 

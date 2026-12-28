@@ -12,6 +12,8 @@
 
 #include "storage/row/row_operations.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <type_traits>
@@ -389,6 +391,121 @@ auto RowOperations::Match(DataChunk &columns, VectorData col_data[], const RowLa
     match_sel.SetIndex(i, cur.GetIndex(i));
   }
   return remaining;
+}
+
+RowKeyComparator::RowKeyComparator(const RowLayout &layout, idx_t key_count) {
+  BUMBLEBEE_ASSERT(key_count > 0 && key_count <= layout.GetColumnCount(), "RowKeyComparator: no such key prefix");
+  bool wordwise = true;
+  for (idx_t c = 0; c < key_count; c++) {
+    const auto type = layout.GetTypes()[c].GetPhysicalType();
+    idx_t width = sizeof(StringHandle);
+    DispatchNumericPhysicalType(
+        type,
+        [&]<class T>() {
+          width = sizeof(T);
+          wordwise = wordwise && std::is_integral_v<T>;
+        },
+        [&]() { wordwise = false; });
+    columns_.push_back({type, layout.GetOffsets()[c], width});
+  }
+  if (!wordwise) {
+    return;
+  }
+  // The rows of a layout are a multiple of eight bytes wide, so the last word never reaches past one.
+  const idx_t key_end = columns_.back().offset_ + columns_.back().width_;
+  masks_.assign((key_end + sizeof(uint64_t) - 1) / sizeof(uint64_t), 0);
+  auto *mask_bytes = reinterpret_cast<data_ptr_t>(masks_.data());
+  std::memset(mask_bytes + layout.GetFlagWidth(), 0xFF, key_end - layout.GetFlagWidth());
+  for (idx_t c = 0; c < key_count; c++) {
+    mask_bytes[c >> 3] |= static_cast<uint8_t>(1U << (c & 7));
+  }
+}
+
+void RowKeyComparator::BuildKeyWords(DataChunk &keys, idx_t count, uint64_t *words) const {
+  BUMBLEBEE_ASSERT(IsWordwise(), "RowKeyComparator::BuildKeyWords: not an integer key");
+  const idx_t stride = masks_.size();
+  // Start from "every key column is valid"; the values are written over the zeros between.
+  std::array<data_t, sizeof(uint64_t)> valid_bits{};
+  for (idx_t w = 0; w < stride; w++) {
+    valid_bits.fill(0);
+    for (idx_t c = w * 64; c < std::min<idx_t>(columns_.size(), (w + 1) * 64); c++) {
+      valid_bits[(c >> 3) & 7] |= static_cast<uint8_t>(1U << (c & 7));
+    }
+    const auto start = Load<uint64_t>(valid_bits.data());
+    for (idx_t i = 0; i < count; i++) {
+      words[i * stride + w] = start;
+    }
+  }
+  const idx_t row_width = stride * sizeof(uint64_t);
+  for (idx_t c = 0; c < columns_.size(); c++) {
+    VectorData col;
+    keys.data_[c].Orrify(count, col);
+    auto *out = reinterpret_cast<data_ptr_t>(words) + columns_[c].offset_;
+    DispatchNumericPhysicalType(
+        columns_[c].type_,
+        [&]<class T>() {
+          const auto *data = reinterpret_cast<const T *>(col.data_);
+          if (col.validity_ == nullptr || col.validity_->AllValid()) {
+            for (idx_t i = 0; i < count; i++) {
+              Store<T>(data[col.sel_->GetIndex(i)], out + i * row_width);
+            }
+            return;
+          }
+          for (idx_t i = 0; i < count; i++) {
+            const idx_t row = col.sel_->GetIndex(i);
+            if (col.validity_->RowIsValid(row)) {
+              Store<T>(data[row], out + i * row_width);
+            } else {
+              reinterpret_cast<data_ptr_t>(words)[i * row_width + (c >> 3)] &= static_cast<uint8_t>(~(1U << (c & 7)));
+            }
+          }
+        },
+        [&]() { UNREACHABLE("RowKeyComparator::BuildKeyWords: not an integer"); });
+  }
+}
+
+auto RowKeyComparator::EqualByColumn(const_data_ptr_t a, const_data_ptr_t b) const -> bool {
+  for (idx_t c = 0; c < columns_.size(); c++) {
+    const auto &col = columns_[c];
+    const bool valid = RowIsValid(a, c);
+    if (valid != RowIsValid(b, c)) {
+      return false;
+    }
+    if (!valid) {
+      continue;
+    }
+    const auto *left = a + col.offset_;
+    const auto *right = b + col.offset_;
+    bool equal;
+    switch (col.type_) {
+      case PhysicalType::STRING: {
+        const auto l = Load<StringHandle>(left);
+        const auto r = Load<StringHandle>(right);
+        equal = l.length_ == r.length_ && KeyBytesEqual(reinterpret_cast<const char *>(a + l.offset_),
+                                                        reinterpret_cast<const char *>(b + r.offset_), l.length_);
+        break;
+      }
+      case PhysicalType::FLOAT: {
+        const auto l = Load<float>(left);
+        const auto r = Load<float>(right);
+        equal = l == r || (std::isnan(l) && std::isnan(r));
+        break;
+      }
+      case PhysicalType::DOUBLE: {
+        const auto l = Load<double>(left);
+        const auto r = Load<double>(right);
+        equal = l == r || (std::isnan(l) && std::isnan(r));
+        break;
+      }
+      default:
+        // Integers. (A key of a type no table can hold never gets here: scattering it has thrown.)
+        equal = std::memcmp(left, right, col.width_) == 0;
+    }
+    if (!equal) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace bumblebee

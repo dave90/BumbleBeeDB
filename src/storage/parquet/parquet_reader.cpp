@@ -187,8 +187,8 @@ auto ParquetReader::ResolveLogicalType(const format::SchemaElement &s_ele, idx_t
 }
 
 auto ParquetReader::CreateReaderRecursive(const format::FileMetaData *file_meta_data, idx_t depth, idx_t max_define,
-                                          idx_t max_repeat, idx_t &next_schema_idx, idx_t &next_file_idx)
-    -> std::unique_ptr<ColumnReader> {
+                                          idx_t max_repeat, idx_t &next_schema_idx, idx_t &next_file_idx,
+                                          const std::vector<bool> *wanted) -> std::unique_ptr<ColumnReader> {
   BUMBLEBEE_ASSERT(file_meta_data != nullptr, "parquet invariant violated");
   BUMBLEBEE_ASSERT(next_schema_idx < file_meta_data->schema.size(), "parquet invariant violated");
   auto &s_ele = file_meta_data->schema[next_schema_idx];
@@ -221,9 +221,10 @@ auto ParquetReader::CreateReaderRecursive(const format::FileMetaData *file_meta_
 
       auto &child_ele = file_meta_data->schema[next_schema_idx];
 
-      auto child_reader =
-          CreateReaderRecursive(file_meta_data, depth + 1, max_define, max_repeat, next_schema_idx, next_file_idx);
-      child_types.emplace_back(child_ele.name, child_reader->GetLogicalType());
+      auto child_reader = CreateReaderRecursive(file_meta_data, depth + 1, max_define, max_repeat, next_schema_idx,
+                                                next_file_idx, wanted);
+      child_types.emplace_back(child_ele.name, child_reader != nullptr ? child_reader->GetLogicalType()
+                                                                       : LogicalType(LogicalTypeId::UNKNOWN));
       child_readers.push_back(std::move(child_reader));
 
       c_idx++;
@@ -239,15 +240,20 @@ auto ParquetReader::CreateReaderRecursive(const format::FileMetaData *file_meta_
                                                 std::move(child_types));
   }
   // Leaf node.
+  if (wanted != nullptr && !(*wanted)[next_file_idx]) {
+    next_file_idx++;
+    return nullptr;
+  }
   auto type = ResolveLogicalType(s_ele, next_file_idx);
   return ColumnReader::CreateReader(*this, type, s_ele, next_file_idx++, max_define, max_repeat);
 }
 
-auto ParquetReader::CreateReader(const format::FileMetaData *file_meta_data) -> std::unique_ptr<ColumnReader> {
+auto ParquetReader::CreateReader(const format::FileMetaData *file_meta_data, const std::vector<bool> *wanted)
+    -> std::unique_ptr<ColumnReader> {
   idx_t next_schema_idx = 0;
   idx_t next_file_idx = 0;
 
-  auto ret = CreateReaderRecursive(file_meta_data, 0, 0, 0, next_schema_idx, next_file_idx);
+  auto ret = CreateReaderRecursive(file_meta_data, 0, 0, 0, next_schema_idx, next_file_idx, wanted);
   BUMBLEBEE_ASSERT(next_schema_idx == file_meta_data->schema.size() - 1, "parquet invariant violated");
   BUMBLEBEE_ASSERT(file_meta_data->row_groups.empty() ||
                    next_file_idx == file_meta_data->row_groups[0].columns.size(), "parquet invariant violated");
@@ -323,7 +329,14 @@ void ParquetReader::InitializeScan(ParquetReaderScanState &state, std::vector<id
   // instead of reopening the path: a writer unlinks the files it replaced right after committing,
   // and only an open handle keeps such a file readable for the scans that started before.
   state.thrift_file_proto_ = CreateThriftProtocol(allocator_, *file_handle_);
-  state.root_reader_ = CreateReader(GetFileMetadata());
+  // A scan has one reader tree per row group, so a wide file must not pay for the columns it does not read.
+  std::vector<bool> wanted(return_types_.size(), false);
+  for (const auto c : state.column_ids_) {
+    if (c != COLUMN_IDENTIFIER_ROW_ID) {
+      wanted[c] = true;
+    }
+  }
+  state.root_reader_ = CreateReader(GetFileMetadata(), &wanted);
 
   state.define_buf_.Resize(allocator_, STANDARD_VECTOR_SIZE);
   state.repeat_buf_.Resize(allocator_, STANDARD_VECTOR_SIZE);
@@ -340,8 +353,8 @@ void ParquetReader::InitializeScan(ParquetReaderScanState &state, std::vector<id
   }
 }
 
-void ParquetReader::Scan(ParquetReaderScanState &state, DataChunk &result) {
-  while (ScanInternal(state, result)) {
+void ParquetReader::Scan(ParquetReaderScanState &state, DataChunk &result, idx_t max_batches) {
+  for (idx_t batch = 0; batch < max_batches && ScanInternal(state, result); batch++) {
     if (result.GetSize() > 0) {
       break;
     }
@@ -386,7 +399,7 @@ auto ParquetReader::ScanInternal(ParquetReaderScanState &state, DataChunk &resul
   }
 
   parquet_filter_t filter_mask;
-  filter_mask.set();
+  filter_mask.SetFirst(this_output_chunk_rows);
 
   state.define_buf_.Zero();
   state.repeat_buf_.Zero();
@@ -400,21 +413,37 @@ auto ParquetReader::ScanInternal(ParquetReaderScanState &state, DataChunk &resul
   // of every failing row, so every later column (later stages' included) skips those rows.
   const bool pushdown = !state.filter_stages_.empty();
   for (auto &stage : state.filter_stages_) {
-    for (const auto out_col_idx : stage.columns_) {
-      root_reader->GetChildReader(state.column_ids_[out_col_idx])
-          ->Read(result.GetSize(), filter_mask, define_ptr, repeat_ptr, result.data_[out_col_idx]);
-    }
-    stage.filter_(result, this_output_chunk_rows, filter_mask);
-  }
-
-  for (idx_t out_col_idx = 0; out_col_idx < result.ColumnCount(); out_col_idx++) {
-    auto file_col_idx = state.column_ids_[out_col_idx];
-    if (file_col_idx == COLUMN_IDENTIFIER_ROW_ID) {
+    if (filter_mask.None()) {
+      for (const auto out_col_idx : stage.columns_) {
+        root_reader->GetChildReader(state.column_ids_[out_col_idx])->Skip(this_output_chunk_rows);
+      }
       continue;
     }
+    bool all_tested = false;
+    for (const auto out_col_idx : stage.columns_) {
+      auto *reader = root_reader->GetChildReader(state.column_ids_[out_col_idx]);
+      if (stage.dictionary_filter_) {
+        all_tested = reader->ReadFiltered(this_output_chunk_rows, filter_mask, define_ptr, repeat_ptr,
+                                          result.data_[out_col_idx], stage.dictionary_filter_);
+      } else {
+        reader->Read(this_output_chunk_rows, filter_mask, define_ptr, repeat_ptr, result.data_[out_col_idx]);
+      }
+    }
+    if (!all_tested && !filter_mask.None()) {
+      stage.filter_(result, this_output_chunk_rows, filter_mask);
+    }
+  }
+  const bool all_dropped = pushdown && filter_mask.None();
+
+  for (const auto out_col_idx : state.reset_columns_) {
+    const auto file_col_idx = state.column_ids_[out_col_idx];
     if (pushdown && std::find(state.filter_columns_.begin(), state.filter_columns_.end(), out_col_idx) !=
                         state.filter_columns_.end()) {
       continue;  // already decoded above
+    }
+    if (all_dropped) {
+      root_reader->GetChildReader(file_col_idx)->Skip(this_output_chunk_rows);
+      continue;
     }
     root_reader->GetChildReader(file_col_idx)
         ->Read(result.GetSize(), filter_mask, define_ptr, repeat_ptr, result.data_[out_col_idx]);
@@ -425,20 +454,15 @@ auto ParquetReader::ScanInternal(ParquetReaderScanState &state, DataChunk &resul
   // Emit only the surviving rows: the chunk leaves the scan already dense, so no Filter operator
   // is needed above it. (Constant vectors slice for free; dead rows in flat vectors were skipped,
   // not decoded, and the dictionary view never reads them.)
-  if (pushdown && !filter_mask.all()) {
+  if (all_dropped) {
+    // Leave the vectors flat (no dictionary churn) — the caller's retry loop re-reads them in place after
+    // a cheap partial reset.
+    result.SetCardinality(0);
+    return true;
+  }
+  if (pushdown && filter_mask.Count() < static_cast<idx_t>(this_output_chunk_rows)) {
     SelectionVector sel(this_output_chunk_rows);
-    idx_t approved = 0;
-    for (idx_t i = 0; i < this_output_chunk_rows; i++) {
-      if (filter_mask[i]) {
-        sel.SetIndex(approved++, i);
-      }
-    }
-    if (approved == 0) {
-      // Everything filtered: leave the vectors flat (no dictionary churn) — the caller's retry
-      // loop re-reads them in place after a cheap partial reset.
-      result.SetCardinality(0);
-      return true;
-    }
+    const idx_t approved = filter_mask.Select(this_output_chunk_rows, sel);
     result.Slice(sel, approved);
   }
   return true;

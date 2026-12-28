@@ -148,6 +148,22 @@ class PRLHashTable {
                           SelectionVector *new_group_sel = nullptr, idx_t *new_group_count = nullptr);
 
   /**
+   * @brief Group mode: index rows that another table of the same layout holds, without copying them.
+   *
+   * This is how the partitions of several tables are merged. The first row of each key becomes its group's
+   * row, where it is: it is counted and scanned like a row of this table. A later row of the same key is
+   * reported, for the caller to combine its payload into the group's. The other table must outlive this one.
+   * Only for a table with `null_equal_keys`, without `PartitionRows`.
+   *
+   * @param rows The rows to index, with their key hashes.
+   * @param count How many: at most STANDARD_VECTOR_SIZE.
+   * @param duplicates Out: the rows whose key was there already (room for `count`).
+   * @param groups Out: the group row of each of `duplicates` (same).
+   * @return How many duplicates there are.
+   */
+  auto AdoptRows(const HTEntry *rows, idx_t count, data_ptr_t *duplicates, data_ptr_t *groups) -> idx_t;
+
+  /**
    * @brief Join mode: append the selected rows unconditionally (no key deduplication).
    *
    * @param hashes The key hash of every row of `rows`, indexed by input row (flat UBIGINT vector).
@@ -327,11 +343,8 @@ class PRLHashTable {
    */
   void PartitionRows(idx_t partition_count, idx_t shift);
 
-  /** One partition's rows (partitioned-rows mode): addresses and key hashes, parallel, in insertion order. */
-  struct PartitionRowSet {
-    std::vector<data_ptr_t> addrs_;
-    std::vector<hash_t> hashes_;
-  };
+  /** One partition's rows (partitioned-rows mode) with their key hashes, in insertion order. */
+  using PartitionRowSet = std::vector<HTEntry>;
 
   /** @return Partition `p`'s rows; the caller may move them out once it is done inserting. */
   auto PartitionRowsOf(idx_t p) -> PartitionRowSet & { return part_rows_[p]; }
@@ -342,7 +355,8 @@ class PRLHashTable {
    * the directory instead (rows, hashes and partition lists stay).
    *
    * Turns the table into a cache-resident pre-aggregation: later rows of an already-seen group may
-   * then create a second row for it, so the table's rows are no longer one per group — the caller
+   * then create a second row for it (and when nearly all rows of a full directory were new, the next
+   * ones are not even looked up for a while), so the table's rows are no longer one per group — the caller
    * must merge them by key afterwards (the aggregate's per-partition merge does). Requires
    * `PartitionRows` mode; call before any insert.
    */
@@ -361,6 +375,47 @@ class PRLHashTable {
  private:
   /** What a build task should at least have to do, to be worth scheduling. */
   static constexpr idx_t BUILD_ROWS_PER_TASK = 128 * 1024;
+  /** A capped directory that filled up with at least this share of new rows is not used for the next rows... */
+  static constexpr double APPEND_MIN_NEW = 0.9;
+  /** ...as many as this many times its slots... */
+  static constexpr idx_t APPEND_CAPACITIES = 8;
+  /** ...except for one batch in this many: if its keys repeat, all rows are looked up again. */
+  static constexpr idx_t APPEND_SAMPLE = 8;
+
+  /** @brief `FindOrCreateGroups` for keys of integers only: every row is looked up, compared and created in one go. */
+  void FindOrCreateWordGroups(const hash_t *hashes, DataChunk &groups, data_ptr_t *addresses);
+  template <idx_t WORDS>
+  void ProbeWordGroups(const hash_t *hashes, idx_t count, data_ptr_t *addresses);
+  /** Where the next row of a partition goes. */
+  struct PartitionCursor {
+    data_ptr_t block_{nullptr};
+    idx_t used_{0};
+    idx_t capacity_{0};
+  };
+  /** @brief Start a new block for a partition, with room for `size` bytes. */
+  void GrowPartition(PartitionCursor &cursor, idx_t size);
+  /** @brief Allocate and list the row of a new group (in its partition, if there are any). */
+  auto NewGroupRow(hash_t hash, idx_t size) -> data_ptr_t {
+    count_++;
+    if (part_cursors_.empty()) {
+      auto *row = AllocateRow(size);
+      row_addrs_.push_back(row);
+      row_hashes_.push_back(hash);
+      return row;
+    }
+    const idx_t p = static_cast<idx_t>(hash >> part_shift_) & (part_cursors_.size() - 1);
+    auto &cursor = part_cursors_[p];
+    if (cursor.used_ + size > cursor.capacity_) {
+      GrowPartition(cursor, size);
+    }
+    auto *row = cursor.block_ + cursor.used_;
+    cursor.used_ += size;
+    part_rows_[p].push_back(HTEntry{hash, row});
+    dir_count_++;
+    return row;
+  }
+  /** @brief Give every row a group of its own, without a look at the directory. */
+  void AppendWordGroups(const hash_t *hashes, idx_t count, data_ptr_t *addresses);
 
   /** @brief Bump-allocate `size` bytes for one row. */
   auto AllocateRow(idx_t size) -> data_ptr_t;
@@ -385,7 +440,6 @@ class PRLHashTable {
   void LinkRowAnywhere(hash_t hash, data_ptr_t row);
   /** @brief Replace the directory by an empty one. */
   void AllocateDirectory(idx_t capacity);
-  auto AllocatePartitionRow(idx_t size, idx_t partition) -> data_ptr_t;
 
   /** @brief The byte size of every row of `chunk`: the fixed width plus its varlen payloads. */
   auto ComputeRowSizes(DataChunk &chunk) const -> std::vector<uint32_t>;
@@ -394,6 +448,7 @@ class PRLHashTable {
   idx_t key_count_;
   bool null_equal_keys_;
   RowLayout layout_;
+  RowKeyComparator keys_equal_;
 
   idx_t capacity_{0};
   hash_t bitmask_{0};
@@ -417,17 +472,21 @@ class PRLHashTable {
   /** Every row's key hash, parallel to `row_addrs_` — lets `BuildDirectory` run without key bytes. */
   std::vector<hash_t> row_hashes_;
   /** Partitioned-rows mode (see `PartitionRows`): one bump cursor and one row-index list per partition. */
-  struct PartitionCursor {
-    data_ptr_t block_{nullptr};
-    idx_t used_{0};
-    idx_t capacity_{0};
-  };
   std::vector<PartitionCursor> part_cursors_;
   std::vector<PartitionRowSet> part_rows_;
   idx_t part_shift_{0};
   /** CapDirectory: the directory's slot cap (0 = uncapped) and how many slots are occupied now. */
   idx_t dir_cap_{0};
   idx_t dir_count_{0};
+  /** CapDirectory: the rows looked up since the directory was last cleared. */
+  idx_t dir_lookups_{0};
+  /** CapDirectory: the rows still to append without a lookup, because nearly all the last ones were new. */
+  idx_t append_rows_{0};
+  idx_t appended_batches_{0};
+  /** FindOrCreateWordGroups: the input keys as row words, a new row's payload, the input rows that made a group. */
+  std::vector<uint64_t> key_words_;
+  std::vector<uint64_t> new_row_;
+  std::vector<sel_t> created_;
   /** True while rows appended by `AppendUnbuilt`/`Merge` are missing from the directory. */
   bool directory_stale_{false};
 
