@@ -177,10 +177,10 @@ auto PhysicalParquetRowFetch::GetData(ExecutionContext & /*context*/, DataChunk 
     const int64_t group_rid = MakeParquetRid(morsel.file_idx_, morsel.file_row_start_);
     ls.state_->filter_stages_.push_back(
         {{}, [&ls, rows, group_rid](DataChunk & /*chunk*/, idx_t count, parquet_filter_t &mask) {
-           mask.reset();
+           mask.ClearAll();
            const int64_t batch_rid = group_rid + static_cast<int64_t>(ls.state_->group_offset_);
            while (ls.next_row_ < ls.end_row_ && rows[ls.next_row_] < batch_rid + static_cast<int64_t>(count)) {
-             mask.set(static_cast<idx_t>(rows[ls.next_row_++] - batch_rid));
+             mask.Set(static_cast<idx_t>(rows[ls.next_row_++] - batch_rid));
            }
          }});
   }

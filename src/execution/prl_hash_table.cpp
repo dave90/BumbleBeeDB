@@ -37,6 +37,12 @@ static auto NextPowerOfTwo(idx_t n) -> idx_t {
   return p;
 }
 
+static auto MakeLayout(const std::vector<LogicalType> &types) -> RowLayout {
+  RowLayout layout;
+  layout.Initialize(types);
+  return layout;
+}
+
 auto PRLHashTable::NonNullKeyRows(DataChunk &key_chunk, SelectionVector &sel) -> idx_t {
   // Fast path — the overwhelmingly common one, and the one a 30M-row probe pays per chunk: no key
   // column holds a NULL at all, so every row qualifies and the per-row `RowIsValid` (an
@@ -72,10 +78,11 @@ auto PRLHashTable::NonNullKeyRows(DataChunk &key_chunk, SelectionVector &sel) ->
 
 PRLHashTable::PRLHashTable(std::vector<LogicalType> types, idx_t key_count, bool null_equal_keys,
                            idx_t initial_capacity)
-    : types_(std::move(types)), key_count_(key_count), null_equal_keys_(null_equal_keys) {
-  BUMBLEBEE_ASSERT(!types_.empty() && key_count_ > 0 && key_count_ <= types_.size(),
-                   "PRLHashTable: the key prefix must name at least one leading column");
-  layout_.Initialize(types_);
+    : types_(std::move(types)),
+      key_count_(key_count),
+      null_equal_keys_(null_equal_keys),
+      layout_(MakeLayout(types_)),
+      keys_equal_(layout_, key_count) {
   Resize(std::max<idx_t>(NextPowerOfTwo(initial_capacity), INITIAL_CAPACITY));
 }
 
@@ -249,6 +256,18 @@ void PRLHashTable::FindOrCreateGroups(Vector &hashes, DataChunk &groups, Vector 
   hashes.Normalify(count);
   auto hash_data = FlatVector::GetData<hash_t>(hashes);
   auto addr_data = FlatVector::GetData<data_ptr_t>(addresses);
+  if (null_equal_keys_ && layout_.AllConstant() && keys_equal_.IsWordwise()) {
+    FindOrCreateWordGroups(hash_data, groups, addr_data);
+    if (new_group_sel != nullptr) {
+      for (idx_t i = 0; i < created_.size(); i++) {
+        new_group_sel->SetIndex(i, created_[i]);
+      }
+    }
+    if (new_group_count != nullptr) {
+      *new_group_count = created_.size();
+    }
+    return;
+  }
   auto col_data = groups.Orrify();
   const auto sizes = ComputeRowSizes(groups);
 
@@ -279,22 +298,10 @@ void PRLHashTable::FindOrCreateGroups(Vector &hashes, DataChunk &groups, Vector 
       const idx_t idx = sel.GetIndex(i);
       auto &entry = directory_[buckets[idx]];
       if (entry.row_ == nullptr) {
-        data_ptr_t row;
-        if (part_cursors_.empty()) {
-          row = AllocateRow(sizes[idx]);
-          row_addrs_.push_back(row);
-          row_hashes_.push_back(hash_data[idx]);
-        } else {
-          const idx_t p = static_cast<idx_t>(hash_data[idx] >> part_shift_) & (part_cursors_.size() - 1);
-          row = AllocatePartitionRow(sizes[idx], p);
-          part_rows_[p].addrs_.push_back(row);
-          part_rows_[p].hashes_.push_back(hash_data[idx]);
-          dir_count_++;
-        }
+        const auto row = NewGroupRow(hash_data[idx], sizes[idx]);
         entry.hash_ = hash_data[idx];
         entry.row_ = row;
         addr_data[idx] = row;
-        count_++;
         empty_sel.SetIndex(n_new++, idx);
         if (new_group_sel != nullptr) {
           new_group_sel->SetIndex(created, idx);
@@ -330,6 +337,166 @@ void PRLHashTable::FindOrCreateGroups(Vector &hashes, DataChunk &groups, Vector 
   if (new_group_count != nullptr) {
     *new_group_count = created;
   }
+}
+
+auto PRLHashTable::NewGroupRow(hash_t hash, idx_t size) -> data_ptr_t {
+  count_++;
+  if (part_cursors_.empty()) {
+    auto *row = AllocateRow(size);
+    row_addrs_.push_back(row);
+    row_hashes_.push_back(hash);
+    return row;
+  }
+  const idx_t p = static_cast<idx_t>(hash >> part_shift_) & (part_cursors_.size() - 1);
+  auto *row = AllocatePartitionRow(size, p);
+  part_rows_[p].push_back(HTEntry{hash, row});
+  dir_count_++;
+  return row;
+}
+
+void PRLHashTable::FindOrCreateWordGroups(const hash_t *hashes, DataChunk &groups, data_ptr_t *addresses) {
+  const idx_t count = groups.GetSize();
+  const idx_t words = keys_equal_.KeyWords();
+  key_words_.resize(std::max<idx_t>(key_words_.size(), count * words));
+  keys_equal_.BuildKeyWords(groups, count, key_words_.data());
+  created_.clear();
+
+  // An aggregate starts every group with the same payload: take it from a row built once per call.
+  bool same_payload = true;
+  for (idx_t c = key_count_; c < types_.size(); c++) {
+    same_payload = same_payload && groups.data_[c].GetVectorType() == VectorType::CONSTANT_VECTOR;
+  }
+  new_row_.assign(layout_.GetFixedRowWidth() / sizeof(uint64_t), 0);
+  SelectionVector identity;
+  if (same_payload && types_.size() > key_count_) {
+    auto *row = reinterpret_cast<data_ptr_t>(new_row_.data());
+    Vector rows{LogicalType{LogicalTypeId::UBIGINT}, reinterpret_cast<data_ptr_t>(&row)};
+    RowOperations::Scatter(groups, layout_, rows, identity, 1);
+    for (idx_t w = 0; w < words; w++) {
+      new_row_[w] &= ~keys_equal_.KeyMask(w);
+    }
+  }
+
+  switch (words) {
+    case 1:
+      ProbeWordGroups<1>(hashes, count, addresses);
+      break;
+    case 2:
+      ProbeWordGroups<2>(hashes, count, addresses);
+      break;
+    default:
+      ProbeWordGroups<0>(hashes, count, addresses);
+  }
+
+  if (!same_payload) {
+    // Write all the columns, then the key again: a NULL key's slot must hold zeros.
+    Vector rows{LogicalType{LogicalTypeId::UBIGINT}, reinterpret_cast<data_ptr_t>(addresses)};
+    SelectionVector sel(created_.data());
+    RowOperations::Scatter(groups, layout_, rows, sel, created_.size());
+    for (const auto i : created_) {
+      for (idx_t w = 0; w < words; w++) {
+        auto *word = addresses[i] + w * sizeof(uint64_t);
+        Store<uint64_t>((Load<uint64_t>(word) & ~keys_equal_.KeyMask(w)) | key_words_[i * words + w], word);
+      }
+    }
+  }
+}
+
+template <idx_t WORDS>
+void PRLHashTable::ProbeWordGroups(const hash_t *hashes, idx_t count, data_ptr_t *addresses) {
+  // Slot and group row are random cache misses in a large table: fetch the slot well ahead, and the row it
+  // names a little later, when the slot has arrived.
+  static constexpr idx_t SLOT_DISTANCE = 32;
+  static constexpr idx_t ROW_DISTANCE = 12;
+  const idx_t words = WORDS == 0 ? keys_equal_.KeyWords() : WORDS;
+  const idx_t row_words = new_row_.size();
+  const hash_t mask = bitmask_;
+  auto *directory = directory_.get();
+  const auto *key = key_words_.data();
+  for (idx_t i = 0; i < count; i++, key += words) {
+    if (i + SLOT_DISTANCE < count) {
+      __builtin_prefetch(directory + (hashes[i + SLOT_DISTANCE] & mask), 1);
+      __builtin_prefetch(directory[hashes[i + ROW_DISTANCE] & mask].row_);
+    }
+    const hash_t hash = hashes[i];
+    idx_t slot = hash & mask;
+    while (true) {
+      auto &entry = directory[slot];
+      if (entry.row_ == nullptr) {
+        auto *row = NewGroupRow(hash, row_words * sizeof(uint64_t));
+        for (idx_t w = 0; w < row_words; w++) {
+          Store<uint64_t>(w < words ? new_row_[w] | key[w] : new_row_[w], row + w * sizeof(uint64_t));
+        }
+        entry = HTEntry{hash, row};
+        addresses[i] = row;
+        created_.push_back(static_cast<sel_t>(i));
+        break;
+      }
+      if (entry.hash_ == hash && keys_equal_.WordsEqual<WORDS>(entry.row_, reinterpret_cast<const_data_ptr_t>(key))) {
+        addresses[i] = entry.row_;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
+}
+
+auto PRLHashTable::AdoptRows(const HTEntry *rows, idx_t count, data_ptr_t *duplicates, data_ptr_t *groups) -> idx_t {
+  BUMBLEBEE_ASSERT(null_equal_keys_ && part_cursors_.empty(), "PRLHashTable::AdoptRows: not a merge table");
+  while (count_ + count >= capacity_ ||
+         static_cast<float>(count_ + count) / static_cast<float>(capacity_) > LOAD_FACTOR) {
+    Resize(capacity_ * 2);
+  }
+  // A block at a time, in three passes, so that the cache misses of a whole block overlap: prefetch the
+  // slots, find each row's slot (and prefetch the group row it names), compare the keys.
+  static constexpr idx_t BLOCK = 32;
+  std::array<idx_t, BLOCK> slots;
+  std::array<idx_t, BLOCK> pending;
+  auto *directory = directory_.get();
+  idx_t found = 0;
+  for (idx_t base = 0; base < count; base += BLOCK) {
+    const idx_t n = std::min<idx_t>(BLOCK, count - base);
+    for (idx_t i = 0; i < n; i++) {
+      slots[i] = rows[base + i].hash_ & bitmask_;
+      __builtin_prefetch(directory + slots[i], 1);
+    }
+    // Stops at a slot with the row's hash, or takes the empty one. Returns false when it took one.
+    const auto probe = [&](idx_t i) -> bool {
+      const hash_t hash = rows[base + i].hash_;
+      idx_t slot = slots[i];
+      while (directory[slot].row_ != nullptr && directory[slot].hash_ != hash) {
+        slot = (slot + 1) & bitmask_;
+      }
+      slots[i] = slot;
+      if (directory[slot].row_ != nullptr) {
+        return true;
+      }
+      directory[slot] = rows[base + i];
+      row_addrs_.push_back(rows[base + i].row_);
+      count_++;
+      return false;
+    };
+    idx_t n_pending = 0;
+    for (idx_t i = 0; i < n; i++) {
+      if (probe(i)) {
+        __builtin_prefetch(directory[slots[i]].row_, 1);
+        pending[n_pending++] = i;
+      }
+    }
+    for (idx_t k = 0; k < n_pending; k++) {
+      const idx_t i = pending[k];
+      do {
+        if (auto *group = directory[slots[i]].row_; keys_equal_(group, rows[base + i].row_)) {
+          duplicates[found] = rows[base + i].row_;
+          groups[found] = group;
+          found++;
+          break;
+        }
+        slots[i] = (slots[i] + 1) & bitmask_;  // another key with the same hash: look further
+      } while (probe(i));
+    }
+  }
+  return found;
 }
 
 void PRLHashTable::Append(Vector &hashes, DataChunk &rows, const SelectionVector &sel, idx_t count) {

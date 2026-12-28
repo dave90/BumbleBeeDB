@@ -329,15 +329,14 @@ TEST(PRLHashTableTest, PartitionRowsListsEveryRowUnderItsHashPartition) {
   std::vector<int> seen(kGroups, 0);
   for (idx_t p = 0; p < kParts; p++) {
     const auto &rows = ht.PartitionRowsOf(p);
-    ASSERT_EQ(rows.addrs_.size(), rows.hashes_.size());
-    for (idx_t k = 0; k < rows.addrs_.size(); k++) {
-      const auto key = Load<int32_t>(rows.addrs_[k] + ht.GetLayout().GetOffsets()[0]);
+    for (idx_t k = 0; k < rows.size(); k++) {
+      const auto key = Load<int32_t>(rows[k].row_ + ht.GetLayout().GetOffsets()[0]);
       ASSERT_GE(key, 0);
       ASSERT_LT(key, static_cast<int32_t>(kGroups));
       seen[key]++;
-      EXPECT_EQ((rows.hashes_[k] >> kShift) & (kParts - 1), p) << "row filed under the wrong partition";
+      EXPECT_EQ((rows[k].hash_ >> kShift) & (kParts - 1), p) << "row filed under the wrong partition";
       if (k > 0) {
-        EXPECT_LT(Load<int32_t>(rows.addrs_[k - 1] + ht.GetLayout().GetOffsets()[0]), key)
+        EXPECT_LT(Load<int32_t>(rows[k - 1].row_ + ht.GetLayout().GetOffsets()[0]), key)
             << "a partition's rows are listed in insertion order";
       }
     }
@@ -374,7 +373,7 @@ TEST(PRLHashTableTest, CapDirectoryClearsInsteadOfGrowing) {
   std::vector<int> per_key(kKeys, 0);
   const auto &offsets = ht.GetLayout().GetOffsets();
   for (idx_t p = 0; p < 4; p++) {
-    for (const auto row : ht.PartitionRowsOf(p).addrs_) {
+    for (const auto &[hash, row] : ht.PartitionRowsOf(p)) {
       const auto k = Load<int32_t>(row + offsets[0]);
       ASSERT_EQ(Load<int64_t>(row + offsets[1]), static_cast<int64_t>(k) * 10);
       per_key[k]++;

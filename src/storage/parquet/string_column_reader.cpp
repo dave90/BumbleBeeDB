@@ -88,6 +88,18 @@ void StringColumnReader::Dictionary(std::shared_ptr<ByteBuffer> data, idx_t num_
   }
 }
 
+void StringColumnReader::Offsets(uint32_t *offsets, uint8_t *defines, idx_t num_values, parquet_filter_t &filter,
+                                 idx_t result_offset, Vector &result) {
+  if (!AllDefined(defines, result_offset, num_values)) {
+    TemplatedColumnReader<string_t, StringParquetValueConversion>::Offsets(offsets, defines, num_values, filter,
+                                                                           result_offset, result);
+    return;
+  }
+  const auto *dict = dict_strings_.get();
+  auto *out = FlatVector::GetData<string_t>(result);
+  filter.ForEach(result_offset, num_values, [&](idx_t row) { out[row] = dict[offsets[row - result_offset]]; });
+}
+
 void StringColumnReader::DictReference(Vector &result) {
   StringVector::AddBuffer(result, vector_data_mngr_ptr_t(new ParquetStringVectorBuffer(dict_)));
 }

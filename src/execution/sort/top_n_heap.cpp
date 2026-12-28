@@ -13,6 +13,7 @@
 #include "execution/sort/top_n_heap.h"
 
 #include <algorithm>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,46 @@ static void PrefilterCodes(const T *data, const ValidityMask &validity, uint64_t
   }
 }
 
+/** @brief The first eight bytes of `s`'s ascending sort key, without the leading non-NULL marker, as a
+ * big-endian number: strings compare like their codes, except that equal codes decide nothing. As in the sort
+ * key, every byte is shifted up by one and the end of the string is a zero. */
+static auto StringOrderCode(const string_t &s) -> uint64_t {
+  static constexpr uint64_t LOW_BITS = 0x7F7F7F7F7F7F7F7FULL;
+  static constexpr uint64_t ONES = 0x0101010101010101ULL;
+  const idx_t size = s.Size();
+  if (size == 0) {
+    return 0;
+  }
+  uint64_t bytes;
+  // An inlined string has twelve bytes to read from, so the load never leaves the handle.
+  std::memcpy(&bytes, s.GetDataUnsafe(), sizeof(bytes));
+  // Add one to every byte at once, without carrying from one into the next.
+  bytes = ((bytes & LOW_BITS) + ONES) ^ (bytes & ~LOW_BITS);
+  if (size < sizeof(bytes)) {
+    bytes &= (uint64_t{1} << (size * 8)) - 1;  // little-endian: the string's bytes are the low ones
+  }
+  return __builtin_bswap64(bytes);
+}
+
+/** @brief PrefilterCodes for a string key, read through its selection: a filtered scan emits a dictionary,
+ * and flattening it would copy rows this loop is about to drop. */
+static void PrefilterStrings(const VectorData &keys, uint64_t threshold, bool desc, idx_t count, SelectionVector &sel,
+                             idx_t &nc) {
+  const auto *data = reinterpret_cast<const string_t *>(keys.data_);
+  const bool all_valid = keys.validity_ == nullptr || keys.validity_->AllValid();
+  for (idx_t i = 0; i < count; i++) {
+    const idx_t row = keys.sel_->GetIndex(i);
+    if (!all_valid && !keys.validity_->RowIsValid(row)) {
+      sel.SetIndex(nc++, i);
+      continue;
+    }
+    const uint64_t code = StringOrderCode(data[row]);
+    if ((desc ? ~code : code) <= threshold) {
+      sel.SetIndex(nc++, i);
+    }
+  }
+}
+
 TopNHeap::TopNHeap(const std::vector<LogicalType> &payload_types, const std::vector<LogicalType> &key_types,
                    const std::vector<OrderModifiers> &modifiers, idx_t limit)
     : modifiers_(modifiers),
@@ -51,9 +92,9 @@ TopNHeap::TopNHeap(const std::vector<LogicalType> &payload_types, const std::vec
   payload_.Initialize(payload_types);
   heap_.reserve(MinValue<idx_t>(limit_, STANDARD_VECTOR_SIZE));
 
-  // Enable the first-column prefilter only for integer first sort columns, where a
-  // monotonic order-code can be derived cheaply (covers counts, dates/timestamps and
-  // integer keys). Other types always take the full path.
+  // Enable the first-column prefilter only where a monotonic order-code can be derived cheaply:
+  // integers (counts, dates/timestamps and integer keys) and strings, which are coded by their
+  // first bytes. Other types always take the full path.
   if (!key_types.empty()) {
     first_type_ = key_types[0].GetPhysicalType();
     first_desc_ = modifiers_[0].order_type_ == OrderType::DESCENDING;
@@ -66,6 +107,7 @@ TopNHeap::TopNHeap(const std::vector<LogicalType> &payload_types, const std::vec
       case PhysicalType::USMALLINT:
       case PhysicalType::UINTEGER:
       case PhysicalType::UBIGINT:
+      case PhysicalType::STRING:
         prefilter_enabled_ = true;
         break;
       default:
@@ -104,6 +146,9 @@ auto TopNHeap::OrderCodeAt(Vector &v, idx_t i) const -> uint64_t {
     case PhysicalType::UBIGINT:
       code = FlatVector::GetData<uint64_t>(v)[i];
       break;
+    case PhysicalType::STRING:
+      code = StringOrderCode(FlatVector::GetData<string_t>(v)[i]);
+      break;
     default:
       return 0;  // unreachable: only called when prefilter_enabled_
   }
@@ -119,7 +164,8 @@ void TopNHeap::Sink(DataChunk &input, DataChunk &keys) {
   // through FlatVector. The remaining key columns go through CreateSortKey, which Orrifies any
   // encoding itself; materializing them here (a dictionary STRING column from a filtered scan,
   // say) would copy every row just to throw most of them away at the prefilter.
-  if (prefilter_enabled_) {
+  const bool prefilter = prefilter_enabled_ && heap_.size() >= limit_ && heap_.front().first_valid_;
+  if (prefilter_enabled_ && !(prefilter && first_type_ == PhysicalType::STRING)) {
     keys.data_[0].Normalify(count);
   }
 
@@ -127,12 +173,18 @@ void TopNHeap::Sink(DataChunk &input, DataChunk &keys) {
   // threshold (the worst kept entry) can still qualify — a strictly larger code sorts
   // strictly after the threshold on the dominant column — so their sort keys are never
   // built. NULL rows cannot be ruled out cheaply and stay candidates.
-  if (prefilter_enabled_ && heap_.size() >= limit_ && heap_.front().first_valid_) {
+  if (prefilter) {
     const uint64_t threshold = heap_.front().first_code_;
-    Vector &first = keys.data_[0];  // flat: the chunk was just Normalified
+    Vector &first = keys.data_[0];  // flat unless it is a string
     const auto &validity = FlatVector::Validity(first);
     idx_t nc = 0;
     switch (first_type_) {
+      case PhysicalType::STRING: {
+        VectorData first_data;
+        first.Orrify(count, first_data);
+        PrefilterStrings(first_data, threshold, first_desc_, count, cand_sel_, nc);
+        break;
+      }
       case PhysicalType::TINYINT:
         PrefilterCodes<int8_t, true>(FlatVector::GetData<int8_t>(first), validity, threshold, first_desc_, count,
                                      cand_sel_, nc);
@@ -186,6 +238,7 @@ void TopNHeap::Sink(DataChunk &input, DataChunk &keys) {
       return;
     }
     // nc == count: every row is a candidate, fall through to the full path.
+    first.Normalify(count);
   }
 
   SinkRows(input, keys, nullptr, count);

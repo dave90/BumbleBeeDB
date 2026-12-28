@@ -69,6 +69,44 @@ class RleBpDecoder {
     }
   }
 
+  /**
+   * @brief Consume the next `count` values if they all are one repeated value.
+   *
+   * @param value Out: that value.
+   * @return False, with nothing consumed, if they are not stored as part of one run.
+   */
+  auto TakeRun(uint32_t count, uint32_t &value) -> bool {
+    if (repeat_count_ == 0 && literal_count_ == 0) {
+      NextCounts();
+    }
+    if (repeat_count_ < count) {
+      return false;
+    }
+    value = static_cast<uint32_t>(current_value_);
+    repeat_count_ -= count;
+    return true;
+  }
+
+  /** @brief Consume the next `count` values without decoding them. */
+  void Skip(idx_t count) {
+    while (count > 0) {
+      if (repeat_count_ > 0) {
+        const auto skipped = MinValue<idx_t>(count, repeat_count_);
+        repeat_count_ -= static_cast<uint32_t>(skipped);
+        count -= skipped;
+      } else if (literal_count_ > 0) {
+        const auto skipped = MinValue<idx_t>(count, literal_count_);
+        const idx_t bits = static_cast<idx_t>(bitpack_pos_) + skipped * static_cast<idx_t>(bit_width_);
+        buffer_.Inc(bits >> 3);
+        bitpack_pos_ = static_cast<int8_t>(bits & 7);
+        literal_count_ -= static_cast<uint32_t>(skipped);
+        count -= skipped;
+      } else {
+        NextCounts();
+      }
+    }
+  }
+
  private:
   ByteBuffer buffer_;
 

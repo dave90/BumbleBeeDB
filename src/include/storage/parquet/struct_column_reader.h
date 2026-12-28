@@ -36,16 +36,18 @@ class StructColumnReader : public ColumnReader {
     BUMBLEBEE_ASSERT(!child_readers_.empty(), "parquet invariant violated");
   }
 
+  /** @return The reader of file column `child_idx`, which the scan must have asked for. */
   auto GetChildReader(idx_t child_idx) -> ColumnReader * { return child_readers_[child_idx].get(); }
 
   void InitializeRead(const std::vector<ColumnChunk> &columns, TProtocol &protocol) override {
     for (auto &child : child_readers_) {
-      child->InitializeRead(columns, protocol);
+      if (child != nullptr) {
+        child->InitializeRead(columns, protocol);
+      }
     }
   }
 
-  auto GroupRowsAvailable() -> idx_t override { return child_readers_[0]->GroupRowsAvailable(); }
-
+  /** One per file column; null for a column the scan does not read. */
   std::vector<std::unique_ptr<ColumnReader>> child_readers_;
   child_list_t<LogicalType> child_types_;
 };

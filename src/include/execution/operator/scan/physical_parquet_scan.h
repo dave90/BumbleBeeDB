@@ -92,6 +92,8 @@ class PhysicalParquetScan : public PhysicalOperator {
   /** Columns some operator above reads (empty = all): only these are decoded; the rest of the
    * full-width output surfaces as constant-NULL vectors nothing reads. */
   std::vector<idx_t> projection_;
+  /** Nobody reads any column: the scan only counts rows, from the file's metadata. */
+  bool count_only_{false};
   /** `projection_`, plus the row id column when this scan filters and emits ids. */
   std::vector<idx_t> written_columns_;
   /** See FilterWithRids(). */

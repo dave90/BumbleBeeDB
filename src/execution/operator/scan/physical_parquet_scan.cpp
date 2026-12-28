@@ -13,6 +13,7 @@
 #include "execution/operator/scan/physical_parquet_scan.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <functional>
 #include <set>
@@ -23,6 +24,7 @@
 #include "execution/expression_executor.h"
 #include "execution/expressions/column_value_expression.h"
 #include "execution/expressions/comparison_expression.h"
+#include "execution/expressions/constant_value_expression.h"
 #include "execution/expressions/in_expression.h"
 #include "execution/expressions/like_expression.h"
 #include "execution/expressions/logic_expression.h"
@@ -32,6 +34,7 @@
 #include "storage/parquet/parquet_reader.h"
 #include "storage/parquet/parquet_zone_filter.h"
 #include "type/value.h"
+#include "type/vector/operations/vector_operations.h"
 
 namespace bumblebee {
 
@@ -48,6 +51,7 @@ struct ParquetScanGlobalState : GlobalSourceState {
   std::vector<ParquetMorsel> morsels_;
   std::atomic<idx_t> next_morsel_{0};
   std::vector<idx_t> column_ids_;    // file column per output column (identity + optional RID tail)
+  std::vector<idx_t> live_columns_;  // the other output columns, the RID tail included
   std::vector<idx_t> null_columns_;  // pruned output columns, constant-NULLed per emitted chunk
   // One shared constant-NULL vector per pruned column: every emitted chunk references it instead
   // of allocating a fresh constant (immutable, so sharing across worker threads is safe).
@@ -60,6 +64,7 @@ struct ParquetScanGlobalState : GlobalSourceState {
     const AbstractExpression *expr_;  // owned by the operator's predicate
     std::vector<idx_t> new_columns_;  // columns no earlier stage decoded
     std::vector<idx_t> expr_columns_;  // every column `expr_` reads
+    bool on_dictionary_{false};        // may be tested on the values of a dictionary (see TestsOneString)
   };
   std::vector<FilterStage> filter_stages_;
   /** A TopN above shares its running cutoff on this decoded column (see TopNDynamicFilter). */
@@ -79,7 +84,19 @@ struct ParquetScanLocalState : LocalSourceState {
   SelectionVector filter_sel_;
   SelectionVector live_sel_;
   DataChunk live_view_;
+  DataChunk dictionary_view_;  // holds a batch of dictionary entries, in place of the filtered column
+  // Merging of small batches (see MergeBatch): the chunk being filled, and the one the rows that did not fit
+  // go to. Their columns are the scan's live ones.
+  std::array<DataChunk, 2> merged_;
+  idx_t filling_{0};
+  idx_t merged_batches_{0};
 };
+
+/** A filter that leaves at most this many rows of a batch has it merged with the next ones: everything above
+ * the scan pays per chunk as well as per row. */
+static constexpr idx_t kMergeBatchesUpTo = STANDARD_VECTOR_SIZE / 4;
+/** Emit after this many merged batches even if the chunk is not full, so that a LIMIT ends the scan early. */
+static constexpr idx_t kMaxMergedBatches = 32;
 
 /** @brief The top-level AND parts of `e` (a non-AND expression is its own single part). */
 static void SplitConjuncts(const AbstractExpression &e, std::vector<const AbstractExpression *> &out) {
@@ -109,6 +126,31 @@ static auto FilterStageCost(const AbstractExpression &e) -> int {
     return 2;
   }
   return 3;
+}
+
+/**
+ * @brief Is `e` a comparison, IN or LIKE of one string column with string constants?
+ *
+ * Such a test can run on dictionary entries, whether or not a row holds them: it raises no error and is
+ * never true of a NULL.
+ */
+static auto TestsOneString(const AbstractExpression &e) -> bool {
+  if (dynamic_cast<const ComparisonExpression *>(&e) == nullptr && dynamic_cast<const InExpression *>(&e) == nullptr &&
+      dynamic_cast<const LikeExpression *>(&e) == nullptr) {
+    return false;
+  }
+  idx_t columns = 0;
+  for (const auto &child : e.GetChildren()) {
+    if (child->GetReturnType().GetType().GetTypeId() != LogicalTypeId::STRING) {
+      return false;
+    }
+    if (dynamic_cast<const ColumnValueExpression *>(child.get()) != nullptr) {
+      columns++;
+    } else if (dynamic_cast<const ConstantValueExpression *>(child.get()) == nullptr) {
+      return false;
+    }
+  }
+  return columns == 1;
 }
 
 void PhysicalParquetScan::BuildPipelines(Pipeline &current, PipelineBuilder & /*builder*/) const {
@@ -151,13 +193,16 @@ auto PhysicalParquetScan::GetGlobalSourceState(ClientContext &context, GlobalSin
   const idx_t column_count = output_schema_->GetColumnCount() - (emit_rids_ ? 1 : 0);
   std::set<idx_t> wanted(projection_.begin(), projection_.end());
   for (idx_t i = 0; i < column_count; i++) {
-    const bool pruned = !projection_.empty() && !wanted.contains(i);
+    const bool pruned = count_only_ || (!projection_.empty() && !wanted.contains(i));
     gs->column_ids_.push_back(pruned ? COLUMN_IDENTIFIER_ROW_ID : i);
     if (pruned) {
       gs->null_columns_.push_back(i);
+    } else {
+      gs->live_columns_.push_back(i);
     }
   }
   if (emit_rids_) {
+    gs->live_columns_.push_back(gs->column_ids_.size());
     gs->column_ids_.push_back(COLUMN_IDENTIFIER_ROW_ID);
   }
   gs->null_vectors_.resize(column_count);
@@ -206,6 +251,9 @@ auto PhysicalParquetScan::GetGlobalSourceState(ClientContext &context, GlobalSin
       }
       gs->filter_stages_.push_back(std::move(stage));
     }
+    // Only the first test may run on whole dictionaries: a later one sees fewer rows, maybe fewer than a
+    // dictionary has entries.
+    gs->filter_stages_.front().on_dictionary_ = !gs->dynamic_ && TestsOneString(*gs->filter_stages_.front().expr_);
     for (const auto c : gs->filter_columns_) {
       // Column pruning collects the scan's own filter refs, so a filter column is always decoded.
       BUMBLEBEE_ENSURE(gs->column_ids_[c] != COLUMN_IDENTIFIER_ROW_ID,
@@ -225,12 +273,7 @@ auto PhysicalParquetScan::GetGlobalSourceState(ClientContext &context, GlobalSin
  */
 static void EvaluateFilterStage(ParquetScanLocalState &ls, const ParquetScanGlobalState::FilterStage &stage,
                                 ExpressionExecutor &exec, DataChunk &chunk, idx_t count, parquet_filter_t &mask) {
-  idx_t live = 0;
-  for (idx_t i = 0; i < count; i++) {
-    if (mask[i]) {
-      ls.live_sel_.SetIndex(live++, i);
-    }
-  }
+  const idx_t live = mask.Select(count, ls.live_sel_);
   if (live == 0) {
     return;
   }
@@ -241,7 +284,7 @@ static void EvaluateFilterStage(ParquetScanLocalState &ls, const ParquetScanGlob
       return;  // everything matched — the mask stays as-is
     }
     for (idx_t k = 0; k < n; k++) {
-      pass.set(ls.filter_sel_.GetIndex(k));
+      pass.Set(ls.filter_sel_.GetIndex(k));
     }
   } else {
     if (ls.live_view_.ColumnCount() == 0) {
@@ -253,10 +296,10 @@ static void EvaluateFilterStage(ParquetScanLocalState &ls, const ParquetScanGlob
     ls.live_view_.SetCardinality(live);
     const idx_t n = exec.Select(ls.live_view_, ls.filter_sel_);
     for (idx_t k = 0; k < n; k++) {
-      pass.set(ls.live_sel_.GetIndex(ls.filter_sel_.GetIndex(k)));
+      pass.Set(ls.live_sel_.GetIndex(ls.filter_sel_.GetIndex(k)));
     }
   }
-  mask &= pass;
+  mask.Intersect(pass);
 }
 
 /**
@@ -292,21 +335,13 @@ static void ApplyDynamicFilterTyped(const TopNDynamicFilter &filter, uint64_t cu
                                     idx_t count, parquet_filter_t &mask) {
   const auto *data = reinterpret_cast<const T *>(vd.data_);
   const bool keep_nulls = filter.Descending();
-  for (idx_t i = 0; i < count; i++) {
-    if (!mask[i]) {
-      continue;
-    }
+  mask.KeepWhere(0, count, [&](idx_t i) {
     const idx_t row = vd.sel_->GetIndex(i);
     if (vd.validity_ != nullptr && !vd.validity_->RowIsValid(row)) {
-      if (!keep_nulls) {
-        mask.reset(i);
-      }
-      continue;
+      return keep_nulls;
     }
-    if (filter.Code(data[row]) > cutoff) {
-      mask.reset(i);
-    }
-  }
+    return filter.Code(data[row]) <= cutoff;
+  });
 }
 
 static void ApplyDynamicFilter(const TopNDynamicFilter &filter, DataChunk &chunk, idx_t count,
@@ -339,6 +374,77 @@ static void ApplyDynamicFilter(const TopNDynamicFilter &filter, DataChunk &chunk
   }
 }
 
+/** @brief Point the pruned columns at their constant NULLs, unless they still are from the last batch. */
+static void ReferenceNullColumns(const ParquetScanGlobalState &gs, DataChunk &output) {
+  if (gs.null_columns_.empty() ||
+      output.data_[gs.null_columns_.front()].GetVectorType() == VectorType::CONSTANT_VECTOR) {
+    return;
+  }
+  for (const auto c : gs.null_columns_) {
+    output.data_[c].Reference(*gs.null_vectors_[c]);
+  }
+}
+
+/** @brief Emit the merged rows as `output`. Those in the other merge chunk are the first of the next one. */
+static void EmitMerged(const ParquetScanGlobalState &gs, ParquetScanLocalState &ls, DataChunk &output) {
+  auto &chunk = ls.merged_[ls.filling_];
+  for (idx_t i = 0; i < gs.live_columns_.size(); i++) {
+    output.data_[gs.live_columns_[i]].Reference(chunk.data_[i]);
+  }
+  output.SetCardinality(chunk.GetSize());
+  ReferenceNullColumns(gs, output);
+  ls.filling_ ^= 1;
+  ls.merged_batches_ = ls.merged_[ls.filling_].GetSize() > 0 ? 1 : 0;
+}
+
+/**
+ * @brief Add the filtered batch `output` to the rows waiting to be emitted.
+ *
+ * @return True when `output` holds a chunk to emit: the batch itself if it is big enough, or the merged rows.
+ */
+static auto MergeBatch(const ParquetScanGlobalState &gs, ParquetScanLocalState &ls, DataChunk &output) -> bool {
+  const idx_t count = output.GetSize();
+  if (ls.merged_batches_ == 0 && count > kMergeBatchesUpTo) {
+    return true;
+  }
+  if (ls.merged_[0].ColumnCount() == 0) {
+    std::vector<LogicalType> types;
+    for (const auto c : gs.live_columns_) {
+      types.push_back(output.data_[c].GetLogicalType());
+    }
+    ls.merged_[0].Initialize(types);
+    ls.merged_[1].Initialize(types);
+  }
+  auto &chunk = ls.merged_[ls.filling_];
+  auto &next = ls.merged_[ls.filling_ ^ 1];
+  if (ls.merged_batches_ == 0) {
+    chunk.Reset();
+  }
+  const idx_t filled = chunk.GetSize();
+  const idx_t fitting = MinValue<idx_t>(count, STANDARD_VECTOR_SIZE - filled);
+  const bool emit = filled + fitting == STANDARD_VECTOR_SIZE || ls.merged_batches_ + 1 == kMaxMergedBatches;
+  if (emit) {
+    next.Reset();
+  }
+  for (idx_t i = 0; i < gs.live_columns_.size(); i++) {
+    const auto &column = output.data_[gs.live_columns_[i]];
+    VectorOperations::Copy(column, chunk.data_[i], fitting, 0, filled);
+    if (fitting < count) {
+      VectorOperations::Copy(column, next.data_[i], count, fitting, 0);
+    }
+  }
+  chunk.SetCardinality(filled + fitting);
+  ls.merged_batches_++;
+  if (emit) {
+    next.SetCardinality(count - fitting);
+    output.Reset(gs.live_columns_);
+    EmitMerged(gs, ls, output);
+    return true;
+  }
+  output.Reset(gs.live_columns_);
+  return false;
+}
+
 auto PhysicalParquetScan::GetLocalSourceState(ExecutionContext & /*context*/, GlobalSourceState & /*gstate*/) const
     -> std::unique_ptr<LocalSourceState> {
   return std::make_unique<ParquetScanLocalState>();
@@ -353,12 +459,7 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
     if (ls.state_) {
       gs.snapshot_->readers_[ls.file_idx_]->Scan(*ls.state_, output);
       if (output.GetSize() > 0) {
-        if (!gs.null_columns_.empty() &&
-            output.data_[gs.null_columns_.front()].GetVectorType() != VectorType::CONSTANT_VECTOR) {
-          for (auto c : gs.null_columns_) {
-            output.data_[c].Reference(*gs.null_vectors_[c]);
-          }
-        }
+        ReferenceNullColumns(gs, output);
         if (emit_rids_ && ls.state_->filter_stages_.empty()) {
           // rid = (file_index << 32) | row_index_in_file, for rows [next_rid_base_, +size).
           auto *rids = FlatVector::GetData<int64_t>(output.data_[output.ColumnCount() - 1]);
@@ -368,9 +469,18 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
           }
           ls.next_rid_base_ += output.GetSize();
         }
-        return SourceResultType::HAVE_MORE_OUTPUT;
+        if (gs.filter_columns_.empty() || gs.live_columns_.empty() || MergeBatch(gs, ls, output)) {
+          return SourceResultType::HAVE_MORE_OUTPUT;
+        }
+        continue;
       }
       ls.state_.reset();  // this row group is drained; pull the next
+      if (ls.merged_batches_ > 0) {
+        // The rows of one morsel share a batch index, so the next one must not add to them.
+        ls.merged_[ls.filling_ ^ 1].Reset();
+        EmitMerged(gs, ls, output);
+        return SourceResultType::HAVE_MORE_OUTPUT;
+      }
     }
     const auto morsel_idx = gs.next_morsel_.fetch_add(1);
     if (morsel_idx >= gs.morsels_.size()) {
@@ -412,6 +522,20 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
             {stage->new_columns_, [&ls, stage, k](DataChunk &chunk, idx_t count, parquet_filter_t &mask) {
                EvaluateFilterStage(ls, *stage, *ls.filter_execs_[k], chunk, count, mask);
              }});
+        if (stage->on_dictionary_) {
+          if (ls.dictionary_view_.ColumnCount() == 0) {
+            ls.dictionary_view_.InitializeEmpty(output.GetTypes());
+          }
+          ls.state_->filter_stages_.back().dictionary_filter_ = [&ls, stage, k](Vector &entries, idx_t count,
+                                                                                uint8_t *pass) {
+            ls.dictionary_view_.data_[stage->expr_columns_.front()].Reference(entries);
+            ls.dictionary_view_.SetCardinality(count);
+            const idx_t n = ls.filter_execs_[k]->Select(ls.dictionary_view_, ls.filter_sel_);
+            for (idx_t i = 0; i < n; i++) {
+              pass[ls.filter_sel_.GetIndex(i)] = 1;
+            }
+          };
+        }
       }
       if (emit_rids_) {
         // The reader is about to slice the chunk down to the surviving rows: number the rows while

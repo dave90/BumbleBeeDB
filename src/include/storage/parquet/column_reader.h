@@ -12,13 +12,13 @@
 
 #pragma once
 
-#include <bitset>
 #include <memory>
 #include <vector>
 
 #include "common/exception.h"
 #include "common/macros.h"
 #include "parquet/parquet_types.h"
+#include "storage/parquet/row_mask.h"
 #include "storage/parquet/resizeable_buffer.h"
 #include "storage/parquet/rle_bp_decoder.h"
 #include "storage/parquet/thrift_tools.h"
@@ -37,7 +37,7 @@ using format::PageHeader;
 using format::SchemaElement;
 
 /** Per-row mask: bit set = the row must be decoded (all set when no filter is pushed down). */
-using parquet_filter_t = std::bitset<STANDARD_VECTOR_SIZE>;
+using parquet_filter_t = ParquetRowMask;
 
 /**
  * @brief Decodes one parquet column chunk (pages of one column within a row group) into Vectors.
@@ -69,6 +69,7 @@ class ColumnReader {
       chunk_read_offset_ = chunk_->meta_data.dictionary_page_offset;
     }
     group_rows_available_ = chunk_->meta_data.num_values;
+    pending_skip_ = 0;
   }
 
   /**
@@ -84,8 +85,28 @@ class ColumnReader {
   virtual auto Read(uint64_t num_values, parquet_filter_t &filter, uint8_t *define_out, uint8_t *repeat_out,
                     Vector &result) -> idx_t;
 
-  /** @brief Skip `num_values` rows without materializing them. */
-  virtual void Skip(idx_t num_values);
+  /**
+   * @brief Tests dictionary entries: sets `pass[i]` to 1 or 0 for each of the `count` values of `entries`.
+   * At most STANDARD_VECTOR_SIZE of them per call.
+   */
+  using dictionary_filter_t = std::function<void(Vector &entries, idx_t count, uint8_t *pass)>;
+
+  /**
+   * @brief `Read`, but also drop the rows whose value fails `dictionary_filter` from `filter`.
+   *
+   * The filter runs once per dictionary entry instead of once per row, and a run of one failing value is
+   * dropped without decoding anything. A NULL fails. Rows of a page without a dictionary are only decoded.
+   *
+   * @return True if every row was tested. If not, the caller has to test the rows left in `filter`.
+   */
+  auto ReadFiltered(uint64_t num_values, parquet_filter_t &filter, uint8_t *define_out, uint8_t *repeat_out,
+                    Vector &result, const dictionary_filter_t &dictionary_filter) -> bool;
+
+  /**
+   * @brief Skip `num_values` rows. This only takes note of them: the next `Read` moves past them, and pages
+   * that lie completely among them are then neither decompressed nor decoded.
+   */
+  void Skip(idx_t num_values) { pending_skip_ += num_values; }
 
   /** @return The column's logical type. */
   auto GetLogicalType() const -> const LogicalType & { return logical_type_; }
@@ -115,6 +136,17 @@ class ColumnReader {
                        idx_t result_offset, Vector &result) {
     throw NotImplementedException("Parquet reader error: Offsets");
   }
+
+  /** @brief Move `plain_data` past `num_values` values. */
+  virtual void SkipPlain(ByteBuffer &plain_data, idx_t num_values) {
+    throw NotImplementedException("Parquet reader error: SkipPlain");
+  }
+
+  /** @return The dictionary as a flat array of the column's type, if its entries can be filtered; else null. */
+  virtual auto FilterableDictionary() -> data_ptr_t { return nullptr; }
+
+  /** @brief Called before the first value of a data page is read. */
+  virtual void BeginDataPage() {}
 
   // These are nops for most types, but not for strings (zero-copy buffer references).
   virtual void DictReference(Vector &result) {}
@@ -150,7 +182,15 @@ class ColumnReader {
   LogicalType logical_type_;
 
  private:
-  void PrepareRead(parquet_filter_t &filter);
+  auto ReadInternal(idx_t num_values, parquet_filter_t &filter, uint8_t *define_out, uint8_t *repeat_out,
+                    Vector &result, const dictionary_filter_t *dictionary_filter) -> bool;
+  /** @brief Read the next page's header, and its data unless it is a data page of at most `skip` rows, which
+   * is then passed over and subtracted from `skip`. */
+  void PrepareRead(idx_t &skip);
+  /** @brief Move past the rows noted by `Skip`. */
+  void ApplyPendingSkip();
+  /** @brief Run `filter` over the current dictionary, into `dictionary_pass_`. */
+  void TestDictionary(const dictionary_filter_t &filter, data_ptr_t entries);
   void PreparePage(idx_t compressed_page_size, idx_t uncompressed_page_size, bool poolable);
   void PrepareDataPage(PageHeader &page_hdr);
 
@@ -184,10 +224,12 @@ class ColumnReader {
   std::unique_ptr<RleBpDecoder> defined_decoder_;
   std::unique_ptr<RleBpDecoder> repeated_decoder_;
 
-  // Dummies for Skip().
-  parquet_filter_t none_filter_;
-  ResizeableBuffer dummy_define_;
-  ResizeableBuffer dummy_repeat_;
+  /** Rows passed to `Skip` since the last read. */
+  idx_t pending_skip_{0};
+
+  idx_t dictionary_size_{0};
+  /** ReadFiltered: whether each entry of the current dictionary passes. Empty until the first use of it. */
+  std::vector<uint8_t> dictionary_pass_;
 };
 
 }  // namespace bumblebee

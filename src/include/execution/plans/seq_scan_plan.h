@@ -80,6 +80,10 @@ class SeqScanPlanNode : public AbstractPlanNode {
    * materialized and surface as constant-NULL vectors nothing reads. */
   std::vector<idx_t> pruned_columns_;
 
+  /** No operator above reads any column, only the number of rows (`pruned_columns_` then keeps one column,
+   * which a heap scan reads). */
+  bool count_only_{false};
+
   /** Emit each row's id as a trailing BIGINT column, which the output schema then includes (set by
    * OptimizeLateMaterialization; external parquet tables only). */
   bool emit_rids_{false};

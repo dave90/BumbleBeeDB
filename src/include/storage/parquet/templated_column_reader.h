@@ -87,6 +87,16 @@ class TemplatedColumnReader : public ColumnReader {
 
   void Dictionary(std::shared_ptr<ByteBuffer> data, idx_t num_entries) override { dict_ = std::move(data); }
 
+  void SkipPlain(ByteBuffer &plain_data, idx_t num_values) override {
+    if (PlainIsBitwise<VALUE_TYPE, VALUE_CONVERSION>(*this)) {
+      plain_data.Inc(num_values * sizeof(VALUE_TYPE));
+      return;
+    }
+    for (idx_t i = 0; i < num_values; i++) {
+      VALUE_CONVERSION::PlainSkip(plain_data, *this);
+    }
+  }
+
   void Offsets(uint32_t *offsets, uint8_t *defines, idx_t num_values, parquet_filter_t &filter, idx_t result_offset,
                Vector &result) override {
     BUMBLEBEE_ASSERT(result.GetVectorType() == VectorType::FLAT_VECTOR, "parquet invariant violated");

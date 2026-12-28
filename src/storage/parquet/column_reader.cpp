@@ -12,6 +12,7 @@
 
 #include "storage/parquet/column_reader.h"
 
+#include <algorithm>
 #include <sstream>
 
 #include "miniz/miniz_wrapper.hpp"
@@ -48,12 +49,7 @@ ColumnReader::ColumnReader(ParquetReader &reader, LogicalType type_l, const Sche
       max_repeat_(max_repeat),
       reader_(reader),
       logical_type_(std::move(type_l)),
-      page_rows_available_(0) {
-  // Dummies for Skip().
-  none_filter_.none();
-  dummy_define_.Resize(reader_.allocator_, STANDARD_VECTOR_SIZE);
-  dummy_repeat_.Resize(reader_.allocator_, STANDARD_VECTOR_SIZE);
-}
+      page_rows_available_(0) {}
 
 ColumnReader::~ColumnReader() = default;
 
@@ -142,13 +138,24 @@ auto ColumnReader::CreateReader(ParquetReader &reader, const LogicalType &type_l
   throw NotImplementedException(fmt::format("Unsupported parquet column type {}", type_l.ToString()));
 }
 
-void ColumnReader::PrepareRead(parquet_filter_t &filter) {
+void ColumnReader::PrepareRead(idx_t &skip) {
   dict_decoder_.reset();
   defined_decoder_.reset();
   block_.reset();
 
   PageHeader page_hdr;
   page_hdr.read(protocol_);
+
+  if (page_hdr.type == PageType::DATA_PAGE || page_hdr.type == PageType::DATA_PAGE_V2) {
+    const auto rows = static_cast<idx_t>(page_hdr.type == PageType::DATA_PAGE ? page_hdr.data_page_header.num_values
+                                                                             : page_hdr.data_page_header_v2.num_values);
+    if (rows <= skip && !HasRepeats()) {
+      auto &trans = reinterpret_cast<ThriftFileTransport &>(*protocol_->getTransport());
+      trans.SetLocation(trans.GetLocation() + page_hdr.compressed_page_size);
+      skip -= rows;
+      return;
+    }
+  }
 
   // Dictionary pages are moved into the dictionary and live for the whole row group, so they
   // are allocated fresh; only per-page data buffers are drawn from the pool.
@@ -159,9 +166,12 @@ void ColumnReader::PrepareRead(parquet_filter_t &filter) {
     case PageType::DATA_PAGE_V2:
     case PageType::DATA_PAGE:
       PrepareDataPage(page_hdr);
+      BeginDataPage();
       break;
     case PageType::DICTIONARY_PAGE:
-      Dictionary(std::move(block_), page_hdr.dictionary_page_header.num_values);
+      dictionary_size_ = page_hdr.dictionary_page_header.num_values;
+      dictionary_pass_.clear();
+      Dictionary(std::move(block_), dictionary_size_);
       break;
     default:
       break;  // ignore INDEX page type and any other custom extensions
@@ -304,19 +314,36 @@ void ColumnReader::PrepareDataPage(PageHeader &page_hdr) {
 
 auto ColumnReader::Read(uint64_t num_values, parquet_filter_t &filter, uint8_t *define_out, uint8_t *repeat_out,
                         Vector &result) -> idx_t {
+  ReadInternal(num_values, filter, define_out, repeat_out, result, nullptr);
+  return num_values;
+}
+
+auto ColumnReader::ReadFiltered(uint64_t num_values, parquet_filter_t &filter, uint8_t *define_out,
+                                uint8_t *repeat_out, Vector &result, const dictionary_filter_t &dictionary_filter)
+    -> bool {
+  return ReadInternal(num_values, filter, define_out, repeat_out, result, &dictionary_filter);
+}
+
+auto ColumnReader::ReadInternal(idx_t num_values, parquet_filter_t &filter, uint8_t *define_out, uint8_t *repeat_out,
+                                Vector &result, const dictionary_filter_t *dictionary_filter) -> bool {
   // We need to reset the location because multiple column readers share the same protocol.
   auto &trans = reinterpret_cast<ThriftFileTransport &>(*protocol_->getTransport());
   trans.SetLocation(chunk_read_offset_);
+  if (pending_skip_ > 0) {
+    ApplyPendingSkip();
+  }
 
   // Reset the reused result so stale NULL bits don't leak.
   result.Validity().SetAllValid();
 
+  bool all_tested = dictionary_filter != nullptr;
   idx_t result_offset = 0;
   auto to_read = num_values;
 
   while (to_read > 0) {
     while (page_rows_available_ == 0) {
-      PrepareRead(filter);
+      idx_t no_skip = 0;
+      PrepareRead(no_skip);
     }
 
     BUMBLEBEE_ASSERT(block_, "parquet invariant violated");
@@ -345,11 +372,48 @@ auto ColumnReader::Read(uint64_t num_values, parquet_filter_t &filter, uint8_t *
         }
       }
 
+      const uint8_t *pass = nullptr;
+      if (dictionary_filter != nullptr) {
+        if (auto *entries = FilterableDictionary(); entries != nullptr) {
+          if (dictionary_pass_.empty()) {
+            TestDictionary(*dictionary_filter, entries);
+          }
+          pass = dictionary_pass_.data();
+        } else {
+          all_tested = false;
+        }
+      }
+
       offset_buffer_.Resize(reader_.allocator_, sizeof(uint32_t) * (read_now - null_count));
-      dict_decoder_->GetBatch<uint32_t>(offset_buffer_.ptr_, read_now - null_count);
-      DictReference(result);
-      Offsets(reinterpret_cast<uint32_t *>(offset_buffer_.ptr_), define_out, read_now, filter, result_offset, result);
+      auto *offsets = reinterpret_cast<uint32_t *>(offset_buffer_.ptr_);
+      uint32_t run_value = 0;
+      bool dropped = false;
+      if (pass != nullptr && null_count == 0 && dict_decoder_->TakeRun(read_now, run_value)) {
+        dropped = pass[run_value] == 0;
+        if (dropped) {
+          filter.ClearRange(result_offset, read_now);
+        } else {
+          std::fill_n(offsets, read_now, run_value);
+        }
+      } else {
+        dict_decoder_->GetBatch<uint32_t>(offset_buffer_.ptr_, read_now - null_count);
+        if (pass != nullptr) {
+          const uint32_t *next = offsets;
+          if (null_count == 0) {
+            filter.KeepWhere(result_offset, read_now, [&](idx_t) { return pass[*next++] != 0; });
+          } else {
+            filter.KeepWhere(result_offset, read_now,
+                             [&](idx_t row) { return define_out[row] == max_define_ && pass[*next++] != 0; });
+          }
+          dropped = filter.None();
+        }
+      }
+      if (!dropped) {
+        DictReference(result);
+        Offsets(offsets, define_out, read_now, filter, result_offset, result);
+      }
     } else {
+      all_tested = false;
       PlainReference(block_, result);
       Plain(block_, define_out, read_now, filter, result_offset, result);
     }
@@ -360,20 +424,46 @@ auto ColumnReader::Read(uint64_t num_values, parquet_filter_t &filter, uint8_t *
   }
   group_rows_available_ -= num_values;
   chunk_read_offset_ = trans.GetLocation();
-
-  return num_values;
+  return all_tested;
 }
 
-void ColumnReader::Skip(idx_t num_values) {
-  dummy_define_.Zero();
-  dummy_repeat_.Zero();
+void ColumnReader::TestDictionary(const dictionary_filter_t &filter, data_ptr_t entries) {
+  dictionary_pass_.assign(dictionary_size_, 0);
+  const idx_t width = LogicalType::SizeOf(logical_type_.GetPhysicalType());
+  for (idx_t start = 0; start < dictionary_size_; start += STANDARD_VECTOR_SIZE) {
+    const auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, dictionary_size_ - start);
+    Vector batch(logical_type_, entries + start * width);
+    filter(batch, count, dictionary_pass_.data() + start);
+  }
+}
 
-  // Note: the offsets are still bit-unpacked even though the values are discarded.
-  Vector dummy_result(logical_type_, nullptr);
-  auto values_read = Read(num_values, none_filter_, reinterpret_cast<uint8_t *>(dummy_define_.ptr_),
-                          reinterpret_cast<uint8_t *>(dummy_repeat_.ptr_), dummy_result);
-  if (values_read != num_values) {
-    throw Exception("Row count mismatch when skipping rows");
+void ColumnReader::ApplyPendingSkip() {
+  idx_t to_skip = pending_skip_;
+  pending_skip_ = 0;
+  group_rows_available_ -= to_skip;
+  std::vector<uint8_t> levels;
+  while (to_skip > 0) {
+    while (page_rows_available_ == 0 && to_skip > 0) {
+      PrepareRead(to_skip);
+    }
+    const auto skip_now = MinValue<idx_t>(to_skip, page_rows_available_);
+    // The levels say how many of the rows have a value in the page: a NULL has none.
+    idx_t values = skip_now;
+    if (HasRepeats()) {
+      repeated_decoder_->Skip(skip_now);
+    }
+    if (HasDefines() && skip_now > 0) {
+      levels.resize(skip_now);
+      defined_decoder_->GetBatch<uint8_t>(reinterpret_cast<char *>(levels.data()), skip_now);
+      values = static_cast<idx_t>(std::count(levels.begin(), levels.end(), static_cast<uint8_t>(max_define_)));
+    }
+    if (dict_decoder_) {
+      dict_decoder_->Skip(values);
+    } else if (values > 0) {
+      SkipPlain(*block_, values);
+    }
+    page_rows_available_ -= skip_now;
+    to_skip -= skip_now;
   }
 }
 
