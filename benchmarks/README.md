@@ -126,9 +126,10 @@ BumbleBeeDB ÷ the other engine: below 1 is faster. The runs against DuckDB are 
 
 Every result matches DuckDB's except ClickBench q03, a known overflow in `AVG(UserID)`.
 
-Short queries vary between runs. ClickBench q19 is at 1.52x in the table below, but at 1.09x by the median of 30 rounds
-in which the engines took turns. ClickBench **q36** was removed: it compared `EventDate`, a day number in this file, with a date string, which
-DuckDB rejects and BumbleBeeDB answers with no rows, so its times measured nothing. It was never part of the averages.
+Short queries vary between runs. ClickBench q19 is at 1.52x in the table below, but at 1.09x by the median of 30
+rounds in which the engines took turns. ClickBench **q36** was removed: it compared `EventDate`, a day number in this
+file, with a date string, which DuckDB rejects and BumbleBeeDB answers with no rows, so its times measured nothing. It
+was never part of the averages.
 
 ### ClickBench vs DuckDB
 
