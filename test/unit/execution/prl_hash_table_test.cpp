@@ -785,11 +785,12 @@ TEST(PRLHashTableTest, CapDirectoryAppendsWhileRowsAreNew) {
     InsertIntGroups(ht, types, base, 200);
   }
   EXPECT_EQ(ht.Count(), kUnique);
-  // At most 8 * 1024 of these 100000 rows are still appended; the others find their group.
+  // One batch in 8 is looked up even now, so the repeating keys are noticed after two of those: at most 16
+  // batches of these 100000 rows are appended, and the others find their group.
   for (int round = 0; round < 500; round++) {
     InsertIntGroups(ht, types, 0, 200);
   }
-  EXPECT_LE(ht.Count(), kUnique + 8 * PRLHashTable::INITIAL_CAPACITY + 1000);
+  EXPECT_LE(ht.Count(), kUnique + 18 * 200);
 
   std::vector<int> seen(kUnique, 0);
   const auto &offsets = ht.GetLayout().GetOffsets();

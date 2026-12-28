@@ -428,7 +428,8 @@ auto ColumnReader::ReadInternal(idx_t num_values, parquet_filter_t &filter, uint
 }
 
 void ColumnReader::TestDictionary(const dictionary_filter_t &filter, data_ptr_t entries) {
-  dictionary_pass_.assign(dictionary_size_, 0);
+  // Never empty: that would mean "not tested yet". (A chunk of NULLs only may have a dictionary of no entries.)
+  dictionary_pass_.assign(std::max<idx_t>(dictionary_size_, 1), 0);
   const idx_t width = LogicalType::SizeOf(logical_type_.GetPhysicalType());
   for (idx_t start = 0; start < dictionary_size_; start += STANDARD_VECTOR_SIZE) {
     const auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, dictionary_size_ - start);

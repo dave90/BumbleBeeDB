@@ -360,18 +360,24 @@ void PRLHashTable::FindOrCreateWordGroups(const hash_t *hashes, DataChunk &group
     }
   }
 
-  dir_lookups_ += count;
-  if (append_rows_ > 0) {
-    append_rows_ -= std::min(append_rows_, count);
+  const bool appending = append_rows_ > 0;
+  append_rows_ -= std::min(append_rows_, count);
+  if (appending && ++appended_batches_ % APPEND_SAMPLE != 0) {
+    const idx_t indexed = dir_count_;
     AppendWordGroups(hashes, count, addresses);
-    dir_count_ = 0;  // the directory is empty, and stays so
-    dir_lookups_ = 0;
-  } else if (words == 1) {
-    ProbeWordGroups<1>(hashes, count, addresses);
-  } else if (words == 2) {
-    ProbeWordGroups<2>(hashes, count, addresses);
+    dir_count_ = indexed;  // these rows are not in the directory
   } else {
-    ProbeWordGroups<0>(hashes, count, addresses);
+    dir_lookups_ += count;
+    if (words == 1) {
+      ProbeWordGroups<1>(hashes, count, addresses);
+    } else if (words == 2) {
+      ProbeWordGroups<2>(hashes, count, addresses);
+    } else {
+      ProbeWordGroups<0>(hashes, count, addresses);
+    }
+    if (appending && static_cast<double>(created_.size()) < APPEND_MIN_NEW * static_cast<double>(count)) {
+      append_rows_ = 0;  // keys have started to repeat: a row that is not looked up is likely a duplicate
+    }
   }
 
   if (!same_payload) {

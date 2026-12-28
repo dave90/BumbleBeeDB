@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/exception.h"
+#include "common/limits.h"
 #include "common/macros.h"
 #include "execution/expression_executor.h"
 #include "execution/expressions/column_value_expression.h"
@@ -457,7 +458,8 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
 
   while (true) {
     if (ls.state_) {
-      gs.snapshot_->readers_[ls.file_idx_]->Scan(*ls.state_, output);
+      gs.snapshot_->readers_[ls.file_idx_]->Scan(
+          *ls.state_, output, ls.merged_batches_ > 0 ? kMaxMergedBatches : NumericLimits<idx_t>::Maximum());
       if (output.GetSize() > 0) {
         ReferenceNullColumns(gs, output);
         if (emit_rids_ && ls.state_->filter_stages_.empty()) {
@@ -474,9 +476,12 @@ auto PhysicalParquetScan::GetData(ExecutionContext & /*context*/, DataChunk &out
         }
         continue;
       }
-      ls.state_.reset();  // this row group is drained; pull the next
+      if (ls.state_->finished_) {
+        ls.state_.reset();  // this row group is drained; pull the next
+      }
       if (ls.merged_batches_ > 0) {
-        // The rows of one morsel share a batch index, so the next one must not add to them.
+        // Either the morsel ends (its rows share a batch index, so the next one must not add to them), or
+        // matches are so rare that waiting for more would hold up a LIMIT.
         ls.merged_[ls.filling_ ^ 1].Reset();
         EmitMerged(gs, ls, output);
         return SourceResultType::HAVE_MORE_OUTPUT;

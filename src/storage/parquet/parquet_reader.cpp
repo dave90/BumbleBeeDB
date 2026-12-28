@@ -353,8 +353,8 @@ void ParquetReader::InitializeScan(ParquetReaderScanState &state, std::vector<id
   }
 }
 
-void ParquetReader::Scan(ParquetReaderScanState &state, DataChunk &result) {
-  while (ScanInternal(state, result)) {
+void ParquetReader::Scan(ParquetReaderScanState &state, DataChunk &result, idx_t max_batches) {
+  for (idx_t batch = 0; batch < max_batches && ScanInternal(state, result); batch++) {
     if (result.GetSize() > 0) {
       break;
     }

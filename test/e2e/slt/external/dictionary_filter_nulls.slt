@@ -1,0 +1,47 @@
+# The string column of the first two row groups holds NULLs only, so its dictionary (written by pyarrow) has no
+# entries. A NULL passes none of these tests. Expected values come from DuckDB over the same file.
+# fixture: null_strings.parquet
+
+statement ok
+CREATE TABLE s () WITH (format='parquet', location='${TMPDIR}');
+
+query
+SELECT COUNT(*), COUNT(s), SUM(id) FROM s WHERE s <> '';
+----
+1000 1000 2499500
+
+query
+SELECT COUNT(*), SUM(id) FROM s WHERE s = 'a';
+----
+500 1249500
+
+query
+SELECT COUNT(*), SUM(id) FROM s WHERE s IN ('a', 'c');
+----
+500 1249500
+
+query
+SELECT COUNT(*), SUM(id) FROM s WHERE s LIKE '%';
+----
+1000 2499500
+
+query
+SELECT COUNT(*), SUM(id) FROM s WHERE s NOT LIKE 'a%';
+----
+500 1250000
+
+query
+SELECT COUNT(*) FROM s WHERE s IS NULL;
+----
+2000
+
+query
+SELECT s, COUNT(*) FROM s WHERE s > 'a' GROUP BY s;
+----
+'b' 500
+
+# A single match, late in the scan.
+query
+SELECT id, s FROM s WHERE s = 'b' AND id > 2990 LIMIT 1;
+----
+2991 'b'

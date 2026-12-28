@@ -377,8 +377,10 @@ class PRLHashTable {
   static constexpr idx_t BUILD_ROWS_PER_TASK = 128 * 1024;
   /** A capped directory that filled up with at least this share of new rows is not used for the next rows... */
   static constexpr double APPEND_MIN_NEW = 0.9;
-  /** ...as many as this many times its slots. Then it is filled again, to see if the data has changed. */
+  /** ...as many as this many times its slots... */
   static constexpr idx_t APPEND_CAPACITIES = 8;
+  /** ...except for one batch in this many: if its keys repeat, all rows are looked up again. */
+  static constexpr idx_t APPEND_SAMPLE = 8;
 
   /** @brief `FindOrCreateGroups` for keys of integers only: every row is looked up, compared and created in one go. */
   void FindOrCreateWordGroups(const hash_t *hashes, DataChunk &groups, data_ptr_t *addresses);
@@ -480,6 +482,7 @@ class PRLHashTable {
   idx_t dir_lookups_{0};
   /** CapDirectory: the rows still to append without a lookup, because nearly all the last ones were new. */
   idx_t append_rows_{0};
+  idx_t appended_batches_{0};
   /** FindOrCreateWordGroups: the input keys as row words, a new row's payload, the input rows that made a group. */
   std::vector<uint64_t> key_words_;
   std::vector<uint64_t> new_row_;

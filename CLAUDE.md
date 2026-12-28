@@ -202,7 +202,8 @@ node and retries (`prefer_external` forces the out-of-core variants up front).
   Slots come from the HIGH bits of the re-multiplied hash: an integer's hash has patterned low bits, and partitioning on
   those piles real keys (TPC-H's order keys) into a few partitions.
   In group mode, keys of integers only are compared as whole words (`RowKeyComparator`), so a NULL's slot must hold
-  zeros. `AdoptRows` merges other tables' rows without copying them: those tables must be kept alive.
+  zeros. A capped sink table that filled up with nearly only new keys appends rows without a lookup for a while; one
+  batch in 8 is still looked up, which ends it as soon as keys repeat. `AdoptRows` merges other tables' rows without copying them: those tables must be kept alive.
   Probe with `BeginProbe` + `NextMatches`, a vector of pairs at a time: never collect all the matches of a chunk.
 - `execution/aggregate/distinct_set.h` — parallel deduplication of (group keys, argument) rows for DISTINCT
   aggregates: filled in Sink, drained by a Finalize split over several tasks (`FinalizeTaskCount`).

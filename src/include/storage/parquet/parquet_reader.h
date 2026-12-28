@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "common/allocator.h"
+#include "common/limits.h"
 #include "storage/parquet/column_reader.h"
 #include "storage/parquet/parquet_file.h"
 #include "storage/parquet/parquet_file_metadata_cache.h"
@@ -113,8 +114,9 @@ class ParquetReader {
                       std::vector<idx_t> groups_to_read);
 
   /** @brief Decode the next chunk (up to STANDARD_VECTOR_SIZE rows) into `output`. Sets an empty
-   * cardinality when the scan is exhausted. */
-  void Scan(ParquetReaderScanState &state, DataChunk &output);
+   * cardinality when the scan is exhausted (`state.finished_`), or when the filters left no row of
+   * `max_batches` batches in a row. */
+  void Scan(ParquetReaderScanState &state, DataChunk &output, idx_t max_batches = NumericLimits<idx_t>::Maximum());
 
   /** @return Total rows in the file. */
   auto NumRows() -> idx_t;
