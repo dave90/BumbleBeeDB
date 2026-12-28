@@ -1,0 +1,13 @@
+# A page that is not a gzip stream is an error of the query. It once ended the process.
+# fixture: gzip_corrupt.parquet
+
+statement ok
+CREATE TABLE x () WITH (format='parquet', location='${TMPDIR}');
+
+statement error GZIP decompression failure
+SELECT SUM(i) FROM x;
+
+query
+SELECT COUNT(*) FROM x;
+----
+100

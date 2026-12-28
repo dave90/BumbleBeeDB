@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <numeric>
 #include <unordered_set>
 
 #include "parquet_test_base.h"
@@ -133,5 +134,62 @@ TEST_F(ParquetScanTest, TimestampMsParquetScanTest) { TestParquetReader("timesta
 TEST_F(ParquetScanTest, MiniHitsParquetScanTest) { TestParquetReader("mini_hits.parquet"); }
 
 TEST_F(ParquetScanTest, NullParquetScanTest) { TestParquetReader("null.parquet"); }
+
+/** Path of a fixture of the end-to-end tests. */
+static auto FixturePath(const std::string &filename) -> std::string {
+  std::filesystem::path test_file_path = __FILE__;
+  return (test_file_path.parent_path() / "../../../e2e/fixtures" / filename).string();
+}
+
+/** Version 2 data pages of every codec. The expected cells are the formulas of make_pages_v2.py. */
+TEST_F(ParquetScanTest, PagesV2) {
+  const auto null_or = [](bool is_null, const std::string &value) { return is_null ? std::string("NULL") : value; };
+  for (const std::string codec : {"none", "snappy", "zstd", "gzip"}) {
+    SCOPED_TRACE(codec);
+    ParquetReader reader(allocator_, FixturePath("pages_v2_" + codec + ".parquet"));
+    std::vector<idx_t> column_ids(reader.names_.size());
+    std::iota(column_ids.begin(), column_ids.end(), 0);
+    std::vector<idx_t> groups(reader.NumRowGroups());
+    std::iota(groups.begin(), groups.end(), 0);
+    ASSERT_EQ(column_ids.size(), 9);
+    ASSERT_EQ(groups.size(), 2);
+
+    ParquetReaderScanState state;
+    reader.InitializeScan(state, column_ids, groups);
+    DataChunk chunk;
+    chunk.Initialize(reader.return_types_);
+    idx_t k = 0;
+    for (reader.Scan(state, chunk); chunk.GetSize() > 0; chunk.Reset(), reader.Scan(state, chunk)) {
+      for (idx_t row = 0; row < chunk.GetSize(); row++, k++) {
+        const bool boolean = k >= 1000 && k < 2000 ? k % 3 == 0 : (k / 100) % 2 == 0;
+        const auto random = static_cast<int32_t>(static_cast<uint32_t>(k) * 2654435761U);
+        const std::vector<std::string> expected{"'" + codec + "'",
+                                                std::to_string(k),
+                                                std::to_string(random),
+                                                null_or(k % 7 == 0, std::to_string(k % 100)),
+                                                null_or(k % 5 == 0, "'v" + std::to_string(k % 50) + "'"),
+                                                null_or(k % 4 == 0, "'row-" + std::to_string(k) + "'"),
+                                                boolean ? "true" : "false",
+                                                null_or(k % 11 == 0, boolean ? "true" : "false"),
+                                                "NULL"};
+        for (idx_t col = 0; col < expected.size(); col++) {
+          const auto value = chunk.GetValue(col, row);
+          ASSERT_EQ(value.IsNull() ? "NULL" : value.ToString(), expected[col]) << "row " << k << ", column " << col;
+        }
+      }
+    }
+    EXPECT_EQ(k, 3000);
+  }
+}
+
+/** A page that is not a gzip stream has to raise the exception type that a query reports. */
+TEST_F(ParquetScanTest, CorruptGzipPageThrows) {
+  ParquetReader reader(allocator_, FixturePath("gzip_corrupt.parquet"));
+  ParquetReaderScanState state;
+  reader.InitializeScan(state, {0}, {0});
+  DataChunk chunk;
+  chunk.Initialize(reader.return_types_);
+  EXPECT_THROW(reader.Scan(state, chunk), Exception);
+}
 
 }  // namespace bumblebee

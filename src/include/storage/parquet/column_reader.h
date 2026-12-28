@@ -181,6 +181,9 @@ class ColumnReader {
   ParquetReader &reader_;
   LogicalType logical_type_;
 
+  /** The values of the current page if it is a page of run-length encoded booleans, else null. */
+  std::unique_ptr<RleBpDecoder> boolean_decoder_;
+
  private:
   auto ReadInternal(idx_t num_values, parquet_filter_t &filter, uint8_t *define_out, uint8_t *repeat_out,
                     Vector &result, const dictionary_filter_t *dictionary_filter) -> bool;
@@ -191,7 +194,8 @@ class ColumnReader {
   void ApplyPendingSkip();
   /** @brief Run `filter` over the current dictionary, into `dictionary_pass_`. */
   void TestDictionary(const dictionary_filter_t &filter, data_ptr_t entries);
-  void PreparePage(idx_t compressed_page_size, idx_t uncompressed_page_size, bool poolable);
+  /** @brief Read the page after `page_hdr` into `block_`, decompressed. */
+  void PreparePage(const PageHeader &page_hdr, bool poolable);
   void PrepareDataPage(PageHeader &page_hdr);
 
   // Acquire a decompressed-page buffer from the reader-local pool, reusing one no longer

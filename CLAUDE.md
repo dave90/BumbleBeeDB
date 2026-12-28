@@ -163,6 +163,8 @@ decompressed. The scan merges the small batches a selective filter leaves (`Merg
 `COUNT(*)` that reads no column is answered from the footer's row counts (`count_only_`).
 RID = `(file_idx << 32) | row_in_file`. Writes are refused inside explicit transactions
 (non-transactional by design, like DDL); `\vacuum <table>` sweeps orphan files + old manifests.
+Version 1 and 2 data pages are read (`PreparePage`: the levels of a version 2 page are never compressed); the DELTA
+and BYTE_STREAM_SPLIT encodings are refused.
 Page buffers come from `GlobalParquetAllocator()` (process-wide — scan-local reader state can
 outlive operator states). The reader/writer is ported from the BumbleBee-datalog repo
 (`~/git/BumbleBee`); port further pieces from there rather than writing fresh.
