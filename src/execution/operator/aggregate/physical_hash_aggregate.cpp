@@ -492,8 +492,8 @@ static auto PartitionRowCount(const HashAggGlobalSinkState::MergePartition &part
  * merge work that runs in parallel. A sink table is freed with the last final table built on it.
  */
 static auto BuildPartitionTable(const std::vector<HashAggGlobalSinkState::MergePartition *> &parts,
-                                const std::vector<LogicalType> &group_types,
-                                const std::vector<GroupedAggSlot> &slots) -> std::shared_ptr<GroupedAggState> {
+                                const std::vector<LogicalType> &group_types, const std::vector<GroupedAggSlot> &slots)
+    -> std::shared_ptr<GroupedAggState> {
   // The partitions' rows (from every sink task) bound their group count, so the directory can be
   // sized once — a high-cardinality partition (millions of mostly-unique groups) would otherwise
   // pay a dozen grow-and-rehash passes on the way up from the default capacity.

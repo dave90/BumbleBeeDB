@@ -248,8 +248,8 @@ auto ParquetReader::CreateReaderRecursive(const format::FileMetaData *file_meta_
   return ColumnReader::CreateReader(*this, type, s_ele, next_file_idx++, max_define, max_repeat);
 }
 
-auto ParquetReader::CreateReader(const format::FileMetaData *file_meta_data,
-                                 const std::vector<bool> *wanted) -> std::unique_ptr<ColumnReader> {
+auto ParquetReader::CreateReader(const format::FileMetaData *file_meta_data, const std::vector<bool> *wanted)
+    -> std::unique_ptr<ColumnReader> {
   idx_t next_schema_idx = 0;
   idx_t next_file_idx = 0;
 
