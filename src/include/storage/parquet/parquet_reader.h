@@ -129,12 +129,11 @@ class ParquetReader {
   void InitializeSchema();
   auto ScanInternal(ParquetReaderScanState &state, DataChunk &output) -> bool;
   /** @param wanted The file columns to create a reader for (null = all). */
-  auto CreateReader(const format::FileMetaData *file_meta_data, const std::vector<bool> *wanted = nullptr)
-      -> std::unique_ptr<ColumnReader>;
+  auto CreateReader(const format::FileMetaData *file_meta_data,
+                    const std::vector<bool> *wanted = nullptr) -> std::unique_ptr<ColumnReader>;
   auto CreateReaderRecursive(const format::FileMetaData *file_meta_data, idx_t depth, idx_t max_define,
                              idx_t max_repeat, idx_t &next_schema_idx, idx_t &next_file_idx,
-                             const std::vector<bool> *wanted)
-      -> std::unique_ptr<ColumnReader>;
+                             const std::vector<bool> *wanted) -> std::unique_ptr<ColumnReader>;
   auto GetGroup(ParquetReaderScanState &state) -> const format::RowGroup &;
   void PrepareRowGroupBuffer(ParquetReaderScanState &state, idx_t out_col_idx);
   auto DeriveLogicalType(const format::SchemaElement &s_ele) -> LogicalType;

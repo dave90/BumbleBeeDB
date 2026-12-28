@@ -147,8 +147,9 @@ void ColumnReader::PrepareRead(idx_t &skip) {
   page_hdr.read(protocol_);
 
   if (page_hdr.type == PageType::DATA_PAGE || page_hdr.type == PageType::DATA_PAGE_V2) {
-    const auto rows = static_cast<idx_t>(page_hdr.type == PageType::DATA_PAGE ? page_hdr.data_page_header.num_values
-                                                                             : page_hdr.data_page_header_v2.num_values);
+    const auto rows =
+        static_cast<idx_t>(page_hdr.type == PageType::DATA_PAGE ? page_hdr.data_page_header.num_values
+                                                                : page_hdr.data_page_header_v2.num_values);
     if (rows <= skip && !HasRepeats()) {
       auto &trans = reinterpret_cast<ThriftFileTransport &>(*protocol_->getTransport());
       trans.SetLocation(trans.GetLocation() + page_hdr.compressed_page_size);
@@ -318,9 +319,8 @@ auto ColumnReader::Read(uint64_t num_values, parquet_filter_t &filter, uint8_t *
   return num_values;
 }
 
-auto ColumnReader::ReadFiltered(uint64_t num_values, parquet_filter_t &filter, uint8_t *define_out,
-                                uint8_t *repeat_out, Vector &result, const dictionary_filter_t &dictionary_filter)
-    -> bool {
+auto ColumnReader::ReadFiltered(uint64_t num_values, parquet_filter_t &filter, uint8_t *define_out, uint8_t *repeat_out,
+                                Vector &result, const dictionary_filter_t &dictionary_filter) -> bool {
   return ReadInternal(num_values, filter, define_out, repeat_out, result, &dictionary_filter);
 }
 

@@ -156,6 +156,11 @@ part files; a writer takes the fail-fast writer lock (`ExternalWriteGuard`: in-p
 containing touched rows; INSERT just appends a part file), and commits by atomically renaming
 manifest N+1. Scans read the newest manifest once (statement-level snapshot; no MVCC) and prune
 whole row groups against min/max statistics (`parquet_zone_filter`); morsel = (file, row group).
+A WHERE term that compares one string column with constants, when it is the first filter stage, is tested once per
+dictionary entry (`ColumnReader::ReadFiltered`; rows of PLAIN pages still go through the row filter). When a batch has
+no row left (`ParquetRowMask::None`), the other columns only note a pending `Skip`, and whole pages inside it are never
+decompressed. The scan merges the small batches a selective filter leaves (`MergeBatch`), never across a morsel. A
+`COUNT(*)` that reads no column is answered from the footer's row counts (`count_only_`).
 RID = `(file_idx << 32) | row_in_file`. Writes are refused inside explicit transactions
 (non-transactional by design, like DDL); `\vacuum <table>` sweeps orphan files + old manifests.
 Page buffers come from `GlobalParquetAllocator()` (process-wide — scan-local reader state can
@@ -190,12 +195,14 @@ node and retries (`prefer_external` forces the out-of-core variants up front).
 ### Reusable execution building blocks
 
 - `execution/sort/top_n_heap.h` — bounded top-n heap (columnar payload, StringHeap-owned keys,
-  integer first-key prefilter). `execution/sort/sorted_gather.h` — `SortEntry` + `GatherSorted`
-  (vectorized "materialize rows in sorted order", used by Sort and the external sort's runs).
+  first-key prefilter: integers, and the first 8 bytes of a string's sort key). `execution/sort/sorted_gather.h` —
+  `SortEntry` + `GatherSorted` (vectorized "materialize rows in sorted order", used by Sort and the external sort's runs).
 - `execution/prl_hash_table.h` — the join/aggregate hash table. For a join its directory holds one entry per distinct
   hash and duplicates form a list through a pointer in front of each row (an entry per row made the build quadratic).
   Slots come from the HIGH bits of the re-multiplied hash: an integer's hash has patterned low bits, and partitioning on
   those piles real keys (TPC-H's order keys) into a few partitions.
+  In group mode, keys of integers only are compared as whole words (`RowKeyComparator`), so a NULL's slot must hold
+  zeros. `AdoptRows` merges other tables' rows without copying them: those tables must be kept alive.
   Probe with `BeginProbe` + `NextMatches`, a vector of pairs at a time: never collect all the matches of a chunk.
 - `execution/aggregate/distinct_set.h` — parallel deduplication of (group keys, argument) rows for DISTINCT
   aggregates: filled in Sink, drained by a Finalize split over several tasks (`FinalizeTaskCount`).

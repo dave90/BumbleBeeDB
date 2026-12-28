@@ -510,8 +510,7 @@ static auto BuildPartitionTable(const std::vector<HashAggGlobalSinkState::MergeP
     for (auto &slice : part->slices_) {
       const auto &rows = slice.rows_;
       for (idx_t start = 0; start < rows.size(); start += STANDARD_VECTOR_SIZE) {
-        table->Merge(*slice.table_, rows.data() + start,
-                     std::min<idx_t>(STANDARD_VECTOR_SIZE, rows.size() - start));
+        table->Merge(*slice.table_, rows.data() + start, std::min<idx_t>(STANDARD_VECTOR_SIZE, rows.size() - start));
       }
       slice.rows_ = {};
       table->sources_.push_back(std::move(slice.table_));

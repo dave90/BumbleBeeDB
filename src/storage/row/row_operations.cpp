@@ -481,9 +481,8 @@ auto RowKeyComparator::EqualByColumn(const_data_ptr_t a, const_data_ptr_t b) con
       case PhysicalType::STRING: {
         const auto l = Load<StringHandle>(left);
         const auto r = Load<StringHandle>(right);
-        equal = l.length_ == r.length_ &&
-                KeyBytesEqual(reinterpret_cast<const char *>(a + l.offset_),
-                              reinterpret_cast<const char *>(b + r.offset_), l.length_);
+        equal = l.length_ == r.length_ && KeyBytesEqual(reinterpret_cast<const char *>(a + l.offset_),
+                                                        reinterpret_cast<const char *>(b + r.offset_), l.length_);
         break;
       }
       case PhysicalType::FLOAT: {

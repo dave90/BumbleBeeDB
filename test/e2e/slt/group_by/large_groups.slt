@@ -1,0 +1,155 @@
+# Groupings whose groups are spread over several tasks and hash partitions, and are merged at the end.
+# Expected values come from DuckDB over the same file.
+# config: threads=4
+# fixture: strings_dict.parquet
+
+statement ok
+CREATE TABLE s () WITH (format='parquet', location='${TMPDIR}');
+
+# String keys: more than 11 bytes, so not stored in the handle.
+query
+SELECT url, COUNT(*) AS c, SUM(id), MIN(model), MAX(block) FROM s GROUP BY url ORDER BY url LIMIT 5;
+----
+'http://example.com/0/' 1 0 NULL 'block0'
+'http://example.com/0/xxxx' 1 9000 'a phone with a long name' 'block6'
+'http://example.com/0/xxxxxxx' 1 6000 '' 'block4'
+'http://example.com/0/xxxxxxxxxx' 1 3000 '' 'block2'
+'http://example.com/1/xx' 1 1679 '' 'block1'
+
+query
+SELECT COUNT(*), SUM(c), MIN(u), MAX(u), SUM(i) FROM (SELECT url AS u, COUNT(*) AS c, SUM(id) AS i FROM s GROUP BY url) AS g;
+----
+12000 12000 'http://example.com/0/' 'http://example.com/999/xxxxxxxxx' 71994000
+
+# String MIN and MAX per integer key; the NULL key is a group of its own.
+query
+SELECT n, COUNT(*), MIN(url), MAX(url) FROM s GROUP BY n ORDER BY n LIMIT 4;
+----
+0 20 'http://example.com/0/xxxx' 'http://example.com/500/xxxxxxxxxxx'
+1 20 'http://example.com/1419/x' 'http://example.com/919/xxxxxxxxxx'
+2 21 'http://example.com/1338/' 'http://example.com/838/xxxxxxxxxxxx'
+3 21 'http://example.com/1257/xx' 'http://example.com/757/xxxxxxxxxxx'
+
+query
+SELECT n, COUNT(*), MIN(url), MAX(url) FROM s GROUP BY n ORDER BY n DESC LIMIT 3;
+----
+NULL 1715 'http://example.com/0/' 'http://example.com/999/xxx'
+499 21 'http://example.com/1081/' 'http://example.com/81/xxxxxxxxxxx'
+498 20 'http://example.com/1162/x' 'http://example.com/662/xxxxxxxxxx'
+
+query rowsort
+SELECT flag, model, COUNT(*), MIN(url), MAX(url), SUM(d), AVG(d) FROM s WHERE id < 6000 GROUP BY flag, model;
+----
+NULL ' nokia' 10 'http://example.com/1325/xxxxxxxx' 'http://example.com/785/xxxxxxxxxxx' 20157.5 2015.75
+NULL '' 495 'http://example.com/1003/xxxxxxx' 'http://example.com/998/x' 736422.5 1487.7222222222222
+NULL 'Nokia 3310' 8 'http://example.com/1875/xxxx' 'http://example.com/800/xxx' 13860 1732.5
+NULL 'a phone with a long name' 5 'http://example.com/1050/xxxxxxxxxx' 'http://example.com/255/' 5060 1012
+NULL 'galaxy' 12 'http://example.com/1315/xxxxxxxxx' 'http://example.com/515/xxxxxx' 19827.5 1652.2916666666667
+NULL 'iphone' 10 'http://example.com/1075/x' 'http://example.com/770/xxxxxx' 14987.5 1498.75
+NULL NULL 6 'http://example.com/0/' 'http://example.com/292/xxxx' 8002.5 1333.75
+false ' nokia' 70 'http://example.com/1000/xxxxxxxxxxx' 'http://example.com/980/xxx' 97380 1391.142857142857
+false '' 3310 'http://example.com/1/xx' 'http://example.com/998/xxxx' 4983275 1505.5211480362539
+false 'Nokia 3310' 50 'http://example.com/100/x' 'http://example.com/755/xxxxxxx' 85030 1700.6
+false 'a phone with a long name' 47 'http://example.com/1025/xxxxxxxxxxxx' 'http://example.com/95/xxxxxxxxxxx' 56152.5 1194.7340425531916
+false 'galaxy' 58 'http://example.com/1030/xx' 'http://example.com/965/x' 91857.5 1583.75
+false 'iphone' 64 'http://example.com/10/xxxxxx' 'http://example.com/995/xxxxx' 85002.5 1328.1640625
+false NULL 37 'http://example.com/1001/xxx' 'http://example.com/721/xxxxxxxxx' 54756.5 1479.9054054054054
+true ' nokia' 27 'http://example.com/1035/xxxxxxxx' 'http://example.com/855/xxxxxxxxxxx' 44025 1630.5555555555557
+true '' 1660 'http://example.com/0/xxxxxxxxxx' 'http://example.com/999/xxxxxxxxx' 2499076.5 1505.4677710843373
+true 'Nokia 3310' 35 'http://example.com/120/xxxxxxxxx' 'http://example.com/930/x' 49537.5 1415.357142857143
+true 'a phone with a long name' 19 'http://example.com/1095/xxxxxx' 'http://example.com/690/' 23182.5 1220.1315789473683
+true 'galaxy' 24 'http://example.com/1065/xxxxx' 'http://example.com/645/xxxx' 33247.5 1385.3125
+true 'iphone' 34 'http://example.com/1005/x' 'http://example.com/990/xx' 48705 1432.5
+true NULL 19 'http://example.com/1287/xx' 'http://example.com/864/xx' 28954.5 1523.921052631579
+
+# Two integer keys, both with NULLs or neither.
+query
+SELECT COUNT(*), SUM(c), COUNT(a), COUNT(b) FROM (SELECT n AS a, CASE WHEN id < 5000 THEN n END AS b, COUNT(*) AS c FROM s GROUP BY n, CASE WHEN id < 5000 THEN n END) AS g;
+----
+1001 12000 1000 500
+
+query
+SELECT id, n, COUNT(*), MAX(d) FROM s GROUP BY id, n ORDER BY id LIMIT 9;
+----
+0 NULL 1 0
+1 1 1 0.5
+2 2 1 1
+3 3 1 1.5
+4 4 1 2
+5 5 1 2.5
+6 6 1 3
+7 NULL 1 3.5
+8 8 1 4
+
+query
+SELECT COUNT(DISTINCT url), COUNT(DISTINCT n), COUNT(DISTINCT id), COUNT(DISTINCT model), COUNT(DISTINCT flag) FROM s;
+----
+12000 500 12000 6 2
+
+query rowsort
+SELECT block, COUNT(DISTINCT url), COUNT(DISTINCT n), COUNT(DISTINCT model) FROM s GROUP BY block;
+----
+'block0' 1500 500 6
+'block1' 1500 500 6
+'block2' 1500 500 6
+'block3' 1500 500 6
+'block4' 1500 500 6
+'block5' 1500 500 6
+'block6' 1500 500 6
+'block7' 1500 500 6
+
+query rowsort
+SELECT model, COUNT(DISTINCT id), SUM(DISTINCT n) FROM s GROUP BY model;
+----
+' nokia' 199 21420
+'' 10921 124750
+'Nokia 3310' 186 21405
+'a phone with a long name' 162 17020
+'galaxy' 214 22015
+'iphone' 194 21025
+NULL 124 27335
+
+# String sort keys: a common prefix, ties, NULLs on both ends.
+query
+SELECT url, id FROM s ORDER BY url, id LIMIT 6;
+----
+'http://example.com/0/' 0
+'http://example.com/0/xxxx' 9000
+'http://example.com/0/xxxxxxx' 6000
+'http://example.com/0/xxxxxxxxxx' 3000
+'http://example.com/1/xx' 1679
+'http://example.com/1/xxxxxx' 10679
+
+query
+SELECT url, id FROM s ORDER BY url DESC, id LIMIT 6;
+----
+'http://example.com/999/xxxxxxxxx' 321
+'http://example.com/999/xxxxxx' 3321
+'http://example.com/999/xxx' 6321
+'http://example.com/999/' 9321
+'http://example.com/998/xxxxxxxxxxx' 7642
+'http://example.com/998/xxxxxxxx' 10642
+
+query
+SELECT model, id FROM s ORDER BY model DESC, id LIMIT 4;
+----
+NULL 0
+NULL 97
+NULL 194
+NULL 291
+
+query
+SELECT model, id FROM s WHERE id > 11900 AND model <> '' ORDER BY model, id DESC LIMIT 5;
+----
+' nokia' 11930
+'galaxy' 11975
+'galaxy' 11950
+'galaxy' 11935
+'galaxy' 11925
+
+query
+SELECT model, id FROM s WHERE model <> '' OR model IS NULL ORDER BY model NULLS LAST, id LIMIT 3 OFFSET 1;
+----
+' nokia' 340
+' nokia' 350
+' nokia' 405

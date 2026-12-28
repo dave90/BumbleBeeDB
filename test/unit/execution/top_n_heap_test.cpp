@@ -12,7 +12,9 @@
 
 #include "execution/sort/top_n_heap.h"
 
+#include <algorithm>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -296,6 +298,58 @@ TEST(TopNHeapTest, LargeLimitPagesThroughGetData) {
   ASSERT_EQ(rows.size(), limit);
   for (idx_t i = 0; i < limit; i++) {
     EXPECT_EQ(rows[i].first, OptInt{static_cast<int32_t>(i)});
+  }
+}
+
+// String keys are prefiltered on their first bytes. Many batches with long common prefixes, ties, empty strings,
+// control characters and NULLs must give exactly what a full sort gives, in either direction.
+TEST(TopNHeapTest, StringPrefilterMatchesFullSort) {
+  using OptStr = std::optional<std::string>;
+  std::mt19937 gen(11);
+  std::vector<OptStr> values;
+  const std::vector<std::string> prefixes{"",        "a", "http://", "http://www.example.com/", std::string("a\x01", 2),
+                                          "\xc3\xa9"};
+  for (idx_t i = 0; i < 6000; i++) {
+    if (gen() % 50 == 0) {
+      values.emplace_back(std::nullopt);
+    } else {
+      values.emplace_back(prefixes[gen() % prefixes.size()] + std::to_string(gen() % 2000));
+    }
+  }
+  values.emplace_back("");
+  values.emplace_back("a");
+  for (const bool descending : {false, true}) {
+    TopNHeap heap{std::vector<LogicalType>{STR}, std::vector<LogicalType>{STR}, {descending ? DESC : ASC}, 200};
+    for (idx_t start = 0; start < values.size(); start += 500) {
+      DataChunk chunk;
+      chunk.Initialize(std::vector<LogicalType>{STR});
+      const idx_t count = std::min<idx_t>(500, values.size() - start);
+      for (idx_t i = 0; i < count; i++) {
+        const auto &value = values[start + i];
+        chunk.SetValue(0, i, value.has_value() ? Value(*value) : Value::Null(STR));
+      }
+      chunk.SetCardinality(count);
+      SinkByCol0(heap, chunk);
+    }
+    heap.Finalize();
+
+    auto expected = values;
+    std::sort(expected.begin(), expected.end(), [&](const OptStr &a, const OptStr &b) {
+      if (a.has_value() != b.has_value()) {
+        return a.has_value() != descending;  // NULLs last in ASC, first in DESC
+      }
+      return a.has_value() && (descending ? *b < *a : *a < *b);
+    });
+    DataChunk out;
+    out.Initialize(std::vector<LogicalType>{STR});
+    ASSERT_EQ(heap.GetData(out, 0), 200U);
+    for (idx_t i = 0; i < 200; i++) {
+      const auto v = out.GetValue(0, i);
+      ASSERT_EQ(v.IsNull(), !expected[i].has_value()) << i << " descending=" << descending;
+      if (!v.IsNull()) {
+        ASSERT_EQ(v.GetString(), *expected[i]) << i << " descending=" << descending;
+      }
+    }
   }
 }
 

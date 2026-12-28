@@ -188,8 +188,7 @@ auto ParquetReader::ResolveLogicalType(const format::SchemaElement &s_ele, idx_t
 
 auto ParquetReader::CreateReaderRecursive(const format::FileMetaData *file_meta_data, idx_t depth, idx_t max_define,
                                           idx_t max_repeat, idx_t &next_schema_idx, idx_t &next_file_idx,
-                                          const std::vector<bool> *wanted)
-    -> std::unique_ptr<ColumnReader> {
+                                          const std::vector<bool> *wanted) -> std::unique_ptr<ColumnReader> {
   BUMBLEBEE_ASSERT(file_meta_data != nullptr, "parquet invariant violated");
   BUMBLEBEE_ASSERT(next_schema_idx < file_meta_data->schema.size(), "parquet invariant violated");
   auto &s_ele = file_meta_data->schema[next_schema_idx];
@@ -222,8 +221,8 @@ auto ParquetReader::CreateReaderRecursive(const format::FileMetaData *file_meta_
 
       auto &child_ele = file_meta_data->schema[next_schema_idx];
 
-      auto child_reader =
-          CreateReaderRecursive(file_meta_data, depth + 1, max_define, max_repeat, next_schema_idx, next_file_idx, wanted);
+      auto child_reader = CreateReaderRecursive(file_meta_data, depth + 1, max_define, max_repeat, next_schema_idx,
+                                                next_file_idx, wanted);
       child_types.emplace_back(child_ele.name, child_reader != nullptr ? child_reader->GetLogicalType()
                                                                        : LogicalType(LogicalTypeId::UNKNOWN));
       child_readers.push_back(std::move(child_reader));
@@ -249,8 +248,8 @@ auto ParquetReader::CreateReaderRecursive(const format::FileMetaData *file_meta_
   return ColumnReader::CreateReader(*this, type, s_ele, next_file_idx++, max_define, max_repeat);
 }
 
-auto ParquetReader::CreateReader(const format::FileMetaData *file_meta_data, const std::vector<bool> *wanted)
-    -> std::unique_ptr<ColumnReader> {
+auto ParquetReader::CreateReader(const format::FileMetaData *file_meta_data,
+                                 const std::vector<bool> *wanted) -> std::unique_ptr<ColumnReader> {
   idx_t next_schema_idx = 0;
   idx_t next_file_idx = 0;
 
