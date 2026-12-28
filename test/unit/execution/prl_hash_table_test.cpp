@@ -773,6 +773,40 @@ TEST(PRLHashTableTest, PatternedKeysSpreadOverThePartitions) {
   }
 }
 
+// While nearly every row is new, a capped table appends rows without looking them up. It checks again from time to
+// time, so once keys repeat they are grouped again.
+TEST(PRLHashTableTest, CapDirectoryAppendsWhileRowsAreNew) {
+  std::vector<LogicalType> types{LogicalTypeId::INTEGER, LogicalTypeId::BIGINT};
+  PRLHashTable ht(types, 1, /*null_equal_keys=*/true);
+  ht.PartitionRows(4, 62);
+  ht.CapDirectory(PRLHashTable::INITIAL_CAPACITY);
+  constexpr idx_t kUnique = 20000;
+  for (idx_t base = 0; base < kUnique; base += 200) {
+    InsertIntGroups(ht, types, base, 200);
+  }
+  EXPECT_EQ(ht.Count(), kUnique);
+  // At most 8 * 1024 of these 100000 rows are still appended; the others find their group.
+  for (int round = 0; round < 500; round++) {
+    InsertIntGroups(ht, types, 0, 200);
+  }
+  EXPECT_LE(ht.Count(), kUnique + 8 * PRLHashTable::INITIAL_CAPACITY + 1000);
+
+  std::vector<int> seen(kUnique, 0);
+  const auto &offsets = ht.GetLayout().GetOffsets();
+  idx_t listed = 0;
+  for (idx_t p = 0; p < 4; p++) {
+    for (const auto &[hash, row] : ht.PartitionRowsOf(p)) {
+      const auto key = Load<int32_t>(row + offsets[0]);
+      ASSERT_EQ(Load<int64_t>(row + offsets[1]), static_cast<int64_t>(key) * 10);
+      ASSERT_EQ((hash >> 62) & 3, p);
+      seen[key]++;
+      listed++;
+    }
+  }
+  EXPECT_EQ(listed, ht.Count());
+  EXPECT_GE(*std::min_element(seen.begin(), seen.end()), 1);
+}
+
 /** Rows (key columns, then a BIGINT payload) of 3 key columns with NULLs, floats' NaN and long strings. */
 static void FillMixedKeys(DataChunk &rows, idx_t base) {
   for (idx_t i = 0; i < STANDARD_VECTOR_SIZE; i++) {

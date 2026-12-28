@@ -183,22 +183,16 @@ void PRLHashTable::CapDirectory(idx_t max_capacity) {
   dir_cap_ = std::max<idx_t>(NextPowerOfTwo(max_capacity), INITIAL_CAPACITY);
 }
 
-auto PRLHashTable::AllocatePartitionRow(idx_t size, idx_t partition) -> data_ptr_t {
+void PRLHashTable::GrowPartition(PartitionCursor &cursor, idx_t size) {
   // Blocks start small and double up to BLOCK_SIZE: a low-cardinality aggregate touches only a few
   // rows per partition and must not pay partition_count full-size blocks per task.
   constexpr idx_t FIRST_PARTITION_BLOCK = 512;
-  auto &cur = part_cursors_[partition];
-  if (cur.block_ == nullptr || cur.used_ + size > cur.capacity_) {
-    const idx_t grown = cur.capacity_ == 0 ? FIRST_PARTITION_BLOCK : std::min<idx_t>(BLOCK_SIZE, cur.capacity_ * 2);
-    cur.capacity_ = std::max<idx_t>(grown, size);
-    blocks_.push_back(std::unique_ptr<data_t[]>(new data_t[cur.capacity_]));
-    block_bytes_ += cur.capacity_;
-    cur.block_ = blocks_.back().get();
-    cur.used_ = 0;
-  }
-  auto row = cur.block_ + cur.used_;
-  cur.used_ += size;
-  return row;
+  const idx_t grown = cursor.capacity_ == 0 ? FIRST_PARTITION_BLOCK : std::min<idx_t>(BLOCK_SIZE, cursor.capacity_ * 2);
+  cursor.capacity_ = std::max<idx_t>(grown, size);
+  blocks_.push_back(std::unique_ptr<data_t[]>(new data_t[cursor.capacity_]));
+  block_bytes_ += cursor.capacity_;
+  cursor.block_ = blocks_.back().get();
+  cursor.used_ = 0;
 }
 
 auto PRLHashTable::ComputeRowSizes(DataChunk &chunk) const -> std::vector<uint32_t> {
@@ -247,7 +241,11 @@ void PRLHashTable::FindOrCreateGroups(Vector &hashes, DataChunk &groups, Vector 
   };
   if (dir_cap_ != 0 && over_load(occupied) && capacity_ * 2 > dir_cap_) {
     std::fill_n(directory_.get(), capacity_, HTEntry{});
+    if (static_cast<double>(dir_count_) >= APPEND_MIN_NEW * static_cast<double>(dir_lookups_)) {
+      append_rows_ = APPEND_CAPACITIES * capacity_;
+    }
     dir_count_ = 0;
+    dir_lookups_ = 0;
   }
   while (over_load(dir_cap_ != 0 ? dir_count_ : count_)) {
     Resize(capacity_ * 2);
@@ -339,21 +337,6 @@ void PRLHashTable::FindOrCreateGroups(Vector &hashes, DataChunk &groups, Vector 
   }
 }
 
-auto PRLHashTable::NewGroupRow(hash_t hash, idx_t size) -> data_ptr_t {
-  count_++;
-  if (part_cursors_.empty()) {
-    auto *row = AllocateRow(size);
-    row_addrs_.push_back(row);
-    row_hashes_.push_back(hash);
-    return row;
-  }
-  const idx_t p = static_cast<idx_t>(hash >> part_shift_) & (part_cursors_.size() - 1);
-  auto *row = AllocatePartitionRow(size, p);
-  part_rows_[p].push_back(HTEntry{hash, row});
-  dir_count_++;
-  return row;
-}
-
 void PRLHashTable::FindOrCreateWordGroups(const hash_t *hashes, DataChunk &groups, data_ptr_t *addresses) {
   const idx_t count = groups.GetSize();
   const idx_t words = keys_equal_.KeyWords();
@@ -377,15 +360,18 @@ void PRLHashTable::FindOrCreateWordGroups(const hash_t *hashes, DataChunk &group
     }
   }
 
-  switch (words) {
-    case 1:
-      ProbeWordGroups<1>(hashes, count, addresses);
-      break;
-    case 2:
-      ProbeWordGroups<2>(hashes, count, addresses);
-      break;
-    default:
-      ProbeWordGroups<0>(hashes, count, addresses);
+  dir_lookups_ += count;
+  if (append_rows_ > 0) {
+    append_rows_ -= std::min(append_rows_, count);
+    AppendWordGroups(hashes, count, addresses);
+    dir_count_ = 0;  // the directory is empty, and stays so
+    dir_lookups_ = 0;
+  } else if (words == 1) {
+    ProbeWordGroups<1>(hashes, count, addresses);
+  } else if (words == 2) {
+    ProbeWordGroups<2>(hashes, count, addresses);
+  } else {
+    ProbeWordGroups<0>(hashes, count, addresses);
   }
 
   if (!same_payload) {
@@ -438,6 +424,20 @@ void PRLHashTable::ProbeWordGroups(const hash_t *hashes, idx_t count, data_ptr_t
       }
       slot = (slot + 1) & mask;
     }
+  }
+}
+
+void PRLHashTable::AppendWordGroups(const hash_t *hashes, idx_t count, data_ptr_t *addresses) {
+  const idx_t words = keys_equal_.KeyWords();
+  const idx_t row_words = new_row_.size();
+  const auto *key = key_words_.data();
+  for (idx_t i = 0; i < count; i++, key += words) {
+    auto *row = NewGroupRow(hashes[i], row_words * sizeof(uint64_t));
+    for (idx_t w = 0; w < row_words; w++) {
+      Store<uint64_t>(w < words ? new_row_[w] | key[w] : new_row_[w], row + w * sizeof(uint64_t));
+    }
+    addresses[i] = row;
+    created_.push_back(static_cast<sel_t>(i));
   }
 }
 

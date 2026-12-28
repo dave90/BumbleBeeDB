@@ -68,6 +68,12 @@ class PhysicalParquetScan : public PhysicalOperator {
     written_columns_.push_back(output_schema_->GetColumnCount() - 1);
   }
 
+  /** @brief Nobody reads any column: only count rows, from the files' metadata. */
+  void CountOnly() {
+    count_only_ = true;
+    written_columns_.clear();  // a column listed here is reset, and the constant NULLs set up again, for every chunk
+  }
+
   /** @return True if this scan drops the rows failing its predicate (no Filter sits above it). */
   auto FiltersRows() const -> bool { return !emit_rids_ || filter_with_rids_; }
 
@@ -92,7 +98,7 @@ class PhysicalParquetScan : public PhysicalOperator {
   /** Columns some operator above reads (empty = all): only these are decoded; the rest of the
    * full-width output surfaces as constant-NULL vectors nothing reads. */
   std::vector<idx_t> projection_;
-  /** Nobody reads any column: the scan only counts rows, from the file's metadata. */
+  /** See CountOnly(). */
   bool count_only_{false};
   /** `projection_`, plus the row id column when this scan filters and emits ids. */
   std::vector<idx_t> written_columns_;
