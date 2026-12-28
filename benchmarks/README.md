@@ -115,21 +115,22 @@ the marker. **No test carries one today**: every ported TPC-H and ClickBench que
 
 Apple M4 (10 cores, 16 GB), DuckDB v1.4.1 and SQLite 3.45.3, each run in the same sitting as BumbleBeeDB. Ratio =
 BumbleBeeDB ÷ the other engine: below 1 is faster. The runs against DuckDB are of
-2026-12-28, after #81; DML is of 2026-12-24, after #72, and TPC-H on stored tables of 2026-12-25, after #59.
+2026-12-28, after #81: best of 6 rounds in which the engines took turns (2 for ClickBench q28). DML is of 2026-12-24, after #72, and TPC-H on stored tables of 2026-12-25, after #59.
 
 | Benchmark | Compared with | Geometric mean | Total time | Faster in | Previous run |
 |---|---|---:|---:|---:|---:|
-| ClickBench, 42 queries | DuckDB | **0.96x** | 36.1 s vs 31.4 s | 19 | 1.25x |
-| TPC-H, 21 queries | DuckDB | **1.56x** | 5.0 s vs 3.1 s | 0 | 1.57x |
+| ClickBench, 42 queries | DuckDB | **0.88x** | 30.1 s vs 30.6 s | 24 | 1.25x |
+| TPC-H, 21 queries | DuckDB | **1.28x** | 4.0 s vs 3.0 s | 4 | 1.57x |
 | TPC-H on stored tables, 21 queries | SQLite | **0.40x** | 3.5 s vs 15.9 s | 15 | 0.65x (before the index lookups) |
 | DML, 12 tests | SQLite | **0.62x** | 0.11 s vs 0.31 s | 10 | 1.91x |
 
 Every result matches DuckDB's except ClickBench q03, a known overflow in `AVG(UserID)`.
 
-Short queries vary between runs. ClickBench q19 is at 1.52x in the table below, but at 1.09x by the median of 30
-rounds in which the engines took turns. ClickBench **q36** was removed: it compared `EventDate`, a day number in this
-file, with a date string, which DuckDB rejects and BumbleBeeDB answers with no rows, so its times measured nothing. It
-was never part of the averages.
+The previous run timed one engine after the other. Part of the TPC-H gain comes from taking turns instead: measured this
+way, the version before #81 is at 1.43x on TPC-H and at 1.16x on ClickBench.
+
+ClickBench **q36** was removed: it compared `EventDate`, a day number in this file, with a date string, which DuckDB
+rejects and BumbleBeeDB answers with no rows, so its times measured nothing. It was never part of the averages.
 
 ### ClickBench vs DuckDB
 
@@ -143,48 +144,48 @@ was never part of the averages.
 
 | Query | BumbleBeeDB (s) | DuckDB (s) | Ratio |
 |---|---:|---:|---:|
-| q00 | 0.021 | 0.038 | 0.55x |
+| q00 | 0.021 | 0.039 | 0.54x |
 | q01 | 0.048 | 0.056 | 0.86x |
-| q02 | 0.063 | 0.075 | 0.84x |
-| q03 | 0.051 | 0.083 | 0.61x |
-| q04 | 0.358 | 0.282 | 1.27x |
-| q05 | 0.533 | 0.408 | 1.31x |
-| q06 | 0.035 | 0.055 | 0.64x |
-| q07 | 0.049 | 0.058 | 0.84x |
-| q08 | 0.420 | 0.348 | 1.21x |
-| q09 | 0.585 | 0.463 | 1.26x |
-| q10 | 0.125 | 0.126 | 0.99x |
-| q11 | 0.147 | 0.150 | 0.98x |
-| q12 | 0.480 | 0.430 | 1.12x |
-| q13 | 0.729 | 0.669 | 1.09x |
-| q14 | 0.563 | 0.483 | 1.17x |
-| q15 | 0.435 | 0.333 | 1.31x |
-| q16 | 0.970 | 0.843 | 1.15x |
-| q17 | 1.054 | 0.848 | 1.24x |
-| q18 | 2.310 | 1.587 | 1.46x |
-| q19 | 0.079 | 0.052 | 1.52x |
-| q20 | 1.229 | 0.863 | 1.42x |
-| q21 | 0.812 | 0.736 | 1.10x |
-| q22 | 1.230 | 1.430 | 0.86x |
-| q23 | 0.186 | 0.371 | 0.50x |
-| q24 | 0.060 | 0.119 | 0.50x |
-| q25 | 0.292 | 0.259 | 1.13x |
-| q26 | 0.061 | 0.117 | 0.52x |
-| q27 | 1.222 | 0.915 | 1.34x |
-| q28 | 10.752 | 9.747 | 1.10x |
-| q29 | 0.053 | 0.077 | 0.69x |
-| q30 | 0.558 | 0.505 | 1.10x |
-| q31 | 0.652 | 0.583 | 1.12x |
-| q32 | 2.695 | 2.133 | 1.26x |
-| q33 | 3.052 | 2.475 | 1.23x |
-| q34 | 3.181 | 2.696 | 1.18x |
-| q35 | 0.607 | 0.471 | 1.29x |
-| q37 | 0.080 | 0.100 | 0.80x |
-| q38 | 0.047 | 0.067 | 0.70x |
-| q39 | 0.135 | 0.144 | 0.94x |
-| q40 | 0.030 | 0.056 | 0.54x |
-| q41 | 0.031 | 0.052 | 0.60x |
-| q42 | 0.042 | 0.052 | 0.81x |
+| q02 | 0.063 | 0.074 | 0.85x |
+| q03 | 0.049 | 0.080 | 0.61x |
+| q04 | 0.341 | 0.270 | 1.26x |
+| q05 | 0.498 | 0.408 | 1.22x |
+| q06 | 0.034 | 0.055 | 0.62x |
+| q07 | 0.048 | 0.057 | 0.84x |
+| q08 | 0.397 | 0.356 | 1.12x |
+| q09 | 0.557 | 0.476 | 1.17x |
+| q10 | 0.125 | 0.127 | 0.98x |
+| q11 | 0.146 | 0.160 | 0.91x |
+| q12 | 0.458 | 0.432 | 1.06x |
+| q13 | 0.658 | 0.686 | 0.96x |
+| q14 | 0.479 | 0.481 | 1.00x |
+| q15 | 0.402 | 0.339 | 1.19x |
+| q16 | 0.900 | 0.836 | 1.08x |
+| q17 | 0.917 | 0.847 | 1.08x |
+| q18 | 1.437 | 1.512 | 0.95x |
+| q19 | 0.063 | 0.059 | 1.07x |
+| q20 | 0.933 | 0.855 | 1.09x |
+| q21 | 0.750 | 0.730 | 1.03x |
+| q22 | 1.087 | 1.395 | 0.78x |
+| q23 | 0.178 | 0.372 | 0.48x |
+| q24 | 0.058 | 0.121 | 0.48x |
+| q25 | 0.277 | 0.262 | 1.06x |
+| q26 | 0.061 | 0.124 | 0.49x |
+| q27 | 1.140 | 0.917 | 1.24x |
+| q28 | 9.467 | 10.120 | 0.94x |
+| q29 | 0.058 | 0.078 | 0.74x |
+| q30 | 0.520 | 0.507 | 1.03x |
+| q31 | 0.600 | 0.583 | 1.03x |
+| q32 | 1.979 | 1.683 | 1.18x |
+| q33 | 2.265 | 2.202 | 1.03x |
+| q34 | 2.238 | 2.402 | 0.93x |
+| q35 | 0.490 | 0.465 | 1.05x |
+| q37 | 0.072 | 0.095 | 0.76x |
+| q38 | 0.046 | 0.069 | 0.67x |
+| q39 | 0.136 | 0.146 | 0.93x |
+| q40 | 0.030 | 0.053 | 0.57x |
+| q41 | 0.030 | 0.050 | 0.60x |
+| q42 | 0.041 | 0.052 | 0.79x |
 
 </details>
 
@@ -211,27 +212,27 @@ both engines from the same files:
 
 | Query | BumbleBeeDB (s) | DuckDB (s) | Ratio |
 |---|---:|---:|---:|
-| q01 | 0.360 | 0.200 | 1.80x |
-| q02 | 0.068 | 0.053 | 1.28x |
-| q03 | 0.215 | 0.159 | 1.35x |
-| q04 | 0.186 | 0.115 | 1.62x |
-| q05 | 0.330 | 0.160 | 2.06x |
-| q06 | 0.150 | 0.075 | 2.00x |
-| q07 | 0.272 | 0.151 | 1.80x |
-| q08 | 0.379 | 0.189 | 2.01x |
-| q09 | 0.501 | 0.294 | 1.70x |
-| q10 | 0.234 | 0.175 | 1.34x |
-| q11 | 0.072 | 0.049 | 1.47x |
-| q12 | 0.193 | 0.105 | 1.84x |
-| q13 | 0.298 | 0.248 | 1.20x |
-| q14 | 0.144 | 0.107 | 1.35x |
-| q15 | 0.272 | 0.168 | 1.62x |
-| q16 | 0.105 | 0.094 | 1.12x |
-| q17 | 0.284 | 0.136 | 2.09x |
-| q18 | 0.287 | 0.209 | 1.37x |
-| q19 | 0.230 | 0.166 | 1.39x |
-| q22 | 0.088 | 0.075 | 1.17x |
-| mq07 | 0.288 | 0.157 | 1.83x |
+| q01 | 0.330 | 0.195 | 1.69x |
+| q02 | 0.054 | 0.055 | 0.98x |
+| q03 | 0.183 | 0.131 | 1.40x |
+| q04 | 0.150 | 0.113 | 1.33x |
+| q05 | 0.273 | 0.143 | 1.91x |
+| q06 | 0.112 | 0.075 | 1.49x |
+| q07 | 0.219 | 0.151 | 1.45x |
+| q08 | 0.274 | 0.183 | 1.50x |
+| q09 | 0.399 | 0.278 | 1.44x |
+| q10 | 0.193 | 0.165 | 1.17x |
+| q11 | 0.057 | 0.049 | 1.16x |
+| q12 | 0.153 | 0.104 | 1.47x |
+| q13 | 0.234 | 0.247 | 0.95x |
+| q14 | 0.115 | 0.104 | 1.11x |
+| q15 | 0.211 | 0.171 | 1.23x |
+| q16 | 0.083 | 0.096 | 0.86x |
+| q17 | 0.235 | 0.132 | 1.78x |
+| q18 | 0.238 | 0.211 | 1.13x |
+| q19 | 0.187 | 0.168 | 1.11x |
+| q22 | 0.073 | 0.077 | 0.95x |
+| mq07 | 0.235 | 0.161 | 1.46x |
 
 </details>
 
