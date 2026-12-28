@@ -135,7 +135,7 @@ static void ModifyPage(TransactionManager *txn_mgr, Transaction *txn, TableHeap 
       // A delete keeps the row bytes and only flips the tombstone flag.
       page->UpdateTupleMeta(new_meta, slot);
     } else if (!page->UpdateRow(new_meta, new_rows->RowAt(row), static_cast<uint16_t>(new_rows->sizes[row]), slot)) {
-      // A size-changing update is compacted into the page; only a row too large for it is rejected.
+      // A longer row takes free space of its page; only one too large for the page is rejected.
       throw ExecutionException("updated row is too large to fit in its page");
     }
 
@@ -312,45 +312,74 @@ void MvccStampCommit(TableHeap &heap, std::span<const RID> rids, timestamp_t com
   });
 }
 
-/** @brief Roll one row back; `page` and `versions` (its version table, may be null) are latched by the caller. */
-static void RollbackRow(Transaction *txn, TablePage *page, PageVersionInfo *versions, uint16_t slot) {
-  if (versions != nullptr) {
-    const auto head = versions->Get(slot);
-    if (head.IsValid() && head.prev_txn_ == txn->GetTransactionId()) {
-      // This txn versioned a committed pre-image: restore it and re-point the head at the older version.
-      auto log = txn->GetUndoLog(head.prev_log_idx_);
-      TupleMeta restored{log.ts_, log.is_deleted_};
-      if (log.is_deleted_) {
-        page->UpdateTupleMeta(restored, slot);
-      } else if (!page->UpdateRow(restored, reinterpret_cast<const_data_ptr_t>(log.row_.data()),
-                                  static_cast<uint16_t>(log.row_.size()), slot)) {
-        // The pre-image was smaller-or-equal (it fit before), so restoring it always fits.
-        throw ExecutionException("failed to restore pre-image row on rollback");
-      }
-      versions->Set(slot, log.prev_version_);
-      return;
+/**
+ * @brief Roll back the rows `positions` name, all of the same page.
+ *
+ * `page` and `versions` (its version table, may be null) are latched by the caller.
+ *
+ * Together the rows have the room their old versions need, but one may have lent its room to another. So
+ * the rows that fit where they are go first, and what they no longer need is there for the rest.
+ */
+static void RollbackPage(Transaction *txn, TablePage *page, PageVersionInfo *versions, std::span<const RID> rids,
+                         std::span<const idx_t> positions) {
+  struct LongerRow {
+    uint16_t slot_;
+    UndoLog log_;
+  };
+  std::vector<LongerRow> longer;
+  std::vector<uint16_t> deleted;
+  const auto restore = [&](uint16_t slot, const UndoLog &log) {
+    return page->UpdateRow({log.ts_, false}, reinterpret_cast<const_data_ptr_t>(log.row_.data()),
+                           static_cast<uint16_t>(log.row_.size()), slot);
+  };
+
+  for (const auto position : positions) {
+    const auto slot = static_cast<uint16_t>(rids[position].GetSlotNum());
+    const auto head = versions == nullptr ? UndoLink{} : versions->Get(slot);
+    if (!head.IsValid() || head.prev_txn_ != txn->GetTransactionId()) {
+      // A fresh insert by this txn: tombstone it so no snapshot ever sees it.
+      page->UpdateTupleMeta({0, true}, slot);
+      deleted.push_back(slot);
+      continue;
+    }
+    // This txn versioned a committed pre-image: restore it and re-point the head at the older version.
+    auto log = txn->GetUndoLog(head.prev_log_idx_);
+    versions->Set(slot, log.prev_version_);
+    if (log.is_deleted_) {
+      page->UpdateTupleMeta({log.ts_, true}, slot);
+      deleted.push_back(slot);
+    } else if (log.row_.size() <= page->GetRoom(slot)) {
+      restore(slot, log);
+    } else {
+      longer.push_back({slot, std::move(log)});
     }
   }
-  // A fresh insert by this txn: tombstone it so no snapshot ever sees it.
-  auto meta = page->GetTupleMeta(slot);
-  meta.ts_ = 0;
-  meta.is_deleted_ = true;
-  page->UpdateTupleMeta(meta, slot);
+
+  for (const auto &[slot, log] : longer) {
+    if (restore(slot, log)) {
+      continue;
+    }
+    // A row this txn inserted or revived holds the room. It is deleted again, so nobody reads its bytes. They
+    // are kept until now because a later insert of the same key reuses the slot, and needs about as many.
+    for (const auto deleted_slot : deleted) {
+      page->DropDeletedRow(deleted_slot);
+    }
+    if (!restore(slot, log)) {
+      throw ExecutionException("failed to restore pre-image row on rollback");
+    }
+  }
 }
 
 void MvccRollback(TransactionManager *txn_mgr, Transaction *txn, TableHeap &heap, std::span<const RID> rids) {
   ForEachPage(rids, [&](std::span<const idx_t> positions) {
     const auto first = rids[positions.front()];
     auto guard = heap.AcquireTablePageWriteLock(first);
-    auto *page = guard.AsMut<TablePage>();
     auto versions = txn_mgr->GetPageVersions(first.GetPageId(), /*create=*/false);
     std::unique_lock<std::shared_mutex> versions_lock;
     if (versions != nullptr) {
       versions_lock = std::unique_lock(versions->mutex_);
     }
-    for (const auto position : positions) {
-      RollbackRow(txn, page, versions.get(), static_cast<uint16_t>(rids[position].GetSlotNum()));
-    }
+    RollbackPage(txn, guard.AsMut<TablePage>(), versions.get(), rids, positions);
   });
 }
 

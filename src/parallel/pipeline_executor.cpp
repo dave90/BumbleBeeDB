@@ -190,6 +190,12 @@ void PipelineExecutor::Run() {
   if (context_.client_.txn_ != nullptr) {
     context_.client_.txn_->ThrowIfCancellationRequested();
   }
+  if (pipeline_.executor_.HasError()) {
+    return;  // the statement has failed: its sink state is discarded, so there is nothing to combine
+  }
+  // The loop can end with the source half read, and a heap scan then still holds the read latch of its
+  // current page. UPDATE and DELETE write their pages in Combine: they would wait for that latch forever.
+  local_source_state_.reset();
   PushFinalize();  // Combine — runs even on an early LIMIT exit
 }
 

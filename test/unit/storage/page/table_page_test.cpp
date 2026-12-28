@@ -12,6 +12,7 @@
 
 #include "storage/page/table_page.h"
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -156,6 +157,66 @@ TEST(TablePageTest, UpdateInPlaceRequiresSameSize) {
 
   std::vector<char> bigger(11, 'c');
   EXPECT_THROW(page->UpdateRowInPlaceUnsafe(TupleMeta{0, false}, AsRow(bigger), bigger.size(), *slot), Exception);
+}
+
+/** @brief A page of `count` rows of `size` bytes, each filled with its slot number, all written at `ts`. */
+static auto FillPage(TablePage *page, uint16_t count, size_t size, timestamp_t ts) {
+  for (uint16_t i = 0; i < count; i++) {
+    const std::vector<char> row(size, static_cast<char>(i));
+    ASSERT_TRUE(page->InsertRow(TupleMeta{ts, false}, AsRow(row), static_cast<uint16_t>(size)).has_value());
+  }
+}
+
+static auto Resize(TablePage *page, uint16_t slot, size_t size, timestamp_t ts) -> bool {
+  const std::vector<char> row(size, static_cast<char>(slot));
+  return page->UpdateRow(TupleMeta{ts, false}, AsRow(row), static_cast<uint16_t>(size), slot);
+}
+
+static void ExpectRows(const TablePage *page, const std::vector<size_t> &sizes) {
+  ASSERT_EQ(page->GetNumTuples(), sizes.size());
+  for (uint16_t i = 0; i < sizes.size(); i++) {
+    auto [meta, ptr, size] = page->GetRow(i);
+    EXPECT_EQ(size, sizes[i]) << "slot " << i;
+    EXPECT_TRUE(std::all_of(ptr, ptr + size, [&](auto byte) { return byte == i; })) << "slot " << i;
+  }
+}
+
+// A grow by more bytes than lie below the lowest row used to pass the check for space: the new offset of
+// that row was negative, and wrapped.
+TEST(TablePageTest, AGrowBeyondTheLowestRowIsRejected) {
+  auto backing = MakePage();
+  auto *page = reinterpret_cast<TablePage *>(backing.data());
+  const size_t size = PAGE_SIZE / 3 - 100;
+  FillPage(page, 3, size, 0);
+  EXPECT_FALSE(Resize(page, 1, size + 500, 0));
+  EXPECT_FALSE(Resize(page, 1, 2 * size, 0));
+  ExpectRows(page, {size, size, size});
+}
+
+// The bytes a running transaction frees are kept for its rollback; once it has committed they are not.
+TEST(TablePageTest, SpareBytesOfARunningTransactionAreKept) {
+  constexpr timestamp_t a = TXN_START_ID + 1;
+  constexpr timestamp_t b = TXN_START_ID + 2;
+  auto backing = MakePage();
+  auto *page = reinterpret_cast<TablePage *>(backing.data());
+  const size_t size = PAGE_SIZE / 3 - 100;
+  FillPage(page, 3, size, 1);
+  ASSERT_TRUE(Resize(page, 0, 10, a));
+  EXPECT_FALSE(Resize(page, 1, size + 1000, b)) << "another transaction must not use them";
+  const std::vector<char> fresh(1000, 3);
+  EXPECT_FALSE(page->InsertRow(TupleMeta{b, false}, AsRow(fresh), 1000).has_value());
+  ExpectRows(page, {10, size, size});
+  ASSERT_TRUE(Resize(page, 0, size, 1)) << "roll back";
+  ExpectRows(page, {size, size, size});
+
+  ASSERT_TRUE(Resize(page, 0, 10, a));
+  ASSERT_TRUE(Resize(page, 1, size + 500, a)) << "the transaction itself may use them";
+  ExpectRows(page, {10, size + 500, size});
+  page->UpdateTupleMeta(TupleMeta{2, false}, 0);
+  page->UpdateTupleMeta(TupleMeta{2, false}, 1);
+  ASSERT_TRUE(Resize(page, 2, size + 100, b)) << "committed: free for everyone";
+  ASSERT_TRUE(page->InsertRow(TupleMeta{b, false}, AsRow(fresh), 1000).has_value());
+  ExpectRows(page, {10, size + 500, size + 100, 1000});
 }
 
 }  // namespace bumblebee

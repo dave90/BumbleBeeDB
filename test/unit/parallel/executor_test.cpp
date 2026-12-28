@@ -16,6 +16,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <thread>  // NOLINT
 #include <vector>
 
 #include "catalog/catalog.h"
@@ -398,6 +399,98 @@ TEST(ExecutorTest, AFailureToReleaseDependentsFailsTheQuery) {
       EXPECT_THROW(executor.ExecuteQuery(), ExecutionException);
     }
   }
+}
+
+/**
+ * @brief An endless source whose tasks count as holding a page latch for as long as their state lives.
+ *
+ * With `fail`, the task that opens the source last throws as soon as every other task has read a chunk.
+ */
+class MockLatchedScan : public MockWideScan {
+ public:
+  MockLatchedScan(idx_t threads, bool fail) : MockWideScan({1}, 1, threads), threads_(threads), fail_(fail) {}
+
+  struct LocalState : LocalSourceState {
+    explicit LocalState(const MockLatchedScan &op) : op_(op), task_(op.opened_.fetch_add(1)) { op_.latched_++; }
+    ~LocalState() override { op_.latched_--; }
+    const MockLatchedScan &op_;
+    idx_t task_;
+    bool read_{false};
+  };
+  auto GetLocalSourceState(ExecutionContext & /*ctx*/, GlobalSourceState & /*g*/) const
+      -> std::unique_ptr<LocalSourceState> override {
+    return std::make_unique<LocalState>(*this);
+  }
+
+  auto GetData(ExecutionContext & /*ctx*/, DataChunk &output, GlobalSourceState & /*g*/, LocalSourceState &lstate) const
+      -> SourceResultType override {
+    auto &ls = static_cast<LocalState &>(lstate);
+    if (fail_ && ls.task_ == threads_ - 1) {
+      while (reading_.load() < threads_ - 1) {
+        std::this_thread::yield();
+      }
+      throw ExecutionException("scan failed");
+    }
+    if (!ls.read_) {
+      ls.read_ = true;
+      reading_++;
+    }
+    output.SetValue(0, 0, Value(1));
+    output.SetCardinality(1);
+    return SourceResultType::HAVE_MORE_OUTPUT;
+  }
+
+  idx_t threads_;
+  bool fail_;
+  mutable std::atomic<idx_t> opened_{0};
+  mutable std::atomic<idx_t> reading_{0};
+  mutable std::atomic<idx_t> latched_{0};
+};
+
+/** @brief A sink like UPDATE, which may write in Combine the page its own task was reading. */
+class MockLatchingSink : public MockCollector {
+ public:
+  MockLatchingSink(std::unique_ptr<MockLatchedScan> scan, SinkResultType result)
+      : MockCollector(std::move(scan)), result_(result) {}
+
+  auto Sink(ExecutionContext & /*ctx*/, DataChunk & /*input*/, GlobalSinkState & /*g*/, LocalSinkState & /*l*/) const
+      -> SinkResultType override {
+    return result_;
+  }
+  void Combine(ExecutionContext & /*ctx*/, GlobalSinkState & /*g*/, LocalSinkState & /*l*/) const override {
+    combined_++;
+    latched_in_combine_ += static_cast<const MockLatchedScan &>(*children_[0]).latched_.load();
+  }
+
+  SinkResultType result_;
+  mutable std::atomic<idx_t> combined_{0};
+  mutable std::atomic<idx_t> latched_in_combine_{0};
+};
+
+// When a task fails, the others stop in the middle of their scan. They must not go on to Combine, which
+// for UPDATE and DELETE waits for the write latch of a page the task itself still holds.
+TEST(ExecutorTest, AFailedTaskKeepsTheOthersFromCombining) {
+  for (int rep = 0; rep < 50; rep++) {
+    Harness h;
+    h.client.config_.max_threads_ = 4;
+    MockLatchingSink sink(std::make_unique<MockLatchedScan>(/*threads=*/4, /*fail=*/true),
+                          SinkResultType::NEED_MORE_INPUT);
+    Executor executor(h.client);
+    executor.Initialize(sink);
+    EXPECT_THROW(executor.ExecuteQuery(), ExecutionException);
+    EXPECT_EQ(sink.combined_.load(), 0u);
+  }
+}
+
+// A sink that has enough rows ends the scan early too, and is still combined: with the scan closed.
+TEST(ExecutorTest, TheSourceIsClosedBeforeCombine) {
+  Harness h;
+  MockLatchingSink sink(std::make_unique<MockLatchedScan>(/*threads=*/1, /*fail=*/false), SinkResultType::FINISHED);
+  Executor executor(h.client);
+  executor.Initialize(sink);
+  executor.ExecuteQuery();
+  EXPECT_EQ(sink.combined_.load(), 1u);
+  EXPECT_EQ(sink.latched_in_combine_.load(), 0u);
 }
 
 }  // namespace bumblebee

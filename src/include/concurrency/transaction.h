@@ -218,13 +218,16 @@ class Transaction {
     return false;
   }
 
-  /** @brief Mark this txn as needing abort (RUNNING → TAINTED). */
+  /**
+   * @brief Mark this txn as needing abort (RUNNING → TAINTED).
+   *
+   * Tainting it again does nothing: several tasks of one statement can run into a conflict.
+   */
   void SetTainted() {
-    auto state = state_.load();
-    if (state != TransactionState::RUNNING) {
+    auto state = TransactionState::RUNNING;
+    if (!state_.compare_exchange_strong(state, TransactionState::TAINTED) && state != TransactionState::TAINTED) {
       throw Exception("only a RUNNING transaction can be tainted");
     }
-    state_.store(TransactionState::TAINTED);
   }
 
  private:
