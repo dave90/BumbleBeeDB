@@ -137,7 +137,7 @@ auto Database::ReadCatalogChain(std::vector<char> &record) -> bool {
   const auto page_limit = dm_->GetDbFileSize() / PAGE_SIZE;
   while (next != INVALID_PAGE_ID) {
     if (catalog_pages_.size() >= page_limit) {
-      throw Exception("the catalog of the database file is damaged: its page chain is a loop");
+      throw Exception("the catalog of the database file is damaged: its page chain does not fit the file");
     }
     catalog_pages_.push_back(next);
     read(next);
