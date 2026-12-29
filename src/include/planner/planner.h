@@ -347,8 +347,11 @@ class Planner {
    * @param left_key The key of the enclosing query.
    * @param subplan The subquery's plan, put under a projection if its column is the one to cast.
    * @param column The index of the key in the subquery's output.
+   * @param null_aware Whether a NULL key changes the result, as it does for NOT IN. If not, a string that is no number
+   *                   becomes one: it matches nothing, and another condition may drop its row anyway.
    */
-  static void CastSubqueryKey(AbstractExpressionRef &left_key, AbstractPlanNodeRef &subplan, uint32_t column);
+  static void CastSubqueryKey(AbstractExpressionRef &left_key, AbstractPlanNodeRef &subplan, uint32_t column,
+                              bool null_aware);
 
   auto GetFuncCallFromFactory(const std::string &func_name, std::vector<AbstractExpressionRef> args)
       -> AbstractExpressionRef;

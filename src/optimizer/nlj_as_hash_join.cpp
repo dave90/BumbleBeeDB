@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -73,6 +74,15 @@ static auto ExtractKey(std::vector<AbstractExpressionRef> &left_keys, std::vecto
     return false;
   }
 
+  // The hash table compares bytes. Two numbers are brought to one type first (`CoerceJoinKeys`), a string and a DATE
+  // are not.
+  const auto is_string = [&](size_t side) {
+    return cmp->GetChildAt(side)->GetReturnType().GetType().GetTypeId() == LogicalTypeId::STRING;
+  };
+  if (is_string(0) != is_string(1)) {
+    return false;
+  }
+
   // The predicate may be written either way round; normalize so the left key is
   // always the one addressing input 0.
   if (lhs->GetTupleIdx() == 0) {
@@ -85,20 +95,33 @@ static auto ExtractKey(std::vector<AbstractExpressionRef> &left_keys, std::vecto
   return true;
 }
 
+/** @brief Does `conjunct` compare a value that a CAST of the query computes, which may fail? */
+static auto HasOwnCast(const AbstractExpressionRef &conjunct) -> bool {
+  const auto &sides = conjunct->GetChildren();
+  return std::any_of(sides.begin(), sides.end(), [](const auto &side) {
+    const auto *cast = dynamic_cast<const CastExpression *>(side.get());
+    return cast != nullptr && cast->strict_ && !cast->for_comparison_;
+  });
+}
+
 /**
- * @brief Split an AND tree into the join keys and `residual`, the AND of everything else.
+ * @brief Split the terms of an AND into the join keys and `residual`, the AND of everything else.
+ *
+ * A CAST of the query is a key only if it is the whole predicate. Next to another term it stays in the residual, which
+ * tests the rows that the other term matched: the CAST may fail on the others.
  *
  * @param residual Null as long as every term so far was a key.
  */
 static void SplitPredicate(const AbstractExpressionRef &predicate, std::vector<AbstractExpressionRef> &left_keys,
-                           std::vector<AbstractExpressionRef> &right_keys, AbstractExpressionRef &residual) {
+                           std::vector<AbstractExpressionRef> &right_keys, AbstractExpressionRef &residual,
+                           bool whole = true) {
   if (const auto *logic = dynamic_cast<const LogicExpression *>(predicate.get());
       logic != nullptr && logic->logic_type_ == LogicType::And) {
-    SplitPredicate(logic->GetChildAt(0), left_keys, right_keys, residual);
-    SplitPredicate(logic->GetChildAt(1), left_keys, right_keys, residual);
+    SplitPredicate(logic->GetChildAt(0), left_keys, right_keys, residual, /*whole=*/false);
+    SplitPredicate(logic->GetChildAt(1), left_keys, right_keys, residual, /*whole=*/false);
     return;
   }
-  if (!ExtractKey(left_keys, right_keys, predicate)) {
+  if ((!whole && HasOwnCast(predicate)) || !ExtractKey(left_keys, right_keys, predicate)) {
     residual = residual == nullptr ? predicate : std::make_shared<LogicExpression>(residual, predicate, LogicType::And);
   }
 }
