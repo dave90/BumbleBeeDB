@@ -101,7 +101,7 @@ auto PhysicalPlanGenerator::CreatePlan(const AbstractPlanNodeRef &plan) -> std::
 /** @brief Coerce each equi-key pair to one common type. Defined further down, next to the ordinary
  * hash-join lowering that shares it; declared here for the DML lowering above it. */
 static void CoerceJoinKeys(std::vector<AbstractExpressionRef> &left_keys,
-                           std::vector<AbstractExpressionRef> &right_keys, bool null_aware);
+                           std::vector<AbstractExpressionRef> &right_keys);
 
 /** @brief `base` with a trailing BIGINT RID column appended (the scan-emitted row identifier). */
 static auto AppendRidColumn(const SchemaRef &base) -> SchemaRef {
@@ -154,7 +154,7 @@ auto PhysicalPlanGenerator::LowerDmlChild(const AbstractPlanNodeRef &child, idx_
     auto rid_schema = left->output_schema_;
     auto left_keys = hj.LeftJoinKeyExpressions();
     auto right_keys = hj.RightJoinKeyExpressions();
-    CoerceJoinKeys(left_keys, right_keys, hj.null_aware_);
+    CoerceJoinKeys(left_keys, right_keys);
     auto hash_join =
         std::make_unique<PhysicalHashJoin>(rid_schema, left_keys, right_keys, hj.GetJoinType(),
                                            rid_schema->GetColumnCount(), std::move(left), std::move(right));
@@ -282,13 +282,11 @@ static auto NumericJoinKeyRank(PhysicalType t) -> int {
  * The hash table compares build and probe keys byte-for-byte at the BUILD key's physical type, so
  * a key pair like `INTEGER = BIGINT` (e.g. an external parquet table's INT32 column joined to a
  * heap BIGINT) would silently mis-probe unless both sides are materialized at one width. The bytes of a DECIMAL also
- * depend on its scale: 1.00 and the INTEGER 100 have the same ones.
- *
- * @param null_aware Whether a NULL key changes the result of the join, as it does for NOT IN. If not, a number that
- *                   does not fit the common type becomes a NULL: it equals no key of the other side anyway.
+ * depend on its scale: 1.00 and the INTEGER 100 have the same ones. A number that does not fit the common type
+ * equals no key of the other side. It must not become a NULL, which would change the result of NOT IN.
  */
 static void CoerceJoinKeys(std::vector<AbstractExpressionRef> &left_keys,
-                           std::vector<AbstractExpressionRef> &right_keys, bool null_aware) {
+                           std::vector<AbstractExpressionRef> &right_keys) {
   for (idx_t i = 0; i < left_keys.size(); i++) {
     auto lt = left_keys[i]->GetReturnType().GetType();
     auto rt = right_keys[i]->GetReturnType().GetType();
@@ -297,7 +295,9 @@ static void CoerceJoinKeys(std::vector<AbstractExpressionRef> &left_keys,
       const auto common = LogicalType::CommonType(lt, rt);
       for (auto *key : {&left_keys[i], &right_keys[i]}) {
         if ((*key)->GetReturnType().GetType() != common) {
-          *key = std::make_shared<CastExpression>(*key, common, /*strict=*/null_aware);
+          auto cast = std::make_shared<CastExpression>(*key, common);
+          cast->for_comparison_ = true;
+          *key = std::move(cast);
         }
       }
       continue;
@@ -447,7 +447,7 @@ auto PhysicalPlanGenerator::CreateHashJoin(const AbstractPlanNodeRef &plan) -> s
   const idx_t left_cols = hj.GetLeftPlan()->output_schema_->GetColumnCount();
   auto left_keys = hj.LeftJoinKeyExpressions();
   auto right_keys = hj.RightJoinKeyExpressions();
-  CoerceJoinKeys(left_keys, right_keys, hj.null_aware_);
+  CoerceJoinKeys(left_keys, right_keys);
   BUMBLEBEE_ENSURE(hj.residual_ == nullptr || hj.GetJoinType() == JoinType::INNER || hj.GetJoinType() == JoinType::LEFT,
                    "only INNER and LEFT hash joins take a residual condition");
   std::unique_ptr<PhysicalOperator> op;

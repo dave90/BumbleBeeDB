@@ -50,7 +50,10 @@ class CastExpression : public AbstractExpression {
   /** Explicit SQL CAST: a row that fails to convert raises an error instead of becoming NULL. */
   bool strict_{false};
 
-  /** Put there by the planner to compare a string with a number or a BOOLEAN; the query has no CAST. */
+  /**
+   * Put there to compare two types, the query has no CAST: a string with a number or a BOOLEAN, or the keys of a join.
+   * If it is not strict either, a number too large for a DECIMAL stays larger than all of its values.
+   */
   bool for_comparison_{false};
 };
 

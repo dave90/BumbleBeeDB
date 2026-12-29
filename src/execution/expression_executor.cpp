@@ -590,7 +590,10 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     Vector child = Evaluate(*cast->children_[0], input, count);
     const auto target = cast->GetReturnType().GetType();
     if (!cast->strict_) {
-      const auto &source = child.GetLogicalType();
+      const auto source = child.GetLogicalType();
+      if (cast->for_comparison_ && source.IsNumeric() && target.GetTypeId() == LogicalTypeId::DECIMAL) {
+        return CastForComparison(std::move(child), target, count);
+      }
       if (source != target &&
           (source.GetTypeId() == LogicalTypeId::DECIMAL || target.GetTypeId() == LogicalTypeId::DECIMAL)) {
         // Two types of the same width still differ in scale: 1.00 is stored as 100.

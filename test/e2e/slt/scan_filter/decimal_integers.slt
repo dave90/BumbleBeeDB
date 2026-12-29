@@ -76,3 +76,31 @@ query
 SELECT CAST(1332508146911421.91 AS DECIMAL(18,2)), CAST(-9007199254740993.01 AS DECIMAL(18,2));
 ----
 1332508146911421.91 -9007199254740993.01
+
+# As the keys of a join: 9000000000000000000 does not fit a DECIMAL(18,2), and equals none.
+query rowsort
+SELECT id FROM t WHERE d IN (SELECT n FROM t);
+----
+1
+2
+
+query rowsort
+SELECT id FROM t WHERE d NOT IN (SELECT n FROM t WHERE n IS NOT NULL);
+----
+3
+4
+
+query rowsort
+SELECT id FROM t WHERE n NOT IN (SELECT d FROM t);
+----
+3
+
+query
+SELECT id FROM t WHERE d NOT IN (SELECT n FROM t);
+----
+
+query rowsort
+SELECT a.id, b.id FROM t a JOIN t b ON a.d = b.n;
+----
+1 1
+2 2
