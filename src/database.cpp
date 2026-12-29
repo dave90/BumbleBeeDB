@@ -111,6 +111,9 @@ auto Database::ReadCatalogChain(std::vector<char> &record) -> bool {
   read(kCatalogRootPage);
   ByteReader head(bytes, PAGE_SIZE);
   if (head.GetU32() != kMagic) {
+    if (std::any_of(page.begin(), page.end(), [](data_t byte) { return byte != 0; })) {
+      throw Exception("the file is not a database, or its root page is damaged");
+    }
     return false;  // fresh (zero-filled) file — no catalog yet
   }
   const auto total_len = head.GetU32();
@@ -276,7 +279,7 @@ void Database::LoadIndexDispatch(size_t key_size, index_oid_t oid, const std::st
   }
 }
 
-void Database::SerializeCatalog(ByteWriter &w, const std::vector<page_id_t> &free_pages) {
+void Database::SerializeCatalog(ByteWriter &w, const std::vector<page_id_t> &free_pages, timestamp_t last_commit_ts) {
   w.PutU32(kVersion);
   w.PutI32(bpm_->GetNextPageId());
 
@@ -288,7 +291,7 @@ void Database::SerializeCatalog(ByteWriter &w, const std::vector<page_id_t> &fre
   w.PutU32(catalog_->GetNextIndexOid());
   // Persist the commit-ts high-water mark so a reopened database keeps handing out timestamps above every
   // row already on disk; restored via TransactionManager::SetLastCommitTs on reopen.
-  w.PutI64(txn_manager_ != nullptr ? txn_manager_->GetLastCommitTs() : 0);
+  w.PutI64(last_commit_ts);
 
   auto tables = catalog_->GetTables();
   w.PutU32(static_cast<uint32_t>(tables.size()));
@@ -356,16 +359,16 @@ void Database::Close() {
   // Abort every still-open transaction BEFORE flushing, so no uncommitted, temp-stamped row (whose
   // in-memory undo chain is about to vanish) reaches disk — a reopened database must see only
   // committed state. Rolled-back pages are dirtied here and picked up by the flush below.
-  if (txn_manager_ != nullptr) {
-    txn_manager_->AbortAllRunning();
-  }
+  txn_manager_->AbortAllRunning();
   if (!bpm_->FlushAllPages()) {
     throw Exception("cannot write the database file: some changes since it was opened are lost");
   }
 
   auto free_pages = bpm_->GetFreePages();
   ByteWriter unchanged;
-  SerializeCatalog(unchanged, free_pages);
+  // Reading transactions advance the commit timestamp too. Without a page written there is no row that needs
+  // the new one, so the comparison is made with the one the file has.
+  SerializeCatalog(unchanged, free_pages, recovered_commit_ts_);
   if (dm_->GetNumWrites() == 0 && saved_checksum_ == Checksum(unchanged.Data().data(), unchanged.Size())) {
     dm_->ShutDown();  // nothing changed since the file was opened, so spare a reader the syncs
     return;
@@ -385,7 +388,7 @@ void Database::Close() {
   free_pages.insert(free_pages.begin(), catalog_pages_.begin(), catalog_pages_.end());
 
   ByteWriter record;
-  SerializeCatalog(record, free_pages);
+  SerializeCatalog(record, free_pages, txn_manager_->GetLastCommitTs());
   WriteCatalogChain(record.Data(), pages);
   // Everything the root page leads to must be on disk before the root page is.
   if (!dm_->Sync()) {

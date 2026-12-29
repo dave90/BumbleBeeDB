@@ -302,7 +302,13 @@ auto main(int argc, char **argv) -> int {
   bumblebee::global_disable_exception_print.store(true);
 
   const ShellOptions opts = ParseArgs(argc, argv);
-  auto instance = MakeInstance(opts);
+  std::unique_ptr<bumblebee::BumbleBeeInstance> instance;
+  try {
+    instance = MakeInstance(opts);
+  } catch (const std::exception &e) {
+    std::cerr << "cannot open the database: " << e.what() << std::endl;
+    return 1;
+  }
 
   // `-c "<sql>"` runs one statement and exits, which makes the shell scriptable.
   if (const char *sql = FindOneShotSql(argc, argv); sql != nullptr) {

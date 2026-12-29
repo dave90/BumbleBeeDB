@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "bumblebee_instance.h"
 #include "catalog/column.h"
 #include "catalog/schema.h"
 #include "common/checksum.h"
@@ -444,6 +445,13 @@ TEST(PersistenceTest, UnchangedDatabaseIsNotWritten) {
   {
     Database db(path, 32);
     EXPECT_EQ(ScanAll(*db.GetCatalog().GetTable("t")->storage_, TwoColSchema()).size(), 1U);
+    auto *txn = db.GetTransactionManager().Begin();  // a commit that only read advances the commit timestamp
+    ASSERT_TRUE(db.GetTransactionManager().Commit(txn));
+  }
+  EXPECT_EQ(ReadFile(path), before);
+  {
+    BumbleBeeInstance instance(path);
+    EXPECT_EQ(instance.ExecuteSqlResults("SELECT id FROM t").size(), 1U);
   }
   EXPECT_EQ(ReadFile(path), before);
   {
@@ -501,7 +509,8 @@ TEST(PersistenceTest, RejectsDamagedCatalog) {
   }
   const auto good = ReadFile(path);
   const auto chain = static_cast<size_t>(Load<page_id_t>(reinterpret_cast<const_data_ptr_t>(good.data() + 8)));
-  for (const size_t at : {size_t{4}, size_t{8}, size_t{16}, size_t{24}, chain * PAGE_SIZE, chain * PAGE_SIZE + 20}) {
+  for (const size_t at :
+       {size_t{0}, size_t{4}, size_t{8}, size_t{16}, size_t{24}, chain * PAGE_SIZE, chain * PAGE_SIZE + 20}) {
     auto bad = good;
     bad[at] = static_cast<char>(bad[at] ^ 1);
     WriteFile(path, bad);

@@ -60,11 +60,14 @@ class SingleFileDiskManager : public DiskManager {
   auto GetDbFileSize() -> size_t;
 
  private:
-  /** @brief Ensure the file is large enough to hold `page_id` (grow, doubling capacity, if needed). */
-  void EnsureCapacity(page_id_t page_id);
+  /**
+   * @brief Ensure the file is large enough to hold `page_id` (grow, doubling capacity, if needed).
+   * @return False if the file could not grow.
+   */
+  auto EnsureCapacity(page_id_t page_id) -> bool;
 
-  /** @brief Set the file's size, in pages. */
-  void Resize(size_t pages);
+  /** @brief Set the file's size, in pages. @return False, with errno set, on an error. */
+  auto Resize(size_t pages) -> bool;
 
   /** @brief Write one whole page at its offset. @return False on an I/O error. */
   auto WriteAt(page_id_t page_id, const_data_ptr_t data) -> bool;

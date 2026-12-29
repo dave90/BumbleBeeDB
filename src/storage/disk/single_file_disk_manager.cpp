@@ -60,11 +60,10 @@ SingleFileDiskManager::SingleFileDiskManager(const std::filesystem::path &db_fil
     unsynced_folder_ = db_file.has_parent_path() ? db_file.parent_path() : std::filesystem::path(".");
   }
   if (file_size < page_capacity_ * PAGE_SIZE) {
-    try {
-      Resize(page_capacity_);
-    } catch (...) {
+    if (!Resize(page_capacity_)) {
+      const std::string reason = std::strerror(errno);
       ShutDown();  // no destructor runs for a constructor that throws
-      throw;
+      throw Exception("can't resize db file: " + reason);
     }
   }
 }
@@ -96,29 +95,30 @@ void SingleFileDiskManager::ShutDown() {
   }
 }
 
-void SingleFileDiskManager::Resize(size_t pages) {
-  if (ftruncate(fd_, static_cast<off_t>(pages * PAGE_SIZE)) != 0) {
-    throw Exception(std::string("can't resize db file: ") + std::strerror(errno));
-  }
+auto SingleFileDiskManager::Resize(size_t pages) -> bool {
+  return ftruncate(fd_, static_cast<off_t>(pages * PAGE_SIZE)) == 0;
 }
 
-void SingleFileDiskManager::EnsureCapacity(page_id_t page_id) {
+auto SingleFileDiskManager::EnsureCapacity(page_id_t page_id) -> bool {
   const auto needed = static_cast<size_t>(page_id) + 1;  // pages [0, page_id] must fit
   if (needed <= page_capacity_.load(std::memory_order_acquire)) {
-    return;
+    return true;
   }
   std::scoped_lock lock(grow_latch_);
   auto capacity = page_capacity_.load(std::memory_order_relaxed);
   if (needed <= capacity) {
-    return;  // another writer grew the file meanwhile
+    return true;  // another writer grew the file meanwhile
   }
   while (capacity < needed) {
     capacity *= 2;
   }
   // Published after the file has grown: a writer that sees the new capacity never writes past the end,
   // where this resize could still cut its page off.
-  Resize(capacity);
+  if (!Resize(capacity)) {
+    return false;
+  }
   page_capacity_.store(capacity, std::memory_order_release);
+  return true;
 }
 
 auto SingleFileDiskManager::WriteAt(page_id_t page_id, const_data_ptr_t data) -> bool {
@@ -141,8 +141,7 @@ auto SingleFileDiskManager::WritePage(page_id_t page_id, const_data_ptr_t page_d
   if (page_id < 0) {
     return false;
   }
-  EnsureCapacity(page_id);
-  if (!WriteAt(page_id, page_data)) {
+  if (!EnsureCapacity(page_id) || !WriteAt(page_id, page_data)) {
     LOG_DEBUG("I/O error while writing page %d", page_id);
     return false;
   }

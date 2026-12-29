@@ -66,8 +66,9 @@ class Database {
    * @brief Serialize the current catalog + allocator state into a byte record.
    * @param w Where to write it.
    * @param free_pages The page ids to record as free.
+   * @param last_commit_ts The commit timestamp to record as the latest.
    */
-  void SerializeCatalog(ByteWriter &w, const std::vector<page_id_t> &free_pages);
+  void SerializeCatalog(ByteWriter &w, const std::vector<page_id_t> &free_pages, timestamp_t last_commit_ts);
 
   /** @brief Reconstruct catalog + allocator from a record; constructs `bpm_` and `catalog_`. */
   void LoadCatalog(ByteReader &r);
@@ -78,7 +79,7 @@ class Database {
    * Sets `catalog_pages_` and `saved_checksum_`.
    * @param[out] record The record.
    * @return False for a fresh file, which has no catalog yet.
-   * @throws Exception if the catalog cannot be read or is damaged.
+   * @throws Exception if the file is not a database, or its catalog cannot be read or is damaged.
    */
   auto ReadCatalogChain(std::vector<char> &record) -> bool;
 

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <unordered_set>
@@ -163,9 +164,10 @@ DatabaseInstance::DatabaseInstance(std::filesystem::path path, DatabaseConfig co
 DatabaseInstance::~DatabaseInstance() {
   try {
     Close();
-  } catch (...) {
-    // Destruction is the last-resort cleanup path and cannot report a close failure. Explicit Close()
+  } catch (const std::exception &e) {
+    // Destruction is the last-resort cleanup path and cannot throw a close failure. Explicit Close()
     // retains the exception. Native facilities still destruct immediately after this body.
+    std::fprintf(stderr, "error while closing the database: %s\n", e.what());
   }
 }
 
