@@ -43,6 +43,20 @@ SELECT COUNT(n4_plain), COUNT(n4_dict), MIN(n4_plain), MAX(n4_dict) FROM x;
 ----
 2571 2571 -0.2 0.29
 
+query
+SELECT COUNT(*) FROM x WHERE n4_plain = n4_dict;
+----
+2571
+
+# The values stay in their rows, next to the NULLs.
+query rowsort
+SELECT DISTINCT n4_plain, n4_dict, d4_plain FROM x WHERE d4_plain < -18;
+----
+-0.19 -0.19 -19.00
+-0.20 -0.20 -20.00
+NULL NULL -19.00
+NULL NULL -20.00
+
 # The other columns are only read for the rows that pass, and skipped for the rest.
 query
 SELECT COUNT(*), MIN(d9_plain), MAX(d18_plain), MIN(n4_plain) FROM x WHERE d4_plain < -19;
