@@ -119,6 +119,9 @@ auto Database::ReadCatalogChain(std::vector<char> &record) -> bool {
   const auto total_len = head.GetU32();
   auto next = head.GetI32();
   const auto version = head.GetU32();
+  if (version > kVersion) {
+    throw Exception("unsupported catalog format version");  // its root page may have another layout
+  }
 
   record.clear();
   catalog_pages_.clear();
@@ -354,8 +357,14 @@ void Database::Close() {
     return;
   }
   // TODO(WAL): there is no write-ahead log, so this is clean-shutdown durability only. Pages are updated in
-  // place, so a crash after the first of them reached the file can leave it inconsistent. Crash recovery (WAL
-  // redo/undo replay) is a future milestone.
+  // place, here and by evictions before, so a crash can leave a mix of old and new ones. Crash recovery (WAL
+  // redo/undo replay) is a future milestone. Until then the order of the writes limits the damage:
+  // 1. what the saved catalog does not use: the pages allocated since the file was opened, and the new catalog.
+  //    Only this can need more room, so a full disk is found while the file still is as it was;
+  // 2. the root page, which switches to the new catalog;
+  // 3. the pages both catalogs use. Their rows carry commit timestamps, and one above the catalog's latest is
+  //    invisible, in its old version too. So the new catalog has to be there first. A crash in between leaves
+  //    pages as they were saved before, which the new catalog can read.
 
   // Set first: a failed close is not retried. After an error the kernel may have dropped the pages it could
   // not write, and a second attempt would succeed without them.
@@ -363,18 +372,16 @@ void Database::Close() {
 
   // Abort every still-open transaction BEFORE flushing, so no uncommitted, temp-stamped row (whose
   // in-memory undo chain is about to vanish) reaches disk — a reopened database must see only
-  // committed state. Rolled-back pages are dirtied here and picked up by the flush below.
+  // committed state. Rolled-back pages are dirtied here and picked up by the flushes below.
   txn_manager_->AbortAllRunning();
-  if (!bpm_->FlushAllPages()) {
-    throw Exception("cannot write the database file: some changes since it was opened are lost");
-  }
 
   auto free_pages = bpm_->GetFreePages();
   ByteWriter unchanged;
   // Reading transactions advance the commit timestamp too. Without a page written there is no row that needs
   // the new one, so the comparison is made with the one the file has.
   SerializeCatalog(unchanged, free_pages, recovered_commit_ts_);
-  if (dm_->GetNumWrites() == 0 && saved_checksum_ == Checksum(unchanged.Data().data(), unchanged.Size())) {
+  if (dm_->GetNumWrites() == 0 && !bpm_->HasDirtyPages() &&
+      saved_checksum_ == Checksum(unchanged.Data().data(), unchanged.Size())) {
     dm_->ShutDown();  // nothing changed since the file was opened, so spare a reader the syncs
     return;
   }
@@ -394,12 +401,20 @@ void Database::Close() {
 
   ByteWriter record;
   SerializeCatalog(record, free_pages, txn_manager_->GetLastCommitTs());
+  if (!bpm_->FlushNewPages()) {
+    throw Exception("cannot write the database file: changes since it was opened are lost");
+  }
   WriteCatalogChain(record.Data(), pages);
-  // Everything the root page leads to must be on disk before the root page is.
-  if (!dm_->Sync()) {
-    throw Exception("cannot sync the database file: changes since it was opened may be lost");
+  if (!dm_->SyncBarrier()) {
+    throw Exception("cannot sync the database file: changes since it was opened are lost");
   }
   WriteCatalogRoot(record.Data(), pages.front());
+  if (!dm_->SyncBarrier()) {
+    throw Exception("cannot sync the database file: changes since it was opened may be lost");
+  }
+  if (!bpm_->FlushAllPages()) {
+    throw Exception("cannot write the database file: some changes since it was opened are lost");
+  }
   if (!dm_->Sync()) {
     throw Exception("cannot sync the database file: changes since it was opened may be lost");
   }

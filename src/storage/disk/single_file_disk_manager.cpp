@@ -64,6 +64,15 @@ SingleFileDiskManager::SingleFileDiskManager(const std::filesystem::path &db_fil
 
 SingleFileDiskManager::~SingleFileDiskManager() { ShutDown(); }
 
+auto SingleFileDiskManager::SyncBarrier() -> bool {
+#ifdef F_BARRIERFSYNC
+  if (fcntl(fd_, F_BARRIERFSYNC) == 0) {
+    return true;
+  }
+#endif
+  return Sync();
+}
+
 auto SingleFileDiskManager::Sync() -> bool {
   if (!SyncDescriptor(fd_)) {
     LOG_DEBUG("I/O error while syncing the db file");

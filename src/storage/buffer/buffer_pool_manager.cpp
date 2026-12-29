@@ -12,11 +12,13 @@
 
 #include "storage/buffer/buffer_pool_manager.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>  // NOLINT
 #include <optional>
+#include <shared_mutex>
 #if defined(__linux__) && defined(__GLIBCXX__)
 #include <pthread.h>
 #endif
@@ -65,6 +67,7 @@ void FrameHeader::Reset() {
 
 BufferPoolManager::BufferPoolManager(size_t num_frames, DiskManager *disk_manager, page_id_t initial_next_page_id)
     : num_frames_(num_frames),
+      first_new_page_id_(initial_next_page_id),
       next_page_id_(initial_next_page_id),
       replacer_(std::make_unique<ArcReplacer>(num_frames)),
       disk_scheduler_(std::make_unique<DiskScheduler>(disk_manager)) {
@@ -83,6 +86,9 @@ auto BufferPoolManager::NewPage() -> page_id_t {
     if (!free_pages_.empty()) {
       page_id = free_pages_.back();  // reuse a reclaimed id (positional layout refills its slot)
       free_pages_.pop_back();
+      if (page_id < first_new_page_id_) {
+        reused_pages_.insert(page_id);
+      }
     }
   }
   if (page_id == INVALID_PAGE_ID) {
@@ -379,6 +385,32 @@ auto BufferPoolManager::FlushAllPages() -> bool {
     ok = (FlushPage(page_id) || !GetPinCount(page_id).has_value()) && ok;
   }
   return ok;
+}
+
+auto BufferPoolManager::FlushNewPages() -> bool {
+  bool ok = true;
+  for (auto &page_id : GetAllPages()) {
+    if (page_id < first_new_page_id_) {
+      std::lock_guard lk(alloc_latch_);
+      if (reused_pages_.find(page_id) == reused_pages_.end()) {
+        continue;
+      }
+    }
+    ok = (FlushPage(page_id) || !GetPinCount(page_id).has_value()) && ok;
+  }
+  return ok;
+}
+
+auto BufferPoolManager::HasDirtyPages() -> bool {
+  std::vector<std::shared_ptr<FrameHeader>> frames;
+  {
+    auto lk = SpinThenLock(latch_);
+    frames = frames_;
+  }
+  return std::any_of(frames.begin(), frames.end(), [](const auto &frame) {
+    std::shared_lock lk(frame->rwlatch_);
+    return frame->is_dirty_;
+  });
 }
 
 auto BufferPoolManager::GetPinCount(page_id_t page_id) -> std::optional<size_t> {

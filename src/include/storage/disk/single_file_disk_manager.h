@@ -50,6 +50,15 @@ class SingleFileDiskManager : public DiskManager {
    */
   auto Sync() -> bool;
 
+  /**
+   * @brief Make sure that no later write reaches stable storage before every page written so far.
+   *
+   * That is all a caller needs who is going to call `Sync` anyway, and on macOS it is much cheaper. Elsewhere
+   * it is a `Sync`.
+   * @return False if the device reported an error, as for `Sync`.
+   */
+  auto SyncBarrier() -> bool;
+
   /** @brief Close the file. Safe to call more than once, but not while a page is read or written. */
   void ShutDown();
 

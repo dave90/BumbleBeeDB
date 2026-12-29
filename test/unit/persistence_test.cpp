@@ -467,6 +467,70 @@ TEST(PersistenceTest, UnchangedDatabaseIsNotWritten) {
   std::filesystem::remove(path);
 }
 
+/** @brief Run `sql` in a new instance on `path` and close it, letting no file grow past `max_size`. */
+static auto RunAndClose(const std::filesystem::path &path, const std::string &sql, rlim_t max_size) -> bool {
+  BumbleBeeInstance instance(path);
+  instance.ExecuteSqlResults(sql);
+  rlimit old_limit{};
+  EXPECT_EQ(getrlimit(RLIMIT_FSIZE, &old_limit), 0);
+  auto *old_handler = std::signal(SIGXFSZ, SIG_IGN);
+  rlimit limit = old_limit;
+  limit.rlim_cur = max_size;
+  EXPECT_EQ(setrlimit(RLIMIT_FSIZE, &limit), 0);
+  bool closed = true;
+  try {
+    instance.Close();
+  } catch (const Exception &) {
+    closed = false;
+  }
+  EXPECT_EQ(setrlimit(RLIMIT_FSIZE, &old_limit), 0);
+  std::signal(SIGXFSZ, old_handler);
+  return closed;
+}
+
+/** @return How many rows of table `t` a new reader of `path` sees, and how many of them have a negative `k`. */
+static auto CountRows(const std::filesystem::path &path) -> std::pair<idx_t, idx_t> {
+  BumbleBeeInstance instance(path);
+  return {instance.ExecuteSqlResults("SELECT k FROM t").at(0).RowCount(),
+          instance.ExecuteSqlResults("SELECT k FROM t WHERE k < 0").at(0).RowCount()};
+}
+
+// Rows of earlier sessions survive a close that ends half way after they were updated, for a file of an older
+// format (the fixture has 300 rows in table t) and for one of the current format. The updated rows carry a new
+// commit timestamp: in the file with the old catalog, neither version of them would be visible.
+TEST(PersistenceTest, InterruptedCloseKeepsSavedRows) {
+  const auto path = TempDbPath("bbdb_persist_interrupted.db");
+  const auto old_file = ReadFile(std::filesystem::path(__FILE__).parent_path() / "data" / "catalog_v4.bin");
+  WriteFile(path, old_file);
+  Database(path, 64).Close();
+  const auto new_file = ReadFile(path);
+  const std::string update = "UPDATE t SET k = 0 - 1 WHERE k < 200";
+
+  for (const auto &before : {old_file, new_file}) {
+    WriteFile(path, before);
+    size_t used = 0;  // the bytes that have ever been allocated
+    {
+      Database db(path, 64);
+      ASSERT_TRUE(db.GetBufferPool().GetFreePages().empty()) << "the new catalog has to need room";
+      used = static_cast<size_t>(db.GetBufferPool().GetNextPageId()) * PAGE_SIZE;
+    }
+
+    // No room for the new catalog.
+    WriteFile(path, before);
+    EXPECT_FALSE(RunAndClose(path, update, used));
+    EXPECT_EQ(CountRows(path), std::make_pair(idx_t{300}, idx_t{0}));
+
+    // A crash after the root page was switched, before any of the changed pages was written.
+    WriteFile(path, before);
+    EXPECT_TRUE(RunAndClose(path, update, RLIM_INFINITY));
+    const auto after = ReadFile(path);
+    EXPECT_EQ(CountRows(path), std::make_pair(idx_t{300}, idx_t{200}));
+    WriteFile(path, after.substr(0, PAGE_SIZE) + before.substr(PAGE_SIZE, used - PAGE_SIZE) + after.substr(used));
+    EXPECT_EQ(CountRows(path), std::make_pair(idx_t{300}, idx_t{0}));
+  }
+  std::filesystem::remove(path);
+}
+
 // A page that cannot be written is reported by Close, which must not switch to the new catalog then.
 TEST(PersistenceTest, CloseReportsFailedWrites) {
   auto path = TempDbPath("bbdb_persist_failed.db");

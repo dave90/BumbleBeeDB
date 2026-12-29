@@ -131,7 +131,8 @@ class BufferPoolManager {
   auto AllocateRawPageId() -> page_id_t { return next_page_id_.fetch_add(1); }
 
   /** @brief Acquire an exclusive write guard, or nullopt if the pool is out of frames. */
-  auto CheckedWritePage(page_id_t page_id, AccessType access_type = AccessType::Unknown) -> std::optional<WritePageGuard>;
+  auto CheckedWritePage(page_id_t page_id,
+                        AccessType access_type = AccessType::Unknown) -> std::optional<WritePageGuard>;
 
   /** @brief Acquire a shared read guard, or nullopt if the pool is out of frames. */
   auto CheckedReadPage(page_id_t page_id, AccessType access_type = AccessType::Unknown) -> std::optional<ReadPageGuard>;
@@ -159,6 +160,17 @@ class BufferPoolManager {
 
   /** @brief Flush every in-memory page to disk. @return False if a write failed: that page stays dirty. */
   auto FlushAllPages() -> bool;
+
+  /**
+   * @brief Flush the in-memory pages that were allocated since the pool was created.
+   *
+   * They are the ones a catalog saved before that does not use, so writing them cannot damage what it leads to.
+   * @return False if a write failed: that page stays dirty.
+   */
+  auto FlushNewPages() -> bool;
+
+  /** @return Whether an in-memory page has changes that are not in the file. */
+  auto HasDirtyPages() -> bool;
 
   /** @brief The pin count of a page, or nullopt if it is not in memory. */
   auto GetPinCount(page_id_t page_id) -> std::optional<size_t>;
@@ -188,10 +200,14 @@ class BufferPoolManager {
   auto GetAllPages() -> std::vector<page_id_t>;
 
   const size_t num_frames_;
+  /** The high-water mark the pool was created with: ids from here on are new. */
+  const page_id_t first_new_page_id_;
   std::atomic<page_id_t> next_page_id_;
   /** Guards `free_pages_`, the list of reclaimed page ids `NewPage` reuses before `next_page_id_`. */
   std::mutex alloc_latch_;
   std::vector<page_id_t> free_pages_;
+  /** The ids below `first_new_page_id_` that `NewPage` took from the free list. Also under `alloc_latch_`. */
+  std::unordered_set<page_id_t> reused_pages_;
 
   /** The pool latch: guards `frames_`, `page_table_`, `free_frames_`, `replacer_`, and page I/O state. */
   std::mutex latch_;

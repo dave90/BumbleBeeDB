@@ -33,8 +33,8 @@ namespace bumblebee {
  * @brief A durable database: owns the disk manager, buffer pool, and catalog over a single file.
  *
  * Opening reconstructs the in-memory catalog (tables, indexes) and the page allocator from a catalog
- * record that page 0 points to; closing writes a new record, flushes every page and then switches page 0 to
- * the new record, so the file never holds half a catalog. A never-before-seen file is
+ * record that page 0 points to; closing writes a new record, switches page 0 to it and flushes the changed
+ * pages, so the file never holds half a catalog. A never-before-seen file is
  * initialized fresh (page 0 reserved for the catalog). There is NO write-ahead log yet, so durability
  * holds only across a clean `Close()` — crash recovery is a future milestone.
  */
