@@ -444,7 +444,9 @@ auto ColumnReader::ReadInternal(idx_t num_values, parquet_filter_t &filter, uint
       uint32_t run_value = 0;
       bool dropped = false;
       if (pass != nullptr && null_count == 0 && dict_decoder_->TakeRun(read_now, run_value)) {
-        CheckDictionaryIndices(&run_value, 1);
+        if (run_value >= dictionary_size_) {
+          throw Exception("Dictionary index out of range (corrupt page?)");
+        }
         dropped = pass[run_value] == 0;
         if (dropped) {
           filter.ClearRange(result_offset, read_now);
@@ -452,8 +454,7 @@ auto ColumnReader::ReadInternal(idx_t num_values, parquet_filter_t &filter, uint
           std::fill_n(offsets, read_now, run_value);
         }
       } else {
-        dict_decoder_->GetBatch<uint32_t>(offset_buffer_.ptr_, read_now - null_count);
-        CheckDictionaryIndices(offsets, read_now - null_count);
+        dict_decoder_->GetIndices(offsets, read_now - null_count, static_cast<uint32_t>(dictionary_size_));
         if (pass != nullptr) {
           const uint32_t *next = offsets;
           if (null_count == 0) {
@@ -482,30 +483,6 @@ auto ColumnReader::ReadInternal(idx_t num_values, parquet_filter_t &filter, uint
   group_rows_available_ -= num_values;
   chunk_read_offset_ = trans.GetLocation();
   return all_tested;
-}
-
-void ColumnReader::CheckDictionaryIndices(const uint32_t *indices, idx_t count) const {
-  // Every index is below 2^31 (see RleBpDecoder), so adding 2^31 - size sets the top bit of those outside only. This is
-  // on the hot path: blocks of a fixed size and one accumulator per position let compilers vectorize it at -O2.
-  constexpr idx_t BLOCK = 16;
-  const uint32_t bias = (uint32_t{1} << 31) - static_cast<uint32_t>(dictionary_size_);
-  uint32_t seen[BLOCK] = {};
-  idx_t i = 0;
-  for (; i + BLOCK <= count; i += BLOCK) {
-    for (idx_t j = 0; j < BLOCK; j++) {
-      seen[j] |= indices[i + j] + bias;
-    }
-  }
-  for (; i < count; i++) {
-    seen[0] |= indices[i] + bias;
-  }
-  uint32_t any = 0;
-  for (const auto bits : seen) {
-    any |= bits;
-  }
-  if ((any >> 31) != 0) {
-    throw Exception("Dictionary index out of range (corrupt page?)");
-  }
 }
 
 void ColumnReader::TestDictionary(const dictionary_filter_t &filter, data_ptr_t entries) {
