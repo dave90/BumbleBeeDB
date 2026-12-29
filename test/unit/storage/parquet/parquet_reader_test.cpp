@@ -14,11 +14,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
+#include <limits>
 #include <numeric>
 #include <unordered_set>
 
 #include "parquet_test_base.h"
+#include "storage/parquet/decimal_column_reader.h"
 
 namespace bumblebee {
 
@@ -179,6 +182,56 @@ TEST_F(ParquetScanTest, PagesV2) {
       }
     }
     EXPECT_EQ(k, 3000);
+  }
+}
+
+/** The big-endian bytes of `value`, sign-extended to `length` bytes. */
+static auto BigEndian(int64_t value, idx_t length) -> std::vector<uint8_t> {
+  std::vector<uint8_t> bytes(length);
+  for (idx_t i = 0; i < length; i++) {
+    bytes[length - 1 - i] = static_cast<uint8_t>(value >> std::min<idx_t>(8 * i, 63));
+  }
+  return bytes;
+}
+
+/** Values around every power of two: each length a file may choose gives the value, or throws if it does not fit. */
+template <class T>
+static void TestDecimalLengths() {
+  std::vector<int64_t> values{0, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()};
+  for (int bit = 0; bit < 63; bit++) {
+    const int64_t power = int64_t{1} << bit;
+    values.insert(values.end(), {power - 1, power, -power, -power - 1});
+  }
+  for (idx_t length = 1; length <= 20; length++) {
+    for (const auto value : values) {
+      SCOPED_TRACE(std::to_string(value) + " in " + std::to_string(length) + " bytes");
+      if (length < sizeof(int64_t) && (value >> (8 * length - 1)) != (value < 0 ? -1 : 0)) {
+        continue;  // cannot be stored in so few bytes
+      }
+      const auto bytes = BigEndian(value, length);
+      if (value >= std::numeric_limits<T>::min() && value <= std::numeric_limits<T>::max()) {
+        EXPECT_EQ(DecimalParquetValueConversion<T>::ReadBigEndian(bytes.data(), length), value);
+      } else {
+        EXPECT_THROW(DecimalParquetValueConversion<T>::ReadBigEndian(bytes.data(), length), Exception);
+      }
+    }
+  }
+}
+
+TEST_F(ParquetScanTest, DecimalOfAnyLength) {
+  TestDecimalLengths<int16_t>();
+  TestDecimalLengths<int32_t>();
+  TestDecimalLengths<int64_t>();
+}
+
+/** Bytes that are lost must be the sign, wherever the difference is. */
+TEST_F(ParquetScanTest, DecimalBytesAboveTheValue) {
+  for (const int64_t value : {5, -5}) {
+    for (idx_t pos = 0; pos < 14; pos++) {
+      auto bytes = BigEndian(value, 16);
+      bytes[pos] ^= 1;
+      EXPECT_THROW(DecimalParquetValueConversion<int16_t>::ReadBigEndian(bytes.data(), 16), Exception) << pos;
+    }
   }
 }
 
