@@ -438,4 +438,53 @@ TEST_F(VectorOperationsCastTest, TryCastReportsFailureButConvertsGoodRows) {
   EXPECT_EQ(result.GetValue(3).GetAs<uint16_t>(), 3);
 }
 
+// A string spells a BOOLEAN in a few ways and is stored as exactly 1 or 0: comparisons read the byte.
+TEST_F(VectorOperationsCastTest, StringIntoBoolean) {
+  const auto cast = [](const std::string &text) -> Value {
+    Vector input(LogicalType(LogicalTypeId::STRING), 1);
+    input.SetValue(0, Value(text));
+    Vector result(LogicalType(LogicalTypeId::BOOLEAN), 1);
+    std::string error;
+    const bool ok = VectorOperations::TryCast(input, result, 1, &error);
+    EXPECT_EQ(ok, !result.GetValue(0).IsNull()) << text;
+    EXPECT_EQ(ok, error.empty()) << text;
+    return result.GetValue(0);
+  };
+  for (const auto *text : {"true", "t", "1", "TRUE", "T", "tRuE"}) {
+    const auto value = cast(text);
+    ASSERT_FALSE(value.IsNull()) << text;
+    EXPECT_EQ(value.GetAs<uint8_t>(), 1) << text;
+  }
+  for (const auto *text : {"false", "f", "0", "FALSE", "F", "fAlSe"}) {
+    const auto value = cast(text);
+    ASSERT_FALSE(value.IsNull()) << text;
+    EXPECT_EQ(value.GetAs<uint8_t>(), 0) << text;
+  }
+  for (const auto *text : {"", "7", "-1", "01", "1.0", "tru", "truee", "falsey", " true", "true ", "yes"}) {
+    EXPECT_TRUE(cast(text).IsNull()) << text;
+  }
+}
+
+// Any number but 0 is true, stored as exactly 1: 7 used to be kept as it was and equalled no other true.
+TEST_F(VectorOperationsCastTest, NumberIntoBoolean) {
+  const auto check = [](LogicalTypeId type, const std::vector<Value> &values, const std::vector<uint8_t> &expected) {
+    Vector input(LogicalType(type), values.size() + 1);
+    for (idx_t i = 0; i < values.size(); i++) {
+      input.SetValue(i, values[i]);
+    }
+    input.SetValue(values.size(), Value::Null(LogicalType(type)));
+    Vector result(LogicalType(LogicalTypeId::BOOLEAN), values.size() + 1);
+    std::string error;
+    EXPECT_TRUE(VectorOperations::TryCast(input, result, values.size() + 1, &error));
+    for (idx_t i = 0; i < values.size(); i++) {
+      ASSERT_FALSE(result.GetValue(i).IsNull());
+      EXPECT_EQ(result.GetValue(i).GetAs<uint8_t>(), expected[i]) << values[i].ToString();
+    }
+    EXPECT_TRUE(result.GetValue(values.size()).IsNull());
+  };
+  check(LogicalTypeId::INTEGER, {Value(0), Value(1), Value(7), Value(-1), Value(256)}, {0, 1, 1, 1, 1});
+  check(LogicalTypeId::BIGINT, {Value(int64_t{0}), Value(int64_t{1} << 40)}, {0, 1});
+  check(LogicalTypeId::DOUBLE, {Value(0.0), Value(-0.0), Value(0.5), Value(1e300)}, {0, 0, 1, 1});
+}
+
 }  // namespace bumblebee

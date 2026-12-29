@@ -1,0 +1,254 @@
+# The literals true and false (issue #84). The parser writes them as CAST('t' AS BOOLEAN) and
+# CAST('f' AS BOOLEAN), so they depend on the cast of a string to BOOLEAN, tested below as well.
+
+query
+SELECT true, false, TRUE, true AND false, true OR false, true = false;
+----
+true false true false true false
+
+query
+SELECT true AND NULL, false AND NULL, true IS NULL;
+----
+NULL false false
+
+statement ok
+CREATE TABLE h (b BOOLEAN, i INT);
+
+statement ok
+INSERT INTO h VALUES (true, 1), (false, 2), (NULL, 3), (1 = 1, 4), (1 = 2, 5);
+
+statement ok
+INSERT INTO h VALUES (CAST('1' AS BOOLEAN), 6), ('F'::BOOLEAN, 7);
+
+statement ok
+INSERT INTO h SELECT false, 8;
+
+query rowsort
+SELECT i, b FROM h;
+----
+1 true
+2 false
+3 NULL
+4 true
+5 false
+6 true
+7 false
+8 false
+
+# However a value was written, it equals the literal.
+query rowsort
+SELECT i FROM h WHERE b = true;
+----
+1
+4
+6
+
+query rowsort
+SELECT i FROM h WHERE b = false;
+----
+2
+5
+7
+8
+
+query rowsort
+SELECT i FROM h WHERE b <> true;
+----
+2
+5
+7
+8
+
+query rowsort
+SELECT i FROM h WHERE b IN (true);
+----
+1
+4
+6
+
+query rowsort
+SELECT i FROM h WHERE b NOT IN (true);
+----
+2
+5
+7
+8
+
+query
+SELECT COUNT(*) FROM h WHERE b IN (true, false);
+----
+7
+
+query
+SELECT COUNT(*) FROM h WHERE true;
+----
+8
+
+query
+SELECT COUNT(*) FROM h WHERE false;
+----
+0
+
+query rowsort
+SELECT i, CASE WHEN i < 3 THEN true ELSE false END FROM h WHERE i < 5;
+----
+1 true
+2 true
+3 false
+4 false
+
+query rowsort
+SELECT i, CASE b WHEN true THEN 'yes' WHEN false THEN 'no' ELSE 'unknown' END FROM h WHERE i < 4;
+----
+1 'yes'
+2 'no'
+3 'unknown'
+
+query rowsort
+SELECT b, COUNT(*) FROM h GROUP BY b;
+----
+true 3
+false 4
+NULL 1
+
+query
+SELECT COUNT(*) FROM h AS l JOIN h AS r ON l.b = r.b AND r.b = true;
+----
+9
+
+query
+SELECT COUNT(*) FROM h AS l JOIN h AS r ON true;
+----
+64
+
+query
+UPDATE h SET b = false WHERE b = true;
+----
+3
+
+query
+UPDATE h SET b = true WHERE i = 3;
+----
+1
+
+query rowsort
+SELECT i FROM h WHERE b = true;
+----
+3
+
+query
+DELETE FROM h WHERE b = false;
+----
+7
+
+query
+SELECT i, b FROM h;
+----
+3 true
+
+# External tables.
+statement ok
+CREATE TABLE p (b BOOLEAN, i INT) WITH (format='parquet', location='${TMPDIR}');
+
+statement ok
+INSERT INTO p VALUES (true, 1), (false, 2), (NULL, 3), (true, 4), (false, 5);
+
+query rowsort
+SELECT i FROM p WHERE b = true;
+----
+1
+4
+
+query
+UPDATE p SET b = true WHERE b = false;
+----
+2
+
+query rowsort
+SELECT i, b FROM p;
+----
+1 true
+2 true
+3 NULL
+4 true
+5 true
+
+query
+DELETE FROM p WHERE b IN (true);
+----
+4
+
+# Every accepted spelling, in any case.
+query
+SELECT CAST('true' AS BOOLEAN), CAST('t' AS BOOLEAN), CAST('1' AS BOOLEAN), CAST('TRUE' AS BOOLEAN), CAST('T' AS BOOLEAN), 'True'::BOOLEAN;
+----
+true true true true true true
+
+query
+SELECT CAST('false' AS BOOLEAN), CAST('f' AS BOOLEAN), CAST('0' AS BOOLEAN), CAST('FALSE' AS BOOLEAN), CAST('F' AS BOOLEAN), 'False'::BOOLEAN;
+----
+false false false false false false
+
+query
+SELECT CAST('1' AS BOOLEAN) = true, CAST('0' AS BOOLEAN) = false, CAST(NULL AS BOOLEAN);
+----
+true true NULL
+
+# Nothing else is a boolean. '7' used to give a value that printed as true but did not equal it.
+statement error
+SELECT CAST('7' AS BOOLEAN);
+
+statement error
+SELECT CAST('' AS BOOLEAN);
+
+statement error
+SELECT CAST('tru' AS BOOLEAN);
+
+statement error
+SELECT CAST('truee' AS BOOLEAN);
+
+statement error
+SELECT CAST(' true' AS BOOLEAN);
+
+statement error
+SELECT CAST('yes' AS BOOLEAN);
+
+statement error
+INSERT INTO h VALUES (CAST('maybe' AS BOOLEAN), 9);
+
+query
+SELECT COUNT(*) FROM h;
+----
+1
+
+# From a number: 0 is false, any other one is true and equals it. 7 used to print as true without equalling it.
+query
+SELECT CAST(0 AS BOOLEAN), CAST(1 AS BOOLEAN), CAST(7 AS BOOLEAN), CAST(300 AS BOOLEAN), CAST(0 - 1 AS BOOLEAN), CAST(0.5 AS BOOLEAN);
+----
+false true true true true true
+
+query
+SELECT CAST(7 AS BOOLEAN) = true, CAST(7 AS BOOLEAN) = CAST(2 AS BOOLEAN), CAST(0 AS BOOLEAN) = false;
+----
+true true true
+
+statement ok
+CREATE TABLE n (x INT);
+
+statement ok
+INSERT INTO n VALUES (0), (1), (2), (7), (300), (NULL);
+
+query rowsort
+SELECT CAST(x AS BOOLEAN), COUNT(*) FROM n GROUP BY CAST(x AS BOOLEAN);
+----
+true 4
+false 1
+NULL 1
+
+query rowsort
+SELECT x FROM n WHERE CAST(x AS BOOLEAN) = true;
+----
+1
+2
+7
+300

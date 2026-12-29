@@ -10,9 +10,11 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 
 #include "common/exception.h"
 #include "common/macros.h"
@@ -233,6 +235,14 @@ static auto ToDecimalCastSwitch(Vector &source, Vector &result, idx_t count, std
   return input.all_converted_;
 }
 
+/** @brief Turn a number into a BOOLEAN: 0 is false, any other one is true and stored as exactly 1. Never fails. */
+template <class SRC>
+static auto NumericToBooleanLoop(Vector &source, Vector &result, idx_t count) -> bool {
+  UnaryExecution::Execute<SRC, uint8_t>(source, result, count,
+                                        [](SRC input) { return static_cast<uint8_t>(input != 0); });
+  return true;
+}
+
 /** @brief Cast a numeric source to whatever `result` is typed as. */
 template <class SRC>
 static auto NumericCastSwitch(Vector &source, Vector &result, idx_t count, std::string *error_message) -> bool {
@@ -244,6 +254,7 @@ static auto NumericCastSwitch(Vector &source, Vector &result, idx_t count, std::
     case LogicalTypeId::INTEGER:
       return VectorCastLoop<SRC, int32_t, NumericTryCast>(source, result, count, error_message);
     case LogicalTypeId::BOOLEAN:
+      return NumericToBooleanLoop<SRC>(source, result, count);
     case LogicalTypeId::UTINYINT:
       return VectorCastLoop<SRC, uint8_t, NumericTryCast>(source, result, count, error_message);
     case LogicalTypeId::USMALLINT:
@@ -304,11 +315,43 @@ struct TryStringToTimestampCast {
   }
 };
 
+/**
+ * @brief Parse a STRING row into a BOOLEAN: `true`/`t`/`1` or `false`/`f`/`0`, in any case.
+ *
+ * Only 1 and 0 are ever written: comparisons read a BOOLEAN's byte, so any other one would equal neither.
+ * The parser writes the literals `true` and `false` as casts of 't' and 'f', so they come through here too.
+ */
+struct TryStringToBooleanCast {
+  template <class INPUT_TYPE, class RESULT_TYPE>
+  static inline auto Operation(INPUT_TYPE &val, RESULT_TYPE &result) -> bool {
+    const std::string_view text(val.GetDataUnsafe(), val.Size());
+    if (Matches(text, "true") || Matches(text, "t") || text == "1") {
+      result = 1;
+      return true;
+    }
+    if (Matches(text, "false") || Matches(text, "f") || text == "0") {
+      result = 0;
+      return true;
+    }
+    return false;
+  }
+
+ private:
+  /** @return Whether `text` is the lower-case word `word`, ignoring the case of `text`. */
+  static auto Matches(std::string_view text, std::string_view word) -> bool {
+    return std::equal(text.begin(), text.end(), word.begin(), word.end(), [](char a, char b) {
+      return (a >= 'A' && a <= 'Z' ? static_cast<char>(a - 'A' + 'a') : a) == b;
+    });
+  }
+};
+
 /** @brief Parse a STRING source into whatever `result` is typed as. */
 static auto StringCastSwitch(Vector &source, Vector &result, idx_t count, std::string *error_message) -> bool {
-  // DATE, TIMESTAMP and DECIMAL share physical types with plain integers; dispatch on the LOGICAL
+  // BOOLEAN, DATE, TIMESTAMP and DECIMAL share physical types with plain integers; dispatch on the LOGICAL
   // type first so "2024-01-01" parses as a calendar date instead of failing as an integer literal.
   switch (result.GetLogicalTypeId()) {
+    case LogicalTypeId::BOOLEAN:
+      return VectorCastLoop<string_t, uint8_t, TryStringToBooleanCast>(source, result, count, error_message);
     case LogicalTypeId::DATE:
       return VectorCastLoop<string_t, int32_t, TryStringToDateCast>(source, result, count, error_message);
     case LogicalTypeId::TIMESTAMP:
