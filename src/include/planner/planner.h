@@ -323,6 +323,33 @@ class Planner {
   auto GetBinaryExpressionFromFactory(const std::string &op_name, AbstractExpressionRef left,
                                       AbstractExpressionRef right) -> AbstractExpressionRef;
 
+  /**
+   * @brief Make `expr` a condition: cast it to BOOLEAN unless it is one.
+   *
+   * Everything that selects rows by an expression (WHERE, HAVING, ON, an operand of AND/OR) must pass through
+   * here, because the executor reads a condition's result as one byte per row. A constant is cast right away, so
+   * that the optimizer recognizes a condition that is always true. One that cannot be cast fails when a row
+   * reaches it.
+   */
+  static auto PlanCondition(AbstractExpressionRef expr) -> AbstractExpressionRef;
+
+  /**
+   * @brief Prepare the operands of one comparison or IN list: if one is a number or a BOOLEAN, cast the strings.
+   *
+   * With a number among them a string is compared as the number it spells, else as a BOOLEAN. A string that spells
+   * none is an error. The comparison itself would compare a number as a string, and '10' is not '10.00'.
+   */
+  static void CastComparedStrings(std::vector<AbstractExpressionRef> &operands);
+
+  /**
+   * @brief `CastComparedStrings` for a join key a subquery is matched on.
+   *
+   * @param left_key The key of the enclosing query.
+   * @param subplan The subquery's plan, put under a projection if its column is the one to cast.
+   * @param column The index of the key in the subquery's output.
+   */
+  static void CastSubqueryKey(AbstractExpressionRef &left_key, AbstractPlanNodeRef &subplan, uint32_t column);
+
   auto GetFuncCallFromFactory(const std::string &func_name, std::vector<AbstractExpressionRef> args)
       -> AbstractExpressionRef;
 

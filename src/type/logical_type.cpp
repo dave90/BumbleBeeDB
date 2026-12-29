@@ -376,6 +376,10 @@ auto LogicalType::CommonType(const LogicalType &lhs, const LogicalType &rhs) -> 
     if (has(LogicalTypeId::TIMESTAMP)) {
       return LogicalTypeId::TIMESTAMP;
     }
+    // So does a BOOLEAN: 'true', 't' and '1' are one value, which comparing strings would tell apart.
+    if (has(LogicalTypeId::BOOLEAN)) {
+      return LogicalTypeId::BOOLEAN;
+    }
     // Otherwise the string absorbs: comparing a number against a string casts the number.
     return LogicalTypeId::STRING;
   }
@@ -392,8 +396,46 @@ auto LogicalType::CommonType(const LogicalType &lhs, const LogicalType &rhs) -> 
     };
     return Decimal(MAX_DECIMAL_WIDTH_INT64, std::max(scale_of(lhs), scale_of(rhs)));
   }
+  // A BOOLEAN absorbs no number, not even one of its own size: the TINYINT 7 is not `true`.
+  if (lhs.type_ == LogicalTypeId::BOOLEAN) {
+    return rhs;
+  }
   // Otherwise widen to whichever side is physically bigger.
   return SizeOf(lhs.ctype_) >= SizeOf(rhs.ctype_) ? lhs : rhs;
+}
+
+auto LogicalType::CommonType(const std::vector<LogicalType> &types) -> LogicalType {
+  const auto has = [&](LogicalTypeId id) {
+    return std::any_of(types.begin(), types.end(), [id](const auto &type) { return type.type_ == id; });
+  };
+  if (has(LogicalTypeId::STRING) && has(LogicalTypeId::BOOLEAN) &&
+      std::any_of(types.begin(), types.end(), [](const auto &type) { return type.IsNumeric(); })) {
+    return LogicalTypeId::STRING;
+  }
+  LogicalType common(LogicalTypeId::UNKNOWN);
+  for (const auto &type : types) {
+    common = CommonType(common, type);
+  }
+  return common;
+}
+
+auto LogicalType::IsNumeric() const -> bool {
+  switch (type_) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
+    case LogicalTypeId::DECIMAL:
+      return true;
+    default:
+      return false;
+  }
 }
 
 auto LogicalType::FromString(const std::string &type_name) -> LogicalType {

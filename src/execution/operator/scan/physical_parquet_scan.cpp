@@ -114,9 +114,13 @@ static void SplitConjuncts(const AbstractExpression &e, std::vector<const Abstra
  * @brief Rough per-row cost class of one WHERE part, to run the cheap ones first: a plain
  * comparison or IN list is a tight vectorized kernel, a LIKE scans each string, anything else
  * (an OR, a function) may do more. Cheap parts usually reject most rows, and every rejected row
- * is one the later parts' columns never decode.
+ * is one the later parts' columns never decode. A part that may fail on a row comes last: the part that
+ * keeps it from seeing that row may be any of the others.
  */
 static auto FilterStageCost(const AbstractExpression &e) -> int {
+  if (ExpressionExecutor::CanFailOnARow(e)) {
+    return 4;
+  }
   if (dynamic_cast<const ComparisonExpression *>(&e) != nullptr) {
     return 0;
   }

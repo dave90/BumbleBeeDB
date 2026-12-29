@@ -13,6 +13,7 @@
 #include <memory>
 #include <cmath>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "bumble_base_test.h"
@@ -485,6 +486,69 @@ TEST_F(VectorOperationsCastTest, NumberIntoBoolean) {
   check(LogicalTypeId::INTEGER, {Value(0), Value(1), Value(7), Value(-1), Value(256)}, {0, 1, 1, 1, 1});
   check(LogicalTypeId::BIGINT, {Value(int64_t{0}), Value(int64_t{1} << 40)}, {0, 1});
   check(LogicalTypeId::DOUBLE, {Value(0.0), Value(-0.0), Value(0.5), Value(1e300)}, {0, 0, 1, 1});
+}
+
+// The DOUBLE closest to the number, as the compiler reads the same digits. Adding 69 / 100 to 6 is not 6.69.
+TEST_F(VectorOperationsCastTest, StringIntoTheClosestDouble) {
+  const std::vector<std::pair<std::string, double>> cases = {{"6.69", 6.69},
+                                                             {"-6.69", -6.69},
+                                                             {" +10.00 ", 10},
+                                                             {"25e-2", 0.25},
+                                                             {"1e22", 1e22},
+                                                             {"1e23", 1e23},
+                                                             {"9007199254740993", 9007199254740992.0},
+                                                             {"0.12345678901234567890123", 0.12345678901234567890123},
+                                                             {"179769313486231570000e288", 179769313486231570000e288},
+                                                             {"5.", 5},
+                                                             {".5", 0.5}};
+  Vector input(LogicalType(LogicalTypeId::STRING), 1);
+  Vector result(LogicalType(LogicalTypeId::DOUBLE), 1);
+  for (const auto &[text, expected] : cases) {
+    input.SetValue(0, Value(text));
+    EXPECT_TRUE(VectorOperations::TryCast(input, result, 1, nullptr)) << text;
+    EXPECT_EQ(result.GetValue(0).GetAs<double>(), expected) << text;
+  }
+  for (const auto *zero : {"-0", "-0.0", "-0e999", "-1e-999"}) {
+    input.SetValue(0, Value(std::string(zero)));
+    EXPECT_TRUE(VectorOperations::TryCast(input, result, 1, nullptr)) << zero;
+    EXPECT_FALSE(std::signbit(result.GetValue(0).GetAs<double>())) << zero;
+  }
+  for (const auto *bad :
+       {"", " ", ".", "-", "1e", "e5", "1.2.3", "1 2", "- 1", "1e2e3", "1e999", "0x10", "inf", "nan"}) {
+    input.SetValue(0, Value(std::string(bad)));
+    EXPECT_FALSE(VectorOperations::TryCast(input, result, 1, nullptr)) << bad;
+  }
+}
+
+TEST_F(VectorOperationsCastTest, BooleanIntoString) {
+  Vector input(LogicalType(LogicalTypeId::BOOLEAN), 3);
+  input.SetValue(0, Value(true));
+  input.SetValue(1, Value(false));
+  input.SetValue(2, Value::Null(LogicalType(LogicalTypeId::BOOLEAN)));
+  Vector result(LogicalType(LogicalTypeId::STRING), 3);
+  EXPECT_TRUE(VectorOperations::TryCast(input, result, 3, nullptr));
+  EXPECT_EQ(result.GetValue(0).GetString(), "true");
+  EXPECT_EQ(result.GetValue(1).GetString(), "false");
+  EXPECT_TRUE(result.GetValue(2).IsNull());
+}
+
+TEST_F(VectorOperationsCastTest, DecimalIntoBoolean) {
+  for (const int width : {4, 9, 18}) {
+    const auto type = LogicalType::Decimal(width, 2);
+    Vector text(LogicalType(LogicalTypeId::STRING), 4);
+    text.SetValue(0, Value(std::string("0.01")));
+    text.SetValue(1, Value(std::string("0.00")));
+    text.SetValue(2, Value(std::string("-2.56")));
+    text.SetValue(3, Value::Null(LogicalType(LogicalTypeId::STRING)));
+    Vector input(type, 4);
+    ASSERT_TRUE(VectorOperations::TryCast(text, input, 4, nullptr));
+    Vector result(LogicalType(LogicalTypeId::BOOLEAN), 4);
+    EXPECT_TRUE(VectorOperations::TryCast(input, result, 4, nullptr));
+    EXPECT_EQ(result.GetValue(0).GetAs<uint8_t>(), 1);
+    EXPECT_EQ(result.GetValue(1).GetAs<uint8_t>(), 0);
+    EXPECT_EQ(result.GetValue(2).GetAs<uint8_t>(), 1);
+    EXPECT_TRUE(result.GetValue(3).IsNull());
+  }
 }
 
 }  // namespace bumblebee

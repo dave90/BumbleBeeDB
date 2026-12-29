@@ -49,6 +49,9 @@ class CastExpression : public AbstractExpression {
 
   /** Explicit SQL CAST: a row that fails to convert raises an error instead of becoming NULL. */
   bool strict_{false};
+
+  /** Put there by the planner to compare a string with a number or a BOOLEAN; the query has no CAST. */
+  bool for_comparison_{false};
 };
 
 }  // namespace bumblebee

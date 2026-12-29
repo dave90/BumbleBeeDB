@@ -104,7 +104,7 @@ auto Planner::PlanColumnRef(const BoundColumnRef &expr, const std::vector<Abstra
 
 auto Planner::PlanConstant(const BoundConstant &expr, const std::vector<AbstractPlanNodeRef> &children)
     -> AbstractExpressionRef {
-  return std::make_shared<ConstantValueExpression>(expr.val_);
+  return std::make_shared<ConstantValueExpression>(expr.val_, expr.digits_);
 }
 
 void Planner::AddAggCallToContext(BoundExpression &expr) {
@@ -261,6 +261,7 @@ auto Planner::PlanExpression(const BoundExpression &expr, const std::vector<Abst
         auto [_item, item_expr] = PlanExpression(*item, children);
         in_children.push_back(std::move(item_expr));
       }
+      CastComparedStrings(in_children);
       return std::make_tuple(UNNAMED_COLUMN,
                              std::make_shared<InExpression>(std::move(in_children), in_expr.negated_));
     }

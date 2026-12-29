@@ -121,7 +121,7 @@ runs pipelines with morsel-parallel tasks → a `PhysicalResultCollector` sinks 
   column renumbering happens anywhere. The heap scan then skips the row->vector gather for pruned
   columns; the parquet scan never decodes their pages. Join key expressions reference tuple 0 on
   the left and tuple 1 on the right — any pass collecting column refs must scan both spaces.
-- One `col = col` equality between the sides is enough for a hash join (INNER and LEFT). The rest of the condition is
+- One `col = col` equality between the sides, either maybe cast, is enough for a hash join (INNER and LEFT). The rest of the condition is
   the plan's `residual_`, tested on the key matches by `JoinResidual` (`execution/join/join_residual.h`) in both the
   in-memory and the out-of-core join. An ON term of a LEFT join that reads only the right side filters the right input.
 - `IN` / `EXISTS` become SEMI/ANTI joins above the FROM clause; a SEMI join is then pushed below the joins under it, onto
@@ -138,7 +138,8 @@ runs pipelines with morsel-parallel tasks → a `PhysicalResultCollector` sinks 
   entries only if that row is deleted, changed or invisible. The row has to be read: the index knows nothing of MVCC.
   Page reads all take the buffer pool's one latch, so fewer of them count for more than more tasks.
 - Conditions every branch of an OR repeats are pulled out of it (`factor_or.cpp`). A filter's terms are tested one after
-  the other, each only on the rows still undecided (`ExpressionExecutor::SelectNarrowed`).
+  the other, each only on the rows still undecided (`ExpressionExecutor::SelectNarrowed`). A term that casts strictly must never
+  see a row an earlier term dropped (`CanFailOnARow`); the parquet scan, which reorders the terms, runs those last.
 - Join ordering (`src/optimizer/join_order/`) works from row counts alone. The columns of a key shared by two tables
   are NOT independent: they have at most as many combinations as the smaller table has rows. Equalities the query
   implies (`p = l AND ps = l` gives `p = ps`) are join edges too, and subqueries in FROM are sized from their plan.
@@ -238,7 +239,14 @@ DISTINCT, ORDER BY (multi-key ASC/DESC), LIMIT / OFFSET, subqueries, BEGIN/COMMI
 otherwise), EXPLAIN (incl. physical), VARCHAR/INT/BIGINT/DECIMAL/DATE/TIMESTAMP/... types, NULLs,
 `CAST(x AS T)` / `x::T` (strict: failed conversions error), string literals coercing into
 DATE/TIMESTAMP columns and predicates, `true` / `false` (the parser writes them as `CAST('t' AS BOOLEAN)`; a string
-casts to BOOLEAN only from `true`/`t`/`1` and `false`/`f`/`0`, in any case; a number is true unless it is 0).
+casts to BOOLEAN only from `true`/`t`/`1` and `false`/`f`/`0`, in any case; a number is true unless it is 0;
+cast to a string it is `true` or `false`).
+A string compared with a BOOLEAN is cast to BOOLEAN, strictly. Compared with a number (`=`, `<`, IN, BETWEEN, joins,
+subqueries) it is the number it spells, else an error (`Planner::CastComparedStrings`). A constant gets the other side's
+type if that holds it exactly, else a wider one: `i = '9.5'` matches nothing, where DuckDB rounds. As the key of a join
+(`ON a.s = b.i`) a string that spells no number is no error but matches nothing (`MakeKey`), because all rows compute
+their key, also those another condition drops. Conditions (WHERE, HAVING, ON, operands of AND/OR) go
+through `Planner::PlanCondition`, which casts them to BOOLEAN: the executor reads a condition as one byte per row.
 Scalar functions: `lower`, `upper`, `length` (characters),
 `extract(part FROM x)` / `date_part`, `date_trunc` (the unit must be a string literal), `to_timestamp`
 (whole Unix seconds, UTC), `regexp_replace(str, pattern, replacement [, options])` (RE2, vendored in
@@ -255,6 +263,8 @@ Current limitations to keep in mind (several are pinned by tests in `test/e2e/sl
 - `ORDER BY` takes any column of the FROM clause, expression or aggregate; a key the SELECT list does
   not hold is sorted as a hidden projection column and dropped afterwards. With `SELECT DISTINCT` every
   key must come from the SELECT list. `ORDER BY 1` sorts by the constant, not by the first column.
+- A literal with a point is a DOUBLE, but keeps its digits (`BoundConstant::digits_`): compared with a DECIMAL or cast to
+  one, it is exact up to 18 digits. Arithmetic on it stays DOUBLE.
 - `COUNT/SUM/AVG(DISTINCT x)` take one argument; SUM/AVG(DISTINCT) refuse a DECIMAL of more than 15 digits
   (they add up DOUBLEs). The distinct values are held in memory and reserved against the query budget:
   there is no out-of-core aggregate, so exceeding it is an error (`--max-memory` raises it, default 256 MB).

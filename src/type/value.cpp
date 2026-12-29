@@ -135,10 +135,18 @@ auto Value::CastAs(const LogicalType &type) const -> Value {
   switch (type.GetTypeId()) {
     case LogicalTypeId::BOOLEAN: {
       if (type_.GetPhysicalType() == PhysicalType::STRING) {
-        const auto lowered = string_value_;
-        return Value(lowered == "true" || lowered == "t" || lowered == "1");
+        // The cast kernel knows which strings are booleans.
+        Vector source(*this);
+        Vector result(type, 1);
+        std::string error;
+        if (!VectorOperations::TryCast(source, result, 1, &error)) {
+          throw ExecutionException(fmt::format("CAST to {} failed: {}", type.ToString(), error));
+        }
+        return result.GetValue(0);
       }
-      return Value(GetAs<int64_t>() != 0);
+      const auto physical = type_.GetPhysicalType();
+      const bool floating = physical == PhysicalType::FLOAT || physical == PhysicalType::DOUBLE;
+      return Value(floating ? GetAs<double>() != 0 : GetAs<int64_t>() != 0);  // 0.5 is true, not 0
     }
     case LogicalTypeId::TINYINT:
       return Value{GetAs<int8_t>()};

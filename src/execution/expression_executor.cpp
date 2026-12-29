@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <string>
@@ -515,7 +516,7 @@ static auto ProbeSortedIn(bool negated, VectorData &tv, const uint8_t *bytes, id
 }
 
 /**
- * @brief Evaluate `tested [NOT] IN (list...)` -> BOOLEAN, all operands already at a common type.
+ * @brief Evaluate `tested [NOT] IN (list...)` -> BOOLEAN. Each item and `tested` are brought to their common type.
  *
  * SQL three-valued semantics: a match wins outright (IN is true, NOT IN false); a non-match that
  * involved a NULL (the tested value or any list element) is NULL for BOTH polarities.
@@ -532,7 +533,12 @@ static auto RunIn(bool negated, Vector &tested, std::vector<Vector> &list, idx_t
 
   SelectionVector true_sel(count == 0 ? 1 : count);
   for (auto &item : list) {
-    const idx_t true_count = VectorOperations::Equals(tested, item, nullptr, count, &true_sel);
+    const auto common = LogicalType::CommonType(tested.GetLogicalType(), item.GetLogicalType());
+    Vector left = CastForComparison(Vector(tested), common, count);
+    Vector right = CastForComparison(Vector(item), common, count);
+    const idx_t true_count = common.GetTypeId() == LogicalTypeId::UNKNOWN
+                                 ? 0  // two untyped NULLs
+                                 : VectorOperations::Equals(left, right, nullptr, count, &true_sel);
     for (idx_t j = 0; j < true_count; j++) {
       matched[true_sel.GetIndex(j)] = 1;
     }
@@ -584,6 +590,14 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     Vector child = Evaluate(*cast->children_[0], input, count);
     const auto target = cast->GetReturnType().GetType();
     if (!cast->strict_) {
+      const auto &source = child.GetLogicalType();
+      if (source != target &&
+          (source.GetTypeId() == LogicalTypeId::DECIMAL || target.GetTypeId() == LogicalTypeId::DECIMAL)) {
+        // Two types of the same width still differ in scale: 1.00 is stored as 100.
+        Vector out(target);
+        VectorOperations::Cast(child, out, count);
+        return out;
+      }
       return CastIfNeeded(std::move(child), target, count);
     }
     // Explicit SQL CAST: run the try-cast kernels and ERROR on a failed row (the implicit path
@@ -656,7 +670,12 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     if (common.GetTypeId() == LogicalTypeId::UNKNOWN) {
       return Vector(Value::Null(LogicalType(LogicalTypeId::BOOLEAN)));  // nothing but untyped NULLs
     }
-    Vector tested = CastForComparison(Evaluate(*in->children_[0], input, count), common, count);
+    // Not to a scale that a third operand asks for: two different DECIMALs may both be too large for it.
+    const bool pairwise = !prepared.searchable_ && common.GetTypeId() == LogicalTypeId::DECIMAL;
+    const auto cast_unless_pairwise = [&](Vector v) {
+      return pairwise ? std::move(v) : CastForComparison(std::move(v), common, count);
+    };
+    Vector tested = cast_unless_pairwise(Evaluate(*in->children_[0], input, count));
     // A list of constants is prepared once and then searched: the general kernel below costs one
     // full-chunk Equals PER list element, on every chunk.
     if (prepared.searchable_) {
@@ -689,7 +708,7 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     std::vector<Vector> items;
     items.reserve(in->children_.size() - 1);
     for (size_t i = 1; i < in->children_.size(); i++) {
-      items.push_back(CastForComparison(Evaluate(*in->children_[i], input, count), common, count));
+      items.push_back(cast_unless_pairwise(Evaluate(*in->children_[i], input, count)));
     }
     return RunIn(in->negated_, tested, items, count);
   }
@@ -776,6 +795,56 @@ static void ReleaseView(DataChunk &view, const std::vector<idx_t> &columns) {
   for (const auto c : columns) {
     view.data_[c].Reference(Vector(view.data_[c].GetLogicalType(), nullptr));
   }
+}
+
+/** @brief Has every value of type `from` a counterpart in `to`? May say no when it has. */
+static auto CastNeverFails(const LogicalType &from, const LogicalType &to) -> bool {
+  const auto is_one_of = [&from](std::initializer_list<LogicalTypeId> ids) {
+    return std::find(ids.begin(), ids.end(), from.GetTypeId()) != ids.end();
+  };
+  switch (to.GetTypeId()) {
+    case LogicalTypeId::STRING:
+      return true;
+    case LogicalTypeId::BOOLEAN:
+    case LogicalTypeId::DOUBLE:
+      return from.IsNumeric();
+    case LogicalTypeId::BIGINT:
+      return is_one_of({LogicalTypeId::BOOLEAN, LogicalTypeId::TINYINT, LogicalTypeId::SMALLINT, LogicalTypeId::INTEGER,
+                        LogicalTypeId::UTINYINT, LogicalTypeId::USMALLINT, LogicalTypeId::UINTEGER});
+    case LogicalTypeId::INTEGER:
+      return is_one_of({LogicalTypeId::BOOLEAN, LogicalTypeId::TINYINT, LogicalTypeId::SMALLINT,
+                        LogicalTypeId::UTINYINT, LogicalTypeId::USMALLINT});
+    default:
+      return false;
+  }
+}
+
+/** @brief Does `expr` itself, whatever its children do, fail on some values it may read? */
+static auto IsFailingCast(const AbstractExpression &expr) -> bool {
+  const auto *cast = dynamic_cast<const CastExpression *>(&expr);
+  if (cast == nullptr || !cast->strict_ ||
+      CastNeverFails(cast->children_[0]->GetReturnType().GetType(), cast->GetReturnType().GetType())) {
+    return false;
+  }
+  std::vector<idx_t> columns;
+  CollectColumns(expr, columns);
+  return !columns.empty();  // a cast of constants fails on every row or on none
+}
+
+auto ExpressionExecutor::CanFailOnARow(const AbstractExpression &expr) -> bool {
+  return IsFailingCast(expr) || std::any_of(expr.children_.begin(), expr.children_.end(),
+                                            [](const auto &child) { return CanFailOnARow(*child); });
+}
+
+auto ExpressionExecutor::MarkFailing(const AbstractExpression &expr) -> bool {
+  bool fails = IsFailingCast(expr);
+  for (const auto &child : expr.children_) {
+    fails |= MarkFailing(*child);
+  }
+  if (fails) {
+    failing_.insert(&expr);
+  }
+  return fails;
 }
 
 auto ExpressionExecutor::GetCaseState(const CaseExpression &expr, DataChunk &input, idx_t count) -> CaseState & {
@@ -897,7 +966,11 @@ auto ExpressionExecutor::GetInList(const AbstractExpression &expr) -> const InLi
   }
   const auto ptype = common.GetPhysicalType();
   const bool strings = ptype == PhysicalType::STRING;
-  if (!prepared.constants_ || (!strings && !IsBinarySearchable(ptype))) {
+  // Constants with more digits after the point than the tested value has are compared one by one, see `Evaluate`.
+  const auto &tested = children[0]->GetReturnType().GetType();
+  const int tested_scale = tested.GetTypeId() == LogicalTypeId::DECIMAL ? tested.GetDecimalData().scale_ : 0;
+  const bool finer = common.GetTypeId() == LogicalTypeId::DECIMAL && common.GetDecimalData().scale_ > tested_scale;
+  if (!prepared.constants_ || finer || (!strings && !IsBinarySearchable(ptype))) {
     return prepared;  // searchable_ stays false: the general kernel handles it
   }
   const idx_t width = LogicalType::SizeOf(ptype);
@@ -1018,7 +1091,9 @@ auto ExpressionExecutor::SelectRows(const AbstractExpression &expr, DataChunk &i
   // a boolean vector per node, AND them element-wise over EVERY row, and rescan the result per
   // row — a date-range `a >= x AND a < y` over a full scan pays that on all 100M rows.
   std::vector<const ComparisonExpression *> conjuncts;
-  if (count > 0 && CollectComparisonConjuncts(expr, conjuncts)) {
+  if (count > 0 && CollectComparisonConjuncts(expr, conjuncts) &&
+      std::none_of(conjuncts.begin(), conjuncts.end(),
+                   [&](const auto *cmp) { return conjuncts.size() > 1 && CanFail(*cmp); })) {
     return SelectConjuncts(conjuncts, input, count, nullptr, count, sel, scratch);
   }
   return count > 0 ? SelectNarrowed(expr, input, count, nullptr, count, sel) : 0;
@@ -1078,23 +1153,32 @@ static auto SubtractRows(const SelectionVector *rows, idx_t row_count, const Sel
 
 auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChunk &input, idx_t count,
                                         const SelectionVector *rows, idx_t row_count, SelectionVector &sel) -> idx_t {
+  const auto *logic = dynamic_cast<const LogicExpression *>(&expr);
+  if (logic == nullptr && rows != nullptr && CanFail(expr)) {
+    return SelectEvaluated(expr, input, count, rows, row_count, sel);
+  }
+
   if (const auto *cmp = dynamic_cast<const ComparisonExpression *>(&expr); cmp != nullptr) {
     return SelectConjuncts({cmp}, input, count, rows, row_count, sel, sel);  // one comparison: no scratch
   }
 
-  if (const auto *logic = dynamic_cast<const LogicExpression *>(&expr); logic != nullptr) {
+  if (logic != nullptr) {
     BorrowedSelection other(*this, count);
+    // The side that can fail goes last, wherever the query has it: the other one may be its guard.
+    const bool swap = CanFail(*logic->children_[0]) && !CanFail(*logic->children_[1]);
+    const auto &first = *logic->children_[swap ? 1 : 0];
+    const auto &second = *logic->children_[swap ? 0 : 1];
     if (logic->logic_type_ == LogicType::And) {
-      const idx_t n = SelectNarrowed(*logic->children_[0], input, count, rows, row_count, *other);
-      return n == 0 ? 0 : SelectNarrowed(*logic->children_[1], input, count, &*other, n, sel);
+      const idx_t n = SelectNarrowed(first, input, count, rows, row_count, *other);
+      return n == 0 ? 0 : SelectNarrowed(second, input, count, &*other, n, sel);
     }
     // OR: what the left side matched is settled, the right side sees the others.
     BorrowedSelection rest(*this, count);
-    const idx_t left = SelectNarrowed(*logic->children_[0], input, count, rows, row_count, *other);
+    const idx_t left = SelectNarrowed(first, input, count, rows, row_count, *other);
     CopyRows(rows, row_count, *rest);
     idx_t n_rest = RemoveRows(*rest, row_count, *other, left);
     if (n_rest > 0) {
-      const idx_t right = SelectNarrowed(*logic->children_[1], input, count, &*rest, n_rest, *other);
+      const idx_t right = SelectNarrowed(second, input, count, &*rest, n_rest, *other);
       n_rest = RemoveRows(*rest, n_rest, *other, right);
     }
     return SubtractRows(rows, row_count, *rest, n_rest, sel);
@@ -1128,7 +1212,7 @@ auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChun
 auto ExpressionExecutor::SelectEvaluated(const AbstractExpression &expr, DataChunk &input, idx_t count,
                                          const SelectionVector *rows, idx_t row_count, SelectionVector &sel) -> idx_t {
   // Over a view of the rows to test, unless that is most of them: reading through a selection costs too.
-  const bool use_view = rows != nullptr && row_count < count / 2;
+  const bool use_view = rows != nullptr && (row_count < count / 2 || CanFail(expr));
   ViewState *state = nullptr;
   if (use_view) {
     auto [it, inserted] = view_states_.try_emplace(&expr);

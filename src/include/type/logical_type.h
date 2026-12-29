@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "common/config.h"
 #include "fmt/format.h"
@@ -180,6 +181,19 @@ class LogicalType {
    * @return LogicalType The common type.
    */
   static auto CommonType(const LogicalType &lhs, const LogicalType &rhs) -> LogicalType;
+
+  /**
+   * @brief The type that all of `types` should be promoted to, whatever their order.
+   *
+   * Not the same as folding the pairwise one: with a number among them, strings and booleans become strings.
+   *
+   * @param types The types. UNKNOWN if there are none.
+   * @return LogicalType The common type.
+   */
+  static auto CommonType(const std::vector<LogicalType> &types) -> LogicalType;
+
+  /** @return Whether this is an integer, floating point or DECIMAL type. */
+  auto IsNumeric() const -> bool;
 
   // -- Accessors ------------------------------------------------------------
 

@@ -636,6 +636,7 @@ auto Planner::PlanWhere(const BoundExpression &where, AbstractPlanNodeRef plan, 
     AbstractExpressionRef predicate = nullptr;
     for (const auto *conjunct : ordinary) {
       auto [_, expr] = PlanExpression(*conjunct, {plan});
+      expr = PlanCondition(std::move(expr));
       predicate = predicate == nullptr
                       ? std::move(expr)
                       : std::make_shared<LogicExpression>(std::move(predicate), std::move(expr), LogicType::And);
@@ -655,6 +656,7 @@ auto Planner::PlanWhere(const BoundExpression &where, AbstractPlanNodeRef plan, 
       plan = PlanCorrelatedScalarSubquery(*scalar, std::move(plan), *outer_statement);
     }
     auto [_, expr] = PlanExpression(*conjunct, {plan});
+    expr = PlanCondition(std::move(expr));
     plan = std::make_shared<FilterPlanNode>(std::make_shared<Schema>(plan->OutputSchema()), std::move(expr),
                                             std::move(plan));
   }
@@ -681,6 +683,7 @@ auto Planner::PlanSubqueryPredicate(const BoundSubqueryExpr &subquery, AbstractP
       throw PlannerException("IN subquery must return exactly one column");
     }
     auto [_, tested] = PlanExpression(*subquery.testexpr_, {outer});
+    CastSubqueryKey(tested, subplan, 0);
     auto right_key = std::make_shared<ColumnValueExpression>(1, 0, subplan->OutputSchema().GetColumn(0));
     auto join = std::make_shared<HashJoinPlanNode>(
         outer->output_schema_, outer, std::move(subplan), std::vector<AbstractExpressionRef>{std::move(tested)},
@@ -728,6 +731,7 @@ auto Planner::PlanCorrelatedExists(const BoundSubqueryExpr &subquery, AbstractPl
   std::vector<AbstractExpressionRef> right_keys;
   for (size_t i = 0; i < pairs.size(); i++) {
     auto [_, outer_key] = PlanExpression(*pairs[i].outer_, {outer});
+    CastSubqueryKey(outer_key, subplan, static_cast<uint32_t>(i));
     left_keys.push_back(std::move(outer_key));
     right_keys.push_back(
         std::make_shared<ColumnValueExpression>(1, i, subplan->OutputSchema().GetColumn(static_cast<uint32_t>(i))));
@@ -837,6 +841,7 @@ auto Planner::BuildCorrelationKeySource(const SelectStatement &outer_statement, 
   AbstractExpressionRef predicate = nullptr;
   for (const auto *conjunct : local_conjuncts) {
     auto [_, expr] = PlanExpression(*conjunct, {scan});
+    expr = PlanCondition(std::move(expr));
     predicate = predicate == nullptr
                     ? std::move(expr)
                     : std::make_shared<LogicExpression>(std::move(predicate), std::move(expr), LogicType::And);
@@ -917,7 +922,41 @@ auto Planner::PlanCorrelatedScalarSubquery(const BoundSubqueryExpr &subquery, Ab
   auto &sq = *subquery.subquery_;
   auto pairs = RewriteScalarSubqueryForDecorrelation(sq);
 
+  // A string key is compared as a number or a BOOLEAN if the outer key is one. The subquery has to group by that value:
+  // '1' and '1.0' are one number, and grouped as strings they would join an outer row twice.
+  std::vector<AbstractExpressionRef> left_keys;
+  const auto cast_keys = [&left_keys](uint32_t i, const Column &inner) {
+    std::vector<AbstractExpressionRef> keys{left_keys[i], std::make_shared<ColumnValueExpression>(1, i, inner)};
+    CastComparedStrings(keys);
+    left_keys[i] = std::move(keys[0]);
+    return keys[1]->GetReturnType().GetType();
+  };
+  for (uint32_t i = 0; i < pairs.size(); i++) {
+    left_keys.push_back(std::get<1>(PlanExpression(*pairs[i].outer_, {outer})));
+    const auto name = sq.select_list_[i]->ToString();
+    const auto *base = FindKeyBaseTable(*sq.table_, name);
+    if (base == nullptr) {
+      continue;
+    }
+    const auto schema = SeqScanPlanNode::InferScanSchema(*base);
+    const auto &inner = schema.GetColumn(*schema.TryGetColIdx(name));
+    if (const auto type = cast_keys(i, inner); type != inner.GetType()) {
+      sq.select_list_[i] = std::make_unique<BoundTypeCast>(std::move(sq.select_list_[i]), type);
+      sq.group_by_[i] = std::make_unique<BoundTypeCast>(std::move(sq.group_by_[i]), type);
+    }
+  }
+
   auto subplan = PlanNestedSelect(sq);
+
+  // The type of a column that no base table supplies is known only now, when it is too late to group by another one.
+  for (uint32_t i = 0; i < pairs.size(); i++) {
+    const auto &inner = subplan->OutputSchema().GetColumn(i);
+    if (cast_keys(i, inner) != inner.GetType()) {
+      throw NotImplementedException(
+          "a correlated scalar subquery cannot compare a number or a BOOLEAN with a string that a subquery or a CTE "
+          "computes: cast the string there");
+    }
+  }
 
   // Cut the aggregation down to the keys the outer query can actually probe. Restricting on ONE
   // correlation key is enough (and the common case is that there is only one), so the first key
@@ -942,11 +981,8 @@ auto Planner::PlanCorrelatedScalarSubquery(const BoundSubqueryExpr &subquery, Ab
   auto renamed = RenameSubqueryColumns(std::move(subplan), fmt::format("__corr#{}", universal_id_++));
   const auto &renamed_schema = renamed->OutputSchema();
 
-  std::vector<AbstractExpressionRef> left_keys;
   std::vector<AbstractExpressionRef> right_keys;
   for (size_t i = 0; i < pairs.size(); i++) {
-    auto [_, outer_key] = PlanExpression(*pairs[i].outer_, {outer});
-    left_keys.push_back(std::move(outer_key));
     right_keys.push_back(
         std::make_shared<ColumnValueExpression>(1, i, renamed_schema.GetColumn(static_cast<uint32_t>(i))));
   }
