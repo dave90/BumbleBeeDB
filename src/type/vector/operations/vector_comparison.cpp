@@ -378,12 +378,12 @@ static auto SelectOperation(Vector &left, Vector &right, const SelectionVector *
   if (IsNested(left) || IsNested(right)) {
     return SelectNestedComparison<OP>(left, right, sel, count, true_sel, false_sel, false_count);
   }
-  // Two DECIMALs of different scales share a physical type but are NOT comparable raw:
-  // 1.00 (scale 2, raw 100) and 1.0 (scale 1, raw 10) would compare unequal. Send them
-  // down the DECIMAL path, which brings them onto a common scale first.
-  const bool both_decimal =
-      left.GetLogicalTypeId() == LogicalTypeId::DECIMAL && right.GetLogicalTypeId() == LogicalTypeId::DECIMAL;
-  if (left.GetType() == right.GetType() && (!both_decimal || left.GetLogicalType() == right.GetLogicalType())) {
+  // A DECIMAL shares its physical type with integers and with DECIMALs of other scales, but is NOT comparable
+  // raw with them: 1.00 (scale 2, raw 100) equals 1.0 (scale 1, raw 10) and the BIGINT 1. Send them down the
+  // DECIMAL path, which brings them onto a common scale first.
+  const bool any_decimal =
+      left.GetLogicalTypeId() == LogicalTypeId::DECIMAL || right.GetLogicalTypeId() == LogicalTypeId::DECIMAL;
+  if (left.GetType() == right.GetType() && (!any_decimal || left.GetLogicalType() == right.GetLogicalType())) {
     return TemplatedSelectOperationSwitchEqualType<OP>(left, right, sel, count, true_sel, false_sel, false_count);
   }
   return TemplatedSelectOperationSwitchLeft<OP>(left, right, sel, count, true_sel, false_sel, false_count);

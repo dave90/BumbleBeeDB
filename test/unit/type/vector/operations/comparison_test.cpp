@@ -371,6 +371,19 @@ TEST_F(ComparisonNullTest, EqualsOverDictionaryInput) {
   EXPECT_EQ(true_sel.GetIndex(0), 0U);
 }
 
+// A DECIMAL of more than 9 digits is backed by a BIGINT, but does not compare raw with one.
+TEST_F(VectorOperationsComparisonTest, BigintVsDecimalComparison) {
+  std::vector<int64_t> values = {5, 4000000000, 500, -7};
+  std::vector<int64_t> decimal_values = {500, 400000000000, 500, -700};
+  Vector v1 = GenerateVector(PhysicalType::BIGINT, values);
+  Vector v2 = GenerateRawVector(LogicalType::Decimal(LogicalType::MAX_DECIMAL_WIDTH_INT64, 2), decimal_values);
+  SelectionVector sel(STANDARD_VECTOR_SIZE);
+  ASSERT_EQ(VectorOperations::Equals(v1, v2, nullptr, values.size(), &sel), 3);
+  EXPECT_EQ(sel[2], 3);
+  EXPECT_EQ(VectorOperations::Equals(v2, v1, nullptr, values.size(), nullptr), 3);
+  EXPECT_EQ(VectorOperations::GreaterThan(v1, v2, nullptr, values.size(), nullptr), 1);
+}
+
 // The DECIMAL path casts one side before comparing. A NULL must survive that cast.
 TEST_F(ComparisonNullTest, DecimalComparisonHonorsNull) {
   LogicalType dec_type = LogicalType::Decimal(10, 2);
