@@ -822,7 +822,9 @@ static auto CastNeverFails(const LogicalType &from, const LogicalType &to) -> bo
 /** @brief Does `expr` itself, whatever its children do, fail on some values it may read? */
 static auto IsFailingCast(const AbstractExpression &expr) -> bool {
   const auto *cast = dynamic_cast<const CastExpression *>(&expr);
-  if (cast == nullptr || !cast->strict_ ||
+  // The exact half of CompareExactly turns a bad string into a NULL. It counts as failing, or it would run first and
+  // drop the row before the other half reports the error.
+  if (cast == nullptr || (!cast->strict_ && !cast->for_comparison_) ||
       CastNeverFails(cast->children_[0]->GetReturnType().GetType(), cast->GetReturnType().GetType())) {
     return false;
   }

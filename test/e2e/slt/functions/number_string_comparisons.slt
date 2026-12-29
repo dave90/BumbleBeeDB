@@ -401,6 +401,31 @@ SELECT k FROM nhb WHERE s > 3000000000;
 3
 4
 
+statement ok
+INSERT INTO nhb VALUES (8, 8, CAST('8' AS DECIMAL(17,2)), 'abc');
+
+statement error
+SELECT k FROM nhb WHERE b = s;
+
+statement error
+SELECT k FROM nhb WHERE s = b;
+
+statement error
+SELECT k FROM nhb WHERE w = s;
+
+statement error
+SELECT k FROM nhb WHERE b <> s;
+
+query rowsort
+SELECT k FROM nhb WHERE b = s AND k < 8;
+----
+2
+4
+5
+
+statement ok
+DELETE FROM nhb WHERE k = 8;
+
 query rowsort
 SELECT x.k, y.k FROM nhb x JOIN nhb y ON x.b = y.s;
 ----
@@ -1049,6 +1074,31 @@ SELECT k FROM npb WHERE s > 3000000000;
 ----
 3
 4
+
+statement ok
+INSERT INTO npb VALUES (8, 8, CAST('8' AS DECIMAL(17,2)), 'abc');
+
+statement error
+SELECT k FROM npb WHERE b = s;
+
+statement error
+SELECT k FROM npb WHERE s = b;
+
+statement error
+SELECT k FROM npb WHERE w = s;
+
+statement error
+SELECT k FROM npb WHERE b <> s;
+
+query rowsort
+SELECT k FROM npb WHERE b = s AND k < 8;
+----
+2
+4
+5
+
+statement ok
+DELETE FROM npb WHERE k = 8;
 
 query rowsort
 SELECT x.k, y.k FROM npb x JOIN npb y ON x.b = y.s;
