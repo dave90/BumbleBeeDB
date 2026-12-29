@@ -285,6 +285,17 @@ static void RunRepl(bumblebee::BumbleBeeInstance &instance, const ShellOptions &
   RunReplLoop(instance, opts, LoadHistory());
 }
 
+/** @brief Close the instance, which is what saves a database file. @return False, having said why, if that failed. */
+static auto CloseInstance(bumblebee::BumbleBeeInstance &instance) -> bool {
+  try {
+    instance.Close();
+    return true;
+  } catch (const std::exception &e) {
+    std::cerr << e.what() << std::endl;
+    return false;
+  }
+}
+
 auto main(int argc, char **argv) -> int {
   // Exception's constructor traces to stderr in debug builds, which is useful when a
   // test blows up but is just noise here: the shell reports the error itself.
@@ -295,9 +306,10 @@ auto main(int argc, char **argv) -> int {
 
   // `-c "<sql>"` runs one statement and exits, which makes the shell scriptable.
   if (const char *sql = FindOneShotSql(argc, argv); sql != nullptr) {
-    return RunStatement(*instance, sql, opts.test_protocol, opts.max_rows) ? 0 : 1;
+    const bool ok = RunStatement(*instance, sql, opts.test_protocol, opts.max_rows);
+    return CloseInstance(*instance) && ok ? 0 : 1;
   }
 
   RunRepl(*instance, opts);
-  return 0;
+  return CloseInstance(*instance) ? 0 : 1;
 }

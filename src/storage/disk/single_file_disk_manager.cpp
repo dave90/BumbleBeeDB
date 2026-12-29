@@ -31,6 +31,21 @@ namespace bumblebee {
 /** @return The byte offset of a page: a pure function of its id. */
 static auto PageOffset(page_id_t page_id) -> off_t { return static_cast<off_t>(page_id) * PAGE_SIZE; }
 
+/** @brief Force what was written through `fd` to stable storage. @return False on an I/O error. */
+static auto SyncDescriptor(int fd) -> bool {
+#ifdef F_FULLFSYNC
+  // On macOS fsync leaves the bytes in the drive's own cache. Not every file system knows F_FULLFSYNC.
+  if (fcntl(fd, F_FULLFSYNC) == 0) {
+    return true;
+  }
+#endif
+  int result = 0;
+  do {
+    result = fsync(fd);
+  } while (result != 0 && errno == EINTR);
+  return result == 0;
+}
+
 SingleFileDiskManager::SingleFileDiskManager(const std::filesystem::path &db_file)
     : fd_(open(db_file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666)) {
   if (fd_ < 0) {
@@ -41,6 +56,9 @@ SingleFileDiskManager::SingleFileDiskManager(const std::filesystem::path &db_fil
   // file already holds every page N at N*PAGE_SIZE). Grow to the default minimum, but never shrink.
   const auto file_size = GetDbFileSize();
   page_capacity_ = std::max<size_t>(DEFAULT_DB_IO_SIZE, file_size / PAGE_SIZE);
+  if (file_size == 0) {
+    unsynced_folder_ = db_file.has_parent_path() ? db_file.parent_path() : std::filesystem::path(".");
+  }
   if (file_size < page_capacity_ * PAGE_SIZE) {
     try {
       Resize(page_capacity_);
@@ -52,6 +70,24 @@ SingleFileDiskManager::SingleFileDiskManager(const std::filesystem::path &db_fil
 }
 
 SingleFileDiskManager::~SingleFileDiskManager() { ShutDown(); }
+
+auto SingleFileDiskManager::Sync() -> bool {
+  if (!SyncDescriptor(fd_)) {
+    LOG_DEBUG("I/O error while syncing the db file");
+    return false;
+  }
+  if (!unsynced_folder_.empty()) {
+    // A new file can only be found again once its folder is on disk too. Some file systems cannot sync a
+    // folder, which is no reason to refuse the data, so an error here is not one of the caller's.
+    const int folder = open(unsynced_folder_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (folder >= 0) {
+      SyncDescriptor(folder);
+      close(folder);
+    }
+    unsynced_folder_.clear();
+  }
+  return true;
+}
 
 void SingleFileDiskManager::ShutDown() {
   if (fd_ >= 0) {

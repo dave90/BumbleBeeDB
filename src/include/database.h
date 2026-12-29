@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,7 +33,8 @@ namespace bumblebee {
  * @brief A durable database: owns the disk manager, buffer pool, and catalog over a single file.
  *
  * Opening reconstructs the in-memory catalog (tables, indexes) and the page allocator from a catalog
- * record on page 0; closing serializes them back and flushes every page. A never-before-seen file is
+ * record that page 0 points to; closing writes a new record, flushes every page and then switches page 0 to
+ * the new record, so the file never holds half a catalog. A never-before-seen file is
  * initialized fresh (page 0 reserved for the catalog). There is NO write-ahead log yet, so durability
  * holds only across a clean `Close()` — crash recovery is a future milestone.
  */
@@ -51,46 +53,68 @@ class Database {
   auto GetBufferPool() -> BufferPoolManager & { return *bpm_; }
   auto GetTransactionManager() -> TransactionManager & { return *txn_manager_; }
 
-  /** @brief Persist the catalog + allocator state and flush all pages to disk. Idempotent. */
+  /**
+   * @brief Persist the catalog and allocator state, write every page and force it all to stable storage.
+   *
+   * Calling it again does nothing, also after a failure. A database nobody changed is not written.
+   * @throws Exception if the file could not be written, so changes since it was opened are lost.
+   */
   void Close();
 
  private:
-  /** @brief Serialize the current catalog + allocator state into a byte record. */
-  void SerializeCatalog(ByteWriter &w);
+  /**
+   * @brief Serialize the current catalog + allocator state into a byte record.
+   * @param w Where to write it.
+   * @param free_pages The page ids to record as free.
+   */
+  void SerializeCatalog(ByteWriter &w, const std::vector<page_id_t> &free_pages);
 
   /** @brief Reconstruct catalog + allocator from a record; constructs `bpm_` and `catalog_`. */
   void LoadCatalog(ByteReader &r);
 
   /**
-   * @brief Read the catalog record from the on-disk page chain starting at page 0.
-   * @return true and fills `record` if page 0 holds a valid catalog; false for a fresh (no-magic) file.
-   *         Populates `catalog_pages_` with every page in the chain (so they are reused / not leaked).
+   * @brief Read the catalog record from the page chain the root page points to.
+   *
+   * Sets `catalog_pages_` and `saved_checksum_`.
+   * @param[out] record The record.
+   * @return False for a fresh file, which has no catalog yet.
+   * @throws Exception if the catalog cannot be read or is damaged.
    */
   auto ReadCatalogChain(std::vector<char> &record) -> bool;
 
-  /** @brief Write `record` across `catalog_pages_`, growing the chain (raw-allocated pages) if needed. */
-  void WriteCatalogChain(const std::vector<char> &record);
+  /** @brief Write `record` across `pages`, which must have room for it. The root page is not touched. */
+  void WriteCatalogChain(const std::vector<char> &record, const std::vector<page_id_t> &pages);
+
+  /** @brief Make the root page point to the chain that starts at `first_page` and holds `record`. */
+  void WriteCatalogRoot(const std::vector<char> &record, page_id_t first_page);
 
   /** @brief Reopen one index at its persisted `KeySize` (a runtime dispatch over supported sizes). */
   void LoadIndexDispatch(size_t key_size, index_oid_t oid, const std::string &name, const std::string &table_name,
                          const std::vector<uint32_t> &key_attrs, const Schema &key_schema, page_id_t header_page_id);
 
-  static constexpr uint32_t kMagic = 0xB0BDB001;    // identifies a catalog root page
+  static constexpr uint32_t kMagic = 0xB0BDB001;  // identifies a catalog root page
   // Catalog record format (v2: +last_commit_ts; v3: +PK/_id; v4: +external location; v5: +heap page lists;
-  // v6: same bytes, but indexes may be secondary, which an older build would not maintain).
-  static constexpr uint32_t kVersion = 6;
-  static constexpr uint32_t kMinVersion = 4;        // the oldest format this build still opens
-  static constexpr page_id_t kCatalogRootPage = 0;  // page 0 is reserved for the catalog chain head
-  // Page 0 reserves magic(4) + total-length(4) + next(4); an overflow page reserves only next(4).
-  static constexpr size_t kRootPayload = PAGE_SIZE - 12;
+  // v6: same bytes, but indexes may be secondary, which an older build would not maintain; v7: same bytes, but
+  // all of them in the chain, with the root page only pointing to it).
+  static constexpr uint32_t kVersion = 7;
+  static constexpr uint32_t kRootPointerVersion = 7;  // the first format whose root page holds no part of the record
+  static constexpr uint32_t kMinVersion = 4;          // the oldest format this build still opens
+  static constexpr page_id_t kCatalogRootPage = 0;    // page 0 is reserved for the catalog chain head
+  // The root page is magic(4), record length(4), first chain page(4), version(4), checksum of the record(8),
+  // checksum of the bytes so far(8). A chain page is the next page(4) and a slice of the record.
+  static constexpr size_t kRootChecksumOffset = 24;
   static constexpr size_t kChainPayload = PAGE_SIZE - 4;
+  // Before v7 the record itself followed the first chain page, which made its version land in the same place.
+  static constexpr size_t kOldRootPayload = PAGE_SIZE - 12;
 
   std::unique_ptr<SingleFileDiskManager> dm_;
   std::unique_ptr<BufferPoolManager> bpm_;
   std::unique_ptr<Catalog> catalog_;
   std::unique_ptr<TransactionManager> txn_manager_;
-  /** The page chain holding the catalog record (page 0 first). Grows as the catalog grows; never shrinks. */
+  /** The page chain that holds the catalog record in the file, without the root page. */
   std::vector<page_id_t> catalog_pages_;
+  /** The checksum of that record; none for a fresh file or one of an older format. */
+  std::optional<uint64_t> saved_checksum_;
   size_t num_frames_;
   /** Commit-ts high-water mark read from the catalog record; seeded into `txn_manager_` after recovery. */
   timestamp_t recovered_commit_ts_{0};

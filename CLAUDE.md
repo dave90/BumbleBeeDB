@@ -283,7 +283,9 @@ Current limitations to keep in mind (several are pinned by tests in `test/e2e/sl
   them: `WHERE col = 5` still scans. INSERT and UPDATE add entries, nothing removes them (readers skip rows that no
   longer match, and an old snapshot may still need them), and a row whose first key column is NULL has no entry.
 - Durability is clean-shutdown only (no WAL yet). Persistent instances write `bb.db` (or `--db`). Closing a database
-  saves it in the newest catalog format (`Database::kVersion`), which older builds refuse to open.
+  saves it in the newest catalog format (`Database::kVersion`), which older builds refuse to open. `Close` writes the
+  pages and a new catalog, syncs, and only then points the root page to that catalog and syncs again; it throws if a write
+  or a sync fails (the shell then exits with 1), and does not write a database nobody changed.
 - Concurrency: MVCC snapshot isolation by default, Serializable via commit-time validation; no
   lock manager. Transaction timeout is GC-driven only (`\gc` / `--txn-timeout`); nothing runs GC
   in the background.

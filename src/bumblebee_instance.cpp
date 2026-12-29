@@ -12,6 +12,8 @@
 
 #include "bumblebee_instance.h"
 
+#include <cstdio>
+#include <exception>
 #include <utility>
 
 #include "common/exception.h"
@@ -46,7 +48,14 @@ BumbleBeeInstance::BumbleBeeInstance(const std::filesystem::path &db_file, Datab
   sessions_.emplace("default", DatabaseInstance::CreateConnection(database_));
 }
 
-BumbleBeeInstance::~BumbleBeeInstance() { Close(); }
+BumbleBeeInstance::~BumbleBeeInstance() {
+  try {
+    Close();
+  } catch (const std::exception &e) {
+    // A destructor cannot throw. A caller that wants to handle the error calls Close() itself.
+    std::fprintf(stderr, "error while closing the database: %s\n", e.what());
+  }
+}
 
 auto BumbleBeeInstance::CurrentConnection() -> Connection & { return *sessions_.at(current_session_); }
 

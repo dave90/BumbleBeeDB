@@ -116,7 +116,7 @@ class BufferPoolManager {
   /** @return The next-new-id high-water mark (ids below this were handed out at some point). */
   auto GetNextPageId() const -> page_id_t { return next_page_id_.load(); }
 
-  /** @return A snapshot of the free list of reclaimed, reusable page ids. */
+  /** @return A snapshot of the free list of reclaimed, reusable page ids. `NewPage` takes the last one first. */
   auto GetFreePages() -> std::vector<page_id_t>;
 
   /** @brief Restore the free list of reusable page ids (on reopen). */
@@ -125,9 +125,8 @@ class BufferPoolManager {
   /**
    * @brief Allocate a fresh page id by bumping the high-water mark only, bypassing the free list.
    *
-   * Used for permanent, self-managed pages (the catalog chain) that must not consume reclaimable ids
-   * — and, because it changes only the fixed-width high-water mark, does not perturb the persisted
-   * free list, so a record that embeds the allocator state keeps a stable size when it grows.
+   * Used for pages the buffer pool never sees (the catalog chain). It changes only the fixed-width
+   * high-water mark, so a record that embeds the allocator state keeps its size.
    */
   auto AllocateRawPageId() -> page_id_t { return next_page_id_.fetch_add(1); }
 
@@ -152,11 +151,14 @@ class BufferPoolManager {
   /** @brief Acquire a read guard, aborting the process if the pool is out of frames. */
   auto ReadPage(page_id_t page_id, AccessType access_type = AccessType::Unknown) -> ReadPageGuard;
 
-  /** @brief Flush a page to disk under its latch. Returns false if the page is not in memory. */
+  /**
+   * @brief Flush a page to disk under its latch.
+   * @return False if the page is not in memory, or if the write failed: the page then stays dirty.
+   */
   auto FlushPage(page_id_t page_id) -> bool;
 
-  /** @brief Flush every in-memory page to disk. */
-  void FlushAllPages();
+  /** @brief Flush every in-memory page to disk. @return False if a write failed: that page stays dirty. */
+  auto FlushAllPages() -> bool;
 
   /** @brief The pin count of a page, or nullopt if it is not in memory. */
   auto GetPinCount(page_id_t page_id) -> std::optional<size_t>;

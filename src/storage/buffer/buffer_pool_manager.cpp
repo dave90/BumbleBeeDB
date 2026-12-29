@@ -343,10 +343,11 @@ auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool {
     replacer_->SetEvictable(frame->frame_id_, false);
   }
 
+  bool ok = true;
   frame->rwlatch_.lock();
   if (frame->is_dirty_) {
-    disk_scheduler_->WritePage(frame->page_id_.value(), frame->data_.get());
-    frame->is_dirty_ = false;
+    ok = disk_scheduler_->WritePage(frame->page_id_.value(), frame->data_.get());
+    frame->is_dirty_ = !ok;
   }
   frame->rwlatch_.unlock();
 
@@ -358,7 +359,7 @@ auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool {
       replacer_->SetEvictable(frame->frame_id_, true);
     }
   }
-  return true;
+  return ok;
 }
 
 auto BufferPoolManager::GetAllPages() -> std::vector<page_id_t> {
@@ -371,10 +372,13 @@ auto BufferPoolManager::GetAllPages() -> std::vector<page_id_t> {
   return pages;
 }
 
-void BufferPoolManager::FlushAllPages() {
+auto BufferPoolManager::FlushAllPages() -> bool {
+  bool ok = true;
   for (auto &page_id : GetAllPages()) {
-    FlushPage(page_id);
+    // A page that left memory since the snapshot was written by its eviction.
+    ok = (FlushPage(page_id) || !GetPinCount(page_id).has_value()) && ok;
   }
+  return ok;
 }
 
 auto BufferPoolManager::GetPinCount(page_id_t page_id) -> std::optional<size_t> {

@@ -12,14 +12,19 @@
 
 #include "database.h"
 
+#include <sys/resource.h>
+
+#include <csignal>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "catalog/column.h"
 #include "catalog/schema.h"
+#include "common/checksum.h"
 #include "common/helper.h"
 #include "concurrency/transaction_manager.h"
 #include "gtest/gtest.h"
@@ -33,6 +38,16 @@ namespace bumblebee {
 
 static auto TempDbPath(const std::string &name) -> std::filesystem::path {
   return std::filesystem::temp_directory_path() / name;
+}
+
+static auto ReadFile(const std::filesystem::path &path) -> std::string {
+  std::ifstream file(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+static void WriteFile(const std::filesystem::path &path, const std::string &bytes) {
+  std::ofstream(path, std::ios::binary | std::ios::trunc)
+      .write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
 static auto TwoColSchema() -> Schema {
@@ -130,7 +145,9 @@ TEST(PersistenceTest, FreeListSurvivesRestart) {
   page_id_t freed = INVALID_PAGE_ID;
   {
     Database db(path, 32);
+    const auto other = db.GetBufferPool().NewPage();
     freed = db.GetBufferPool().NewPage();  // a scratch page
+    db.GetBufferPool().DeletePage(other);  // Close takes a page for the catalog from the front of the list
     db.GetBufferPool().DeletePage(freed);  // reclaim it
     db.Close();
   }
@@ -337,17 +354,161 @@ TEST(PersistenceTest, RejectsCorruptPageList) {
     ASSERT_LT(page, 63);
     db.Close();
   }
-  std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
-  std::string root(PAGE_SIZE, '\0');
-  file.read(root.data(), PAGE_SIZE);
   // Empty location (length 0), 100 rows, 1 page, then the page's id in zigzag form.
   const std::string list{'\0', '\0', '\0', '\0', 100, 1, static_cast<char>(page * 2)};
-  const auto at = root.find(list);
-  ASSERT_NE(at, std::string::npos);
-  file.seekp(static_cast<std::streamoff>(at + list.size() - 1));
-  file.put(static_cast<char>(63 * 2));
-  file.close();
+  auto bytes = ReadFile(path);
+  const auto length = Load<uint32_t>(reinterpret_cast<const_data_ptr_t>(bytes.data() + 4));  // the record's length
+  const auto record = Load<page_id_t>(reinterpret_cast<const_data_ptr_t>(bytes.data() + 8)) * PAGE_SIZE + 4;
+  const auto at = bytes.find(list, record);
+  ASSERT_LT(at, record + length);
+  bytes[at + list.size() - 1] = static_cast<char>(63 * 2);
+  WriteFile(path, bytes);
+  EXPECT_THROW(Database(path, 32), Exception) << "the checksum of the record no longer fits";
+
+  // With checksums that fit, the page list itself has to be refused.
+  Store<uint64_t>(Checksum(bytes.data() + record, length), reinterpret_cast<data_ptr_t>(bytes.data() + 16));
+  Store<uint64_t>(Checksum(bytes.data(), 24), reinterpret_cast<data_ptr_t>(bytes.data() + 24));
+  WriteFile(path, bytes);
   EXPECT_THROW(Database(path, 32), Exception);
+  std::filesystem::remove(path);
+}
+
+// The new catalog is written next to the saved one and the root page switches between them last. So a crash
+// anywhere before that leaves the saved catalog whole: put the old root page back, and the file opens as it was.
+TEST(PersistenceTest, SavedCatalogSurvivesUntilTheRootSwitches) {
+  auto path = TempDbPath("bbdb_persist_switch.db");
+  std::filesystem::remove(path);
+  {
+    Database db(path, 64);
+    for (int i = 0; i < 200; i++) {  // a chain of several pages
+      ASSERT_NE(db.GetCatalog().CreateTable("t" + std::to_string(i), TwoColSchema()), nullptr);
+    }
+    db.Close();
+  }
+  for (int round = 0; round < 4; round++) {
+    const auto before = ReadFile(path);
+    {
+      Database db(path, 64);
+      ASSERT_NE(db.GetCatalog().CreateTable("new" + std::to_string(round), TwoColSchema()), nullptr);
+      db.Close();
+    }
+    const auto after = ReadFile(path);
+    ASSERT_NE(after.substr(0, PAGE_SIZE), before.substr(0, PAGE_SIZE));
+    const auto crashed = TempDbPath("bbdb_persist_switch_crashed.db");
+    WriteFile(crashed, before.substr(0, PAGE_SIZE) + after.substr(PAGE_SIZE));
+    {
+      Database db(crashed, 64);
+      EXPECT_NE(db.GetCatalog().GetTable("t0"), nullptr);
+      EXPECT_NE(db.GetCatalog().GetTable("t199"), nullptr);
+      EXPECT_EQ(db.GetCatalog().GetTable("new" + std::to_string(round)), nullptr);
+    }
+    std::filesystem::remove(crashed);
+  }
+  std::filesystem::remove(path);
+}
+
+// The pages of the catalog a close replaces are used again, so closing over and over does not grow the file.
+TEST(PersistenceTest, RepeatedClosesReuseCatalogPages) {
+  auto path = TempDbPath("bbdb_persist_reuse.db");
+  std::filesystem::remove(path);
+  page_id_t high_water = INVALID_PAGE_ID;
+  for (int round = 0; round < 12; round++) {
+    Database db(path, 64);
+    if (round == 0) {
+      for (int i = 0; i < 200; i++) {
+        ASSERT_NE(db.GetCatalog().CreateTable("t" + std::to_string(i), TwoColSchema()), nullptr);
+      }
+    }
+    AppendRows(*db.GetCatalog().GetTable("t0")->storage_, TwoColSchema(), {{round, "x"}});
+    if (round == 3) {
+      high_water = db.GetBufferPool().GetNextPageId();
+    }
+    if (round > 3) {
+      EXPECT_EQ(db.GetBufferPool().GetNextPageId(), high_water) << "in round " << round;
+    }
+    db.Close();
+  }
+  std::filesystem::remove(path);
+}
+
+// Closing a database nobody changed leaves the file alone, and so does not pay for the syncs.
+TEST(PersistenceTest, UnchangedDatabaseIsNotWritten) {
+  auto path = TempDbPath("bbdb_persist_unchanged.db");
+  std::filesystem::remove(path);
+  {
+    Database db(path, 32);
+    auto t = db.GetCatalog().CreateTable("t", TwoColSchema());
+    AppendRows(*t->storage_, t->schema_, {{1, "one"}});
+  }
+  const auto before = ReadFile(path);
+  {
+    Database db(path, 32);
+    EXPECT_EQ(ScanAll(*db.GetCatalog().GetTable("t")->storage_, TwoColSchema()).size(), 1U);
+  }
+  EXPECT_EQ(ReadFile(path), before);
+  {
+    Database db(path, 32);
+    AppendRows(*db.GetCatalog().GetTable("t")->storage_, TwoColSchema(), {{2, "two"}});
+  }
+  EXPECT_NE(ReadFile(path), before);
+  std::filesystem::remove(path);
+}
+
+// A page that cannot be written is reported by Close, which must not switch to the new catalog then.
+TEST(PersistenceTest, CloseReportsFailedWrites) {
+  auto path = TempDbPath("bbdb_persist_failed.db");
+  std::filesystem::remove(path);
+  {
+    Database db(path, 32);
+    ASSERT_NE(db.GetCatalog().CreateTable("t", TwoColSchema()), nullptr);
+    db.Close();
+  }
+  const auto before = ReadFile(path);
+  Database db(path, 32);
+  ASSERT_NE(db.GetCatalog().CreateTable("u", TwoColSchema()), nullptr);
+
+  // Make every write to the file fail, as on a full disk: no file may grow past, or be written after, byte 1.
+  rlimit old_limit{};
+  ASSERT_EQ(getrlimit(RLIMIT_FSIZE, &old_limit), 0);
+  auto *old_handler = std::signal(SIGXFSZ, SIG_IGN);
+  rlimit limit = old_limit;
+  limit.rlim_cur = 1;
+  ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &limit), 0);
+  bool threw = false;
+  try {
+    db.Close();
+  } catch (const Exception &) {
+    threw = true;
+  }
+  ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &old_limit), 0);
+  std::signal(SIGXFSZ, old_handler);
+
+  EXPECT_TRUE(threw);
+  EXPECT_EQ(ReadFile(path), before);
+  EXPECT_NO_THROW(db.Close()) << "a failed close is not tried again";
+  EXPECT_EQ(ReadFile(path), before);
+  std::filesystem::remove(path);
+}
+
+// A flipped bit anywhere in the catalog is found when the file is opened.
+TEST(PersistenceTest, RejectsDamagedCatalog) {
+  auto path = TempDbPath("bbdb_persist_damaged.db");
+  std::filesystem::remove(path);
+  {
+    Database db(path, 32);
+    ASSERT_NE(db.GetCatalog().CreateTable("t", TwoColSchema()), nullptr);
+    db.Close();
+  }
+  const auto good = ReadFile(path);
+  const auto chain = static_cast<size_t>(Load<page_id_t>(reinterpret_cast<const_data_ptr_t>(good.data() + 8)));
+  for (const size_t at : {size_t{4}, size_t{8}, size_t{16}, size_t{24}, chain * PAGE_SIZE, chain * PAGE_SIZE + 20}) {
+    auto bad = good;
+    bad[at] = static_cast<char>(bad[at] ^ 1);
+    WriteFile(path, bad);
+    EXPECT_THROW(Database(path, 32), Exception) << "at byte " << at;
+  }
+  WriteFile(path, good);
+  EXPECT_NO_THROW(Database(path, 32));
   std::filesystem::remove(path);
 }
 

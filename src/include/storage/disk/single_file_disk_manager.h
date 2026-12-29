@@ -43,6 +43,13 @@ class SingleFileDiskManager : public DiskManager {
 
   auto DeletePage(page_id_t page_id) -> void override;
 
+  /**
+   * @brief Force every page written so far to stable storage, so that it survives a power cut.
+   * @return False if the device reported an error. What was written since the last call may then be lost, and
+   *         calling again does not tell: the kernel reports a failed write-back once.
+   */
+  auto Sync() -> bool;
+
   /** @brief Close the file. Safe to call more than once, but not while a page is read or written. */
   void ShutDown();
 
@@ -69,6 +76,9 @@ class SingleFileDiskManager : public DiskManager {
 
   /** Lets one writer at a time grow the file. */
   std::mutex grow_latch_;
+
+  /** The folder whose entry for a file created here is not on stable storage yet, else empty. */
+  std::filesystem::path unsynced_folder_;
 
   /** The open file, or -1 once closed. */
   int fd_{-1};
