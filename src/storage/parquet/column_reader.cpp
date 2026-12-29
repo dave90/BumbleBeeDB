@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <stdexcept>
 
 #include "miniz/miniz_wrapper.hpp"
 #include "storage/parquet/boolean_column_reader.h"
@@ -141,6 +142,7 @@ auto ColumnReader::CreateReader(ParquetReader &reader, const LogicalType &type_l
 void ColumnReader::PrepareRead(idx_t &skip) {
   dict_decoder_.reset();
   defined_decoder_.reset();
+  boolean_decoder_.reset();
   block_.reset();
 
   PageHeader page_hdr;
@@ -161,7 +163,7 @@ void ColumnReader::PrepareRead(idx_t &skip) {
   // Dictionary pages are moved into the dictionary and live for the whole row group, so they
   // are allocated fresh; only per-page data buffers are drawn from the pool.
   const bool poolable = page_hdr.type != PageType::DICTIONARY_PAGE;
-  PreparePage(page_hdr.compressed_page_size, page_hdr.uncompressed_page_size, poolable);
+  PreparePage(page_hdr, poolable);
 
   switch (page_hdr.type) {
     case PageType::DATA_PAGE_V2:
@@ -194,8 +196,68 @@ auto ColumnReader::AcquireDecompressed(idx_t size) -> std::shared_ptr<Resizeable
   return buf;
 }
 
-void ColumnReader::PreparePage(idx_t compressed_page_size, idx_t uncompressed_page_size, bool poolable) {
+/** @brief Decompress `size` bytes at `data` into exactly `out_size` bytes at `out`, or throw. */
+static void Decompress(CompressionCodec::type codec, const char *data, idx_t size, char *out, idx_t out_size) {
+  switch (codec) {
+    case CompressionCodec::GZIP: {
+      MiniZStream s;
+      try {
+        s.decompress(data, size, out, out_size);
+      } catch (const std::runtime_error &e) {
+        // The wrapper throws a plain runtime_error, which nothing above a query catches.
+        throw Exception(std::string("GZIP decompression failure: ") + e.what());
+      }
+      break;
+    }
+    case CompressionCodec::SNAPPY: {
+      // RawUncompress trusts the length in the data: compare it with the room there is.
+      size_t length = 0;
+      if (!snappy::GetUncompressedLength(data, size, &length) || length != out_size ||
+          !snappy::RawUncompress(data, size, out)) {
+        throw Exception("Snappy decompression failure");
+      }
+      break;
+    }
+    case CompressionCodec::ZSTD: {
+      auto res = ZSTD_decompress(out, out_size, data, size);
+      if (ZSTD_isError(res) || res != static_cast<size_t>(out_size)) {
+        throw Exception("ZSTD decompression failure");
+      }
+      break;
+    }
+    default: {
+      std::stringstream codec_name;
+      codec_name << codec;
+      throw NotImplementedException("Unsupported compression codec \"" + codec_name.str() +
+                                    "\". Supported options are uncompressed, gzip, snappy or zstd");
+    }
+  }
+}
+
+void ColumnReader::PreparePage(const PageHeader &page_hdr, bool poolable) {
   auto &trans = reinterpret_cast<ThriftFileTransport &>(*protocol_->getTransport());
+  if (page_hdr.compressed_page_size < 0 || page_hdr.uncompressed_page_size < 0) {
+    throw Exception("Invalid page size in page header (corrupt page?)");
+  }
+  const auto compressed_size = static_cast<idx_t>(page_hdr.compressed_page_size);
+  const auto uncompressed_size = static_cast<idx_t>(page_hdr.uncompressed_page_size);
+
+  // A version 2 page starts with its levels, which are never compressed. The values after them may be left
+  // uncompressed too, whatever the codec of the column.
+  idx_t levels_size = 0;
+  bool compressed = chunk_->meta_data.codec != CompressionCodec::UNCOMPRESSED;
+  if (page_hdr.type == PageType::DATA_PAGE_V2) {
+    const auto &v2 = page_hdr.data_page_header_v2;
+    if (v2.repetition_levels_byte_length < 0 || v2.definition_levels_byte_length < 0) {
+      throw Exception("Invalid level size in page header (corrupt page?)");
+    }
+    levels_size =
+        static_cast<idx_t>(v2.repetition_levels_byte_length) + static_cast<idx_t>(v2.definition_levels_byte_length);
+    if (levels_size > compressed_size || levels_size > uncompressed_size) {
+      throw Exception("Invalid level size in page header (corrupt page?)");
+    }
+    compressed = compressed && v2.is_compressed;
+  }
 
   // Decompressing every page into a freshly allocated buffer faults in a new OS page every
   // 4 KiB of output; reuse buffers across pages so their pages stay resident:
@@ -204,52 +266,28 @@ void ColumnReader::PreparePage(idx_t compressed_page_size, idx_t uncompressed_pa
   //  - decompressed data-page buffers are referenced zero-copy by string columns, so they are
   //    drawn from a pool that hands back only buffers no live chunk still holds; dictionary
   //    pages (poolable == false) live for the whole row group and are allocated fresh.
-  if (chunk_->meta_data.codec == CompressionCodec::UNCOMPRESSED) {
-    // Uncompressed: the read buffer is the data buffer (referenced).
-    block_ = poolable ? AcquireDecompressed(compressed_page_size + 1)
-                      : std::make_shared<ResizeableBuffer>(reader_.allocator_, compressed_page_size + 1);
-    trans.read(reinterpret_cast<uint8_t *>(block_->ptr_), compressed_page_size);
+  const idx_t block_size = compressed ? uncompressed_size : compressed_size;
+  auto block = poolable ? AcquireDecompressed(block_size + 1)
+                        : std::make_shared<ResizeableBuffer>(reader_.allocator_, block_size + 1);
+  if (!compressed) {
+    // The read buffer is the data buffer (referenced).
+    trans.read(reinterpret_cast<uint8_t *>(block->ptr_), compressed_size);
+    block_ = std::move(block);
     return;
   }
 
-  compressed_buffer_.Resize(reader_.allocator_, compressed_page_size + 1);
-  trans.read(reinterpret_cast<uint8_t *>(compressed_buffer_.ptr_), compressed_page_size);
-
-  std::shared_ptr<ResizeableBuffer> unpacked_block =
-      poolable ? AcquireDecompressed(uncompressed_page_size + 1)
-               : std::make_shared<ResizeableBuffer>(reader_.allocator_, uncompressed_page_size + 1);
-
-  switch (chunk_->meta_data.codec) {
-    case CompressionCodec::GZIP: {
-      MiniZStream s;
-      s.decompress(compressed_buffer_.ptr_, compressed_page_size, unpacked_block->ptr_, uncompressed_page_size);
-      block_ = std::move(unpacked_block);
-      break;
-    }
-    case CompressionCodec::SNAPPY: {
-      auto res = snappy::RawUncompress(compressed_buffer_.ptr_, compressed_page_size, unpacked_block->ptr_);
-      if (!res) {
-        throw Exception("Snappy decompression failure");
-      }
-      block_ = std::move(unpacked_block);
-      break;
-    }
-    case CompressionCodec::ZSTD: {
-      auto res = ZSTD_decompress(unpacked_block->ptr_, uncompressed_page_size, compressed_buffer_.ptr_,
-                                 compressed_page_size);
-      if (ZSTD_isError(res) || res != static_cast<size_t>(uncompressed_page_size)) {
-        throw Exception("ZSTD decompression failure");
-      }
-      block_ = std::move(unpacked_block);
-      break;
-    }
-    default: {
-      std::stringstream codec_name;
-      codec_name << chunk_->meta_data.codec;
-      throw NotImplementedException("Unsupported compression codec \"" + codec_name.str() +
-                                    "\". Supported options are uncompressed, gzip, snappy or zstd");
-    }
+  if (levels_size > 0) {
+    trans.read(reinterpret_cast<uint8_t *>(block->ptr_), levels_size);
   }
+  const idx_t values_size = compressed_size - levels_size;
+  compressed_buffer_.Resize(reader_.allocator_, values_size + 1);
+  trans.read(reinterpret_cast<uint8_t *>(compressed_buffer_.ptr_), values_size);
+  // A page of NULLs only may have no values at all, and then not even an empty compressed stream.
+  if (uncompressed_size > levels_size) {
+    Decompress(chunk_->meta_data.codec, compressed_buffer_.ptr_, values_size, block->ptr_ + levels_size,
+               uncompressed_size - levels_size);
+  }
+  block_ = std::move(block);
 }
 
 static auto ComputeBitWidth(idx_t val) -> uint8_t {
@@ -303,6 +341,17 @@ void ColumnReader::PrepareDataPage(PageHeader &page_hdr) {
       dict_decoder_ =
           std::make_unique<RleBpDecoder>(reinterpret_cast<const uint8_t *>(block_->ptr_), block_->len_, dict_width);
       block_->Inc(block_->len_);
+      break;
+    }
+    case Encoding::RLE: {
+      // Only booleans use it for values. The runs come after their length in bytes.
+      if (schema_.type != Type::BOOLEAN || logical_type_.GetTypeId() != LogicalTypeId::BOOLEAN) {
+        throw NotImplementedException("Unsupported page encoding");
+      }
+      const auto length = block_->Read<uint32_t>();
+      block_->Available(length);
+      boolean_decoder_ = std::make_unique<RleBpDecoder>(reinterpret_cast<const uint8_t *>(block_->ptr_), length, 1);
+      block_->Inc(length);
       break;
     }
     case Encoding::PLAIN:

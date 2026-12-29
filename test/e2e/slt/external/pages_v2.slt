@@ -1,0 +1,91 @@
+# Version 2 data pages, the default of pyarrow since 27: the levels at the start of a page are never compressed,
+# and the values after them may be left uncompressed. One file per codec with the same rows, told apart by `codec`.
+# fixture: pages_v2_none.parquet pages_v2_snappy.parquet pages_v2_zstd.parquet pages_v2_gzip.parquet
+
+statement ok
+CREATE TABLE x () WITH (format='parquet', location='${TMPDIR}');
+
+# Every column of every codec. `r` is stored uncompressed (is_compressed = false), `z` is all NULL.
+query rowsort
+SELECT codec, COUNT(*), SUM(id), SUM(r), COUNT(n), SUM(n), COUNT(z) FROM x GROUP BY codec;
+----
+'gzip' 3000 4498500 -474630396 2571 127258 0
+'none' 3000 4498500 -474630396 2571 127258 0
+'snappy' 3000 4498500 -474630396 2571 127258 0
+'zstd' 3000 4498500 -474630396 2571 127258 0
+
+query rowsort
+SELECT codec, COUNT(s), COUNT(DISTINCT s), COUNT(p), COUNT(DISTINCT p), MIN(p), MAX(p) FROM x GROUP BY codec;
+----
+'gzip' 2400 40 2250 2250 'row-1' 'row-999'
+'none' 2400 40 2250 2250 'row-1' 'row-999'
+'snappy' 2400 40 2250 2250 'row-1' 'row-999'
+'zstd' 2400 40 2250 2250 'row-1' 'row-999'
+
+# Booleans are run-length encoded.
+query rowsort
+SELECT codec, b, nb, COUNT(*), SUM(id) FROM x GROUP BY codec, b, nb;
+----
+'gzip' false NULL 151 230582
+'gzip' false false 1516 2318918
+'gzip' true NULL 122 177826
+'gzip' true true 1211 1771174
+'none' false NULL 151 230582
+'none' false false 1516 2318918
+'none' true NULL 122 177826
+'none' true true 1211 1771174
+'snappy' false NULL 151 230582
+'snappy' false false 1516 2318918
+'snappy' true NULL 122 177826
+'snappy' true true 1211 1771174
+'zstd' false NULL 151 230582
+'zstd' false false 1516 2318918
+'zstd' true NULL 122 177826
+'zstd' true true 1211 1771174
+
+# Few rows left by the filter: the other columns skip to them, inside a page and over whole pages.
+query rowsort
+SELECT codec, id, r, n, s, p, b, nb, z FROM x WHERE id >= 1209 AND id < 1212;
+----
+'gzip' 1209 872264937 9 'v9' 'row-1209' true true NULL
+'gzip' 1210 -768266598 10 NULL 'row-1210' false NULL NULL
+'gzip' 1211 1886169163 NULL 'v11' 'row-1211' false false NULL
+'none' 1209 872264937 9 'v9' 'row-1209' true true NULL
+'none' 1210 -768266598 10 NULL 'row-1210' false NULL NULL
+'none' 1211 1886169163 NULL 'v11' 'row-1211' false false NULL
+'snappy' 1209 872264937 9 'v9' 'row-1209' true true NULL
+'snappy' 1210 -768266598 10 NULL 'row-1210' false NULL NULL
+'snappy' 1211 1886169163 NULL 'v11' 'row-1211' false false NULL
+'zstd' 1209 872264937 9 'v9' 'row-1209' true true NULL
+'zstd' 1210 -768266598 10 NULL 'row-1210' false NULL NULL
+'zstd' 1211 1886169163 NULL 'v11' 'row-1211' false false NULL
+
+query rowsort
+SELECT codec, id, r, n, s, p, b, nb, z FROM x WHERE p = 'row-1777' OR p = 'row-2999';
+----
+'gzip' 1777 1058256289 77 'v27' 'row-1777' false false NULL
+'gzip' 2999 2078447751 99 'v49' 'row-2999' false false NULL
+'none' 1777 1058256289 77 'v27' 'row-1777' false false NULL
+'none' 2999 2078447751 99 'v49' 'row-2999' false false NULL
+'snappy' 1777 1058256289 77 'v27' 'row-1777' false false NULL
+'snappy' 2999 2078447751 99 'v49' 'row-2999' false false NULL
+'zstd' 1777 1058256289 77 'v27' 'row-1777' false false NULL
+'zstd' 2999 2078447751 99 'v49' 'row-2999' false false NULL
+
+# Tested once per dictionary entry.
+query rowsort
+SELECT codec, COUNT(*), SUM(id), SUM(r) FROM x WHERE s = 'v13' AND nb GROUP BY codec;
+----
+'gzip' 25 35675 -2738135829
+'none' 25 35675 -2738135829
+'snappy' 25 35675 -2738135829
+'zstd' 25 35675 -2738135829
+
+# A filter on the booleans themselves.
+query rowsort
+SELECT codec, COUNT(*), SUM(id) FROM x WHERE nb IS NULL AND b GROUP BY codec;
+----
+'gzip' 122 177826
+'none' 122 177826
+'snappy' 122 177826
+'zstd' 122 177826
