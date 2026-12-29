@@ -293,7 +293,11 @@ void Database::SerializeCatalog(ByteWriter &w, const std::vector<page_id_t> &fre
   // row already on disk; restored via TransactionManager::SetLastCommitTs on reopen.
   w.PutI64(last_commit_ts);
 
+  // In a fixed order: the catalog's is that of a hash map, which differs after every open. The same catalog has
+  // to give the same bytes, or `Close` would take it for a changed one.
+  const auto by_oid = [](const auto &a, const auto &b) { return a->oid_ < b->oid_; };
   auto tables = catalog_->GetTables();
+  std::sort(tables.begin(), tables.end(), by_oid);
   w.PutU32(static_cast<uint32_t>(tables.size()));
   for (const auto &t : tables) {
     w.PutU32(t->oid_);
@@ -328,6 +332,7 @@ void Database::SerializeCatalog(ByteWriter &w, const std::vector<page_id_t> &fre
   }
 
   auto indexes = catalog_->GetIndexes();
+  std::sort(indexes.begin(), indexes.end(), by_oid);
   w.PutU32(static_cast<uint32_t>(indexes.size()));
   for (const auto &idx : indexes) {
     w.PutU32(idx->oid_);

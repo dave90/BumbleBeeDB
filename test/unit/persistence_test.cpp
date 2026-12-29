@@ -440,6 +440,11 @@ TEST(PersistenceTest, UnchangedDatabaseIsNotWritten) {
     Database db(path, 32);
     auto t = db.GetCatalog().CreateTable("t", TwoColSchema());
     AppendRows(*t->storage_, t->schema_, {{1, "one"}});
+    for (int i = 0; i < 20; i++) {  // enough tables and indexes for the catalog's hash maps to reorder them
+      const auto name = "t" + std::to_string(i);
+      ASSERT_NE(db.GetCatalog().CreateTable(name, TwoColSchema()), nullptr);
+      ASSERT_NE(db.GetCatalog().CreateIndex<8>(name + "_idx", name, {0}), NULL_INDEX_INFO);
+    }
   }
   const auto before = ReadFile(path);
   {
@@ -495,6 +500,17 @@ TEST(PersistenceTest, CloseReportsFailedWrites) {
   EXPECT_EQ(ReadFile(path), before);
   EXPECT_NO_THROW(db.Close()) << "a failed close is not tried again";
   EXPECT_EQ(ReadFile(path), before);
+  std::filesystem::remove(path);
+}
+
+// A file that is not a database is refused and left as it was, also when it is shorter than a page.
+TEST(PersistenceTest, RefusesOtherFiles) {
+  auto path = TempDbPath("bbdb_persist_other.db");
+  for (const auto &text : {std::string("not a database"), std::string(3 * PAGE_SIZE + 5, 'x')}) {
+    WriteFile(path, text);
+    EXPECT_THROW(Database(path, 32), Exception);
+    EXPECT_EQ(ReadFile(path), text);
+  }
   std::filesystem::remove(path);
 }
 

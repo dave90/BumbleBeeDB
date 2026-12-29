@@ -66,7 +66,7 @@ class SingleFileDiskManager : public DiskManager {
    */
   auto EnsureCapacity(page_id_t page_id) -> bool;
 
-  /** @brief Set the file's size, in pages. @return False, with errno set, on an error. */
+  /** @brief Set the file's size, in pages. @return False on an error. */
   auto Resize(size_t pages) -> bool;
 
   /** @brief Write one whole page at its offset. @return False on an I/O error. */
@@ -75,7 +75,7 @@ class SingleFileDiskManager : public DiskManager {
   std::atomic<int> num_writes_{0};
 
   /** The number of pages the file is currently sized for. Doubles on demand; never shrinks. */
-  std::atomic<size_t> page_capacity_{DEFAULT_DB_IO_SIZE};
+  std::atomic<size_t> page_capacity_{0};
 
   /** Lets one writer at a time grow the file. */
   std::mutex grow_latch_;

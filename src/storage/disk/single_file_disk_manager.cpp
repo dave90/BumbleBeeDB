@@ -53,18 +53,12 @@ SingleFileDiskManager::SingleFileDiskManager(const std::filesystem::path &db_fil
   }
 
   // Adopt an existing file's size so a reopened database is NOT truncated (positional offsets mean the
-  // file already holds every page N at N*PAGE_SIZE). Grow to the default minimum, but never shrink.
+  // file already holds every page N at N*PAGE_SIZE). Only a write grows it: opening a file that turns out
+  // not to be a database must leave it as it was.
   const auto file_size = GetDbFileSize();
-  page_capacity_ = std::max<size_t>(DEFAULT_DB_IO_SIZE, file_size / PAGE_SIZE);
+  page_capacity_ = file_size / PAGE_SIZE;
   if (file_size == 0) {
     unsynced_folder_ = db_file.has_parent_path() ? db_file.parent_path() : std::filesystem::path(".");
-  }
-  if (file_size < page_capacity_ * PAGE_SIZE) {
-    if (!Resize(page_capacity_)) {
-      const std::string reason = std::strerror(errno);
-      ShutDown();  // no destructor runs for a constructor that throws
-      throw Exception("can't resize db file: " + reason);
-    }
   }
 }
 
@@ -109,6 +103,7 @@ auto SingleFileDiskManager::EnsureCapacity(page_id_t page_id) -> bool {
   if (needed <= capacity) {
     return true;  // another writer grew the file meanwhile
   }
+  capacity = std::max<size_t>(capacity, DEFAULT_DB_IO_SIZE);
   while (capacity < needed) {
     capacity *= 2;
   }
