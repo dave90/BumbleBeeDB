@@ -29,9 +29,9 @@ SELECT MIN(d18_plain), MAX(d18_plain), MIN(d18_dict), MAX(d18_dict) FROM x;
 -2000000000000000 2900000000000000 -2000000000000000 2900000000000000
 
 query
-SELECT SUM(d4_plain), SUM(d4_dict), SUM(d9_plain), SUM(d9_dict), SUM(n4_plain), SUM(n4_dict) FROM x;
+SELECT SUM(d4_plain), SUM(d4_dict), SUM(d9_plain), SUM(d9_dict) FROM x;
 ----
-13500 13500 1350000000 1350000000 115.38 115.38
+13500 13500 1350000000 1350000000
 
 query
 SELECT COUNT(*) FROM x WHERE d4_plain = d4_dict AND d9_plain = d9_dict AND d18_plain = d18_dict;

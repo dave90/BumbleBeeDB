@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "common/bswap.h"
 #include "storage/parquet/templated_column_reader.h"
 
 namespace bumblebee {
@@ -92,24 +93,28 @@ struct DecimalParquetValueConversion {
    * @return The value; throws when it does not fit in PHYSICAL_TYPE.
    */
   static auto ReadBigEndian(const uint8_t *bytes, idx_t byte_len) -> PHYSICAL_TYPE {
-    const uint8_t sign = (bytes[0] & 0x80) != 0 ? 0xFF : 0;
-    idx_t pos = 0;
-    if (byte_len > sizeof(PHYSICAL_TYPE)) {
-      // The bytes left out must only repeat the sign, and so must the first bit that is kept.
-      const idx_t extra = byte_len - sizeof(PHYSICAL_TYPE);
-      uint8_t lost = (bytes[extra] ^ sign) & 0x80;
-      for (; pos < extra; pos++) {
-        lost |= bytes[pos] ^ sign;
+    int64_t value = (bytes[0] & 0x80) != 0 ? -1 : 0;
+    bool fits = true;
+    if (byte_len < sizeof(int64_t)) {
+      for (idx_t i = 0; i < byte_len; i++) {
+        value = static_cast<int64_t>((static_cast<uint64_t>(value) << 8) | bytes[i]);
       }
-      if (lost != 0) {
-        throw Exception("Parquet reader: DECIMAL value out of range for the precision of its column");
+    } else {
+      // The last 8 bytes at once. The bytes before them must only repeat the sign, and so must the first bit kept.
+      const idx_t extra = byte_len - sizeof(int64_t);
+      const auto sign = static_cast<uint8_t>(value);
+      value = BSwap(Load<int64_t>(bytes + extra));
+      uint8_t lost = extra > 0 ? (bytes[extra] ^ sign) & 0x80 : 0;
+      for (idx_t i = 0; i < extra; i++) {
+        lost |= bytes[i] ^ sign;
       }
+      fits = lost == 0;
     }
-    uint64_t value = sign != 0 ? ~uint64_t{0} : 0;
-    for (; pos < byte_len; pos++) {
-      value = (value << 8) | bytes[pos];
+    const auto result = static_cast<PHYSICAL_TYPE>(value);
+    if (!fits || result != value) {
+      throw Exception("Parquet reader: DECIMAL value out of range for the precision of its column");
     }
-    return static_cast<PHYSICAL_TYPE>(value);
+    return result;
   }
 
   static void PlainSkip(ByteBuffer &plain_data, ColumnReader &reader) {
