@@ -138,7 +138,7 @@ auto Planner::PlanJoinRef(const BoundJoinRef &table_ref) -> AbstractPlanNodeRef 
   auto [_, join_condition] = PlanExpression(*table_ref.condition_, {left, right});
   return std::make_shared<NestedLoopJoinPlanNode>(
       std::make_shared<Schema>(NestedLoopJoinPlanNode::InferJoinSchema(*left, *right)), std::move(left),
-      std::move(right), std::move(join_condition), table_ref.join_type_);
+      std::move(right), PlanCondition(std::move(join_condition)), table_ref.join_type_);
 }
 
 auto Planner::PlanRightJoin(const BoundExpression &condition, AbstractPlanNodeRef left, AbstractPlanNodeRef right)
@@ -155,7 +155,7 @@ auto Planner::PlanRightJoin(const BoundExpression &condition, AbstractPlanNodeRe
     columns.push_back(std::make_shared<ColumnValueExpression>(0, source, join_schema->GetColumn(source)));
   }
   auto join = std::make_shared<NestedLoopJoinPlanNode>(std::move(join_schema), std::move(right), std::move(left),
-                                                       std::move(join_condition), JoinType::LEFT);
+                                                       PlanCondition(std::move(join_condition)), JoinType::LEFT);
   return std::make_shared<ProjectionPlanNode>(std::move(output_schema), std::move(columns), std::move(join));
 }
 

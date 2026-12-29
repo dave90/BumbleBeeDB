@@ -487,4 +487,35 @@ TEST_F(VectorOperationsCastTest, NumberIntoBoolean) {
   check(LogicalTypeId::DOUBLE, {Value(0.0), Value(-0.0), Value(0.5), Value(1e300)}, {0, 0, 1, 1});
 }
 
+TEST_F(VectorOperationsCastTest, BooleanIntoString) {
+  Vector input(LogicalType(LogicalTypeId::BOOLEAN), 3);
+  input.SetValue(0, Value(true));
+  input.SetValue(1, Value(false));
+  input.SetValue(2, Value::Null(LogicalType(LogicalTypeId::BOOLEAN)));
+  Vector result(LogicalType(LogicalTypeId::STRING), 3);
+  EXPECT_TRUE(VectorOperations::TryCast(input, result, 3, nullptr));
+  EXPECT_EQ(result.GetValue(0).GetString(), "true");
+  EXPECT_EQ(result.GetValue(1).GetString(), "false");
+  EXPECT_TRUE(result.GetValue(2).IsNull());
+}
+
+TEST_F(VectorOperationsCastTest, DecimalIntoBoolean) {
+  for (const int width : {4, 9, 18}) {
+    const auto type = LogicalType::Decimal(width, 2);
+    Vector text(LogicalType(LogicalTypeId::STRING), 4);
+    text.SetValue(0, Value(std::string("0.01")));
+    text.SetValue(1, Value(std::string("0.00")));
+    text.SetValue(2, Value(std::string("-2.56")));
+    text.SetValue(3, Value::Null(LogicalType(LogicalTypeId::STRING)));
+    Vector input(type, 4);
+    ASSERT_TRUE(VectorOperations::TryCast(text, input, 4, nullptr));
+    Vector result(LogicalType(LogicalTypeId::BOOLEAN), 4);
+    EXPECT_TRUE(VectorOperations::TryCast(input, result, 4, nullptr));
+    EXPECT_EQ(result.GetValue(0).GetAs<uint8_t>(), 1);
+    EXPECT_EQ(result.GetValue(1).GetAs<uint8_t>(), 0);
+    EXPECT_EQ(result.GetValue(2).GetAs<uint8_t>(), 1);
+    EXPECT_TRUE(result.GetValue(3).IsNull());
+  }
+}
+
 }  // namespace bumblebee

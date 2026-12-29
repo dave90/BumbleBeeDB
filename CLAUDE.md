@@ -238,7 +238,10 @@ DISTINCT, ORDER BY (multi-key ASC/DESC), LIMIT / OFFSET, subqueries, BEGIN/COMMI
 otherwise), EXPLAIN (incl. physical), VARCHAR/INT/BIGINT/DECIMAL/DATE/TIMESTAMP/... types, NULLs,
 `CAST(x AS T)` / `x::T` (strict: failed conversions error), string literals coercing into
 DATE/TIMESTAMP columns and predicates, `true` / `false` (the parser writes them as `CAST('t' AS BOOLEAN)`; a string
-casts to BOOLEAN only from `true`/`t`/`1` and `false`/`f`/`0`, in any case; a number is true unless it is 0).
+casts to BOOLEAN only from `true`/`t`/`1` and `false`/`f`/`0`, in any case; a number is true unless it is 0;
+cast to a string it is `true` or `false`).
+A string compared with a BOOLEAN is cast to BOOLEAN, strictly. Conditions (WHERE, HAVING, ON, operands of AND/OR) go
+through `Planner::PlanCondition`, which casts them to BOOLEAN: the executor reads a condition as one byte per row.
 Scalar functions: `lower`, `upper`, `length` (characters),
 `extract(part FROM x)` / `date_part`, `date_trunc` (the unit must be a string literal), `to_timestamp`
 (whole Unix seconds, UTC), `regexp_replace(str, pattern, replacement [, options])` (RE2, vendored in

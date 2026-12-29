@@ -179,6 +179,18 @@ TEST(ValueTest, CastAs) {
   EXPECT_EQ(i.CastAs(LogicalTypeId::DOUBLE).GetAs<double>(), 1.0);
 }
 
+// CastAs has to agree with the cast kernel: VALUES lists and the optimizer's IsPredicateTrue go through it.
+TEST(ValueTest, CastAsBoolean) {
+  const auto cast = [](const Value &value) { return value.CastAs(LogicalTypeId::BOOLEAN).GetAs<uint8_t>(); };
+  EXPECT_EQ(cast(Value{0.5}), 1);
+  EXPECT_EQ(cast(Value{0.0}), 0);
+  EXPECT_EQ(cast(Value{static_cast<int32_t>(256)}), 1);
+  EXPECT_EQ(cast(Value{std::string("TRUE")}), 1);
+  EXPECT_EQ(cast(Value{std::string("f")}), 0);
+  EXPECT_THROW(cast(Value{std::string("maybe")}), ExecutionException);
+  EXPECT_EQ(Value{true}.CastAs(LogicalTypeId::STRING).GetString(), "true");
+}
+
 TEST(ValueTest, CastNullStaysNull) {
   auto n = Value::Null(LogicalTypeId::INTEGER);
   auto cast = n.CastAs(LogicalTypeId::BIGINT);
@@ -212,6 +224,19 @@ TEST(ValueTest, ScalarHasNoChildren) {
 
 // A temporal type must absorb a string in a comparison: '1995-01-01' vs a DATE column coerces the
 // LITERAL to DATE — resolving to STRING instead would format every date of the column per row.
+TEST(LogicalTypeTest, CommonTypeOfBoolean) {
+  const LogicalType boolean{LogicalTypeId::BOOLEAN};
+  const LogicalType str{LogicalTypeId::STRING};
+  EXPECT_EQ(LogicalType::CommonType(boolean, str).GetTypeId(), LogicalTypeId::BOOLEAN);
+  EXPECT_EQ(LogicalType::CommonType(str, boolean).GetTypeId(), LogicalTypeId::BOOLEAN);
+  // Numbers absorb a BOOLEAN, in either order.
+  for (const auto id :
+       {LogicalTypeId::TINYINT, LogicalTypeId::UTINYINT, LogicalTypeId::INTEGER, LogicalTypeId::DOUBLE}) {
+    EXPECT_EQ(LogicalType::CommonType(boolean, LogicalType{id}).GetTypeId(), id);
+    EXPECT_EQ(LogicalType::CommonType(LogicalType{id}, boolean).GetTypeId(), id);
+  }
+}
+
 TEST(LogicalTypeTest, CommonTypeTemporalAbsorbsString) {
   const LogicalType str{LogicalTypeId::STRING};
   const LogicalType date{LogicalTypeId::DATE};

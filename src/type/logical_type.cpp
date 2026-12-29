@@ -376,6 +376,10 @@ auto LogicalType::CommonType(const LogicalType &lhs, const LogicalType &rhs) -> 
     if (has(LogicalTypeId::TIMESTAMP)) {
       return LogicalTypeId::TIMESTAMP;
     }
+    // So does a BOOLEAN: 'true', 't' and '1' are one value, which comparing strings would tell apart.
+    if (has(LogicalTypeId::BOOLEAN)) {
+      return LogicalTypeId::BOOLEAN;
+    }
     // Otherwise the string absorbs: comparing a number against a string casts the number.
     return LogicalTypeId::STRING;
   }
@@ -391,6 +395,10 @@ auto LogicalType::CommonType(const LogicalType &lhs, const LogicalType &rhs) -> 
       return t.type_ == LogicalTypeId::DECIMAL ? t.GetDecimalData().scale_ : 0;
     };
     return Decimal(MAX_DECIMAL_WIDTH_INT64, std::max(scale_of(lhs), scale_of(rhs)));
+  }
+  // A BOOLEAN absorbs no number, not even one of its own size: the TINYINT 7 is not `true`.
+  if (lhs.type_ == LogicalTypeId::BOOLEAN) {
+    return rhs;
   }
   // Otherwise widen to whichever side is physically bigger.
   return SizeOf(lhs.ctype_) >= SizeOf(rhs.ctype_) ? lhs : rhs;

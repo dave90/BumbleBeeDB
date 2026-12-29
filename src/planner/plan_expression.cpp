@@ -261,6 +261,7 @@ auto Planner::PlanExpression(const BoundExpression &expr, const std::vector<Abst
         auto [_item, item_expr] = PlanExpression(*item, children);
         in_children.push_back(std::move(item_expr));
       }
+      CastStringsComparedToBoolean(in_children);
       return std::make_tuple(UNNAMED_COLUMN,
                              std::make_shared<InExpression>(std::move(in_children), in_expr.negated_));
     }
