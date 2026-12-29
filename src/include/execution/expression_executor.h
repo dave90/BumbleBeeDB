@@ -84,7 +84,8 @@ class ExpressionExecutor {
   auto Select(DataChunk &input, SelectionVector &sel) -> idx_t;
 
   /**
-   * @brief May evaluating `expr` fail on one row and not on another? True if it casts, strictly, what it reads.
+   * @brief May evaluating `expr` fail on one row and not on another? True if it casts, strictly, what it reads,
+   * unless every value has a counterpart (INT to BIGINT, a number to BOOLEAN): narrowing such a term costs time.
    *
    * Such a term of a condition must only see the rows the terms before it left: `s <> '' AND CAST(s AS INT) = 1`
    * is no error if some `s` is empty.

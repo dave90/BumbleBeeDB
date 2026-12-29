@@ -1201,6 +1201,30 @@ SELECT k FROM guardh WHERE k IN (true, '2');
 2
 
 query rowsort
+SELECT k FROM guardh WHERE b = s AND k <> 3;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE b = s AND k > 1 AND s <> 'n/a';
+----
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE b = s OR k = 3;
+----
+1
+2
+3
+5
+6
+
+query rowsort
 SELECT x.k, y.k FROM guardh x JOIN guardh y ON x.k = y.k AND x.b = y.s WHERE y.s <> 'n/a';
 ----
 1 1
@@ -1324,6 +1348,30 @@ SELECT k FROM guardp WHERE k IN (true, '2');
 ----
 1
 2
+
+query rowsort
+SELECT k FROM guardp WHERE b = s AND k <> 3;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE b = s AND k > 1 AND s <> 'n/a';
+----
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE b = s OR k = 3;
+----
+1
+2
+3
+5
+6
 
 query rowsort
 SELECT x.k, y.k FROM guardp x JOIN guardp y ON x.k = y.k AND x.b = y.s WHERE y.s <> 'n/a';

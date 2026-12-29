@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -716,8 +717,32 @@ static void ReleaseView(DataChunk &view, const std::vector<idx_t> &columns) {
   }
 }
 
+/** @brief Has every value of type `from` a counterpart in `to`? May say no when it has. */
+static auto CastNeverFails(const LogicalType &from, const LogicalType &to) -> bool {
+  const auto is_one_of = [&from](std::initializer_list<LogicalTypeId> ids) {
+    return std::find(ids.begin(), ids.end(), from.GetTypeId()) != ids.end();
+  };
+  switch (to.GetTypeId()) {
+    case LogicalTypeId::STRING:
+      return true;
+    case LogicalTypeId::BOOLEAN:
+    case LogicalTypeId::DOUBLE:
+      return from.IsNumeric();
+    case LogicalTypeId::BIGINT:
+      return is_one_of({LogicalTypeId::BOOLEAN, LogicalTypeId::TINYINT, LogicalTypeId::SMALLINT, LogicalTypeId::INTEGER,
+                        LogicalTypeId::UTINYINT, LogicalTypeId::USMALLINT, LogicalTypeId::UINTEGER});
+    case LogicalTypeId::INTEGER:
+      return is_one_of({LogicalTypeId::BOOLEAN, LogicalTypeId::TINYINT, LogicalTypeId::SMALLINT,
+                        LogicalTypeId::UTINYINT, LogicalTypeId::USMALLINT});
+    default:
+      return false;
+  }
+}
+
 auto ExpressionExecutor::CanFailOnARow(const AbstractExpression &expr) -> bool {
-  if (const auto *cast = dynamic_cast<const CastExpression *>(&expr); cast != nullptr && cast->strict_) {
+  if (const auto *cast = dynamic_cast<const CastExpression *>(&expr);
+      cast != nullptr && cast->strict_ &&
+      !CastNeverFails(cast->children_[0]->GetReturnType().GetType(), cast->GetReturnType().GetType())) {
     std::vector<idx_t> columns;
     CollectColumns(expr, columns);
     if (!columns.empty()) {
@@ -969,7 +994,8 @@ auto ExpressionExecutor::SelectRows(const AbstractExpression &expr, DataChunk &i
   // row — a date-range `a >= x AND a < y` over a full scan pays that on all 100M rows.
   std::vector<const ComparisonExpression *> conjuncts;
   if (count > 0 && CollectComparisonConjuncts(expr, conjuncts) &&
-      std::none_of(conjuncts.begin() + 1, conjuncts.end(), [](const auto *cmp) { return CanFailOnARow(*cmp); })) {
+      std::none_of(conjuncts.begin(), conjuncts.end(),
+                   [&](const auto *cmp) { return conjuncts.size() > 1 && CanFailOnARow(*cmp); })) {
     return SelectConjuncts(conjuncts, input, count, nullptr, count, sel, scratch);
   }
   return count > 0 ? SelectNarrowed(expr, input, count, nullptr, count, sel) : 0;
@@ -1040,17 +1066,21 @@ auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChun
 
   if (logic != nullptr) {
     BorrowedSelection other(*this, count);
+    // The side that can fail goes last, wherever the query has it: the other one may be its guard.
+    const bool swap = CanFailOnARow(*logic->children_[0]) && !CanFailOnARow(*logic->children_[1]);
+    const auto &first = *logic->children_[swap ? 1 : 0];
+    const auto &second = *logic->children_[swap ? 0 : 1];
     if (logic->logic_type_ == LogicType::And) {
-      const idx_t n = SelectNarrowed(*logic->children_[0], input, count, rows, row_count, *other);
-      return n == 0 ? 0 : SelectNarrowed(*logic->children_[1], input, count, &*other, n, sel);
+      const idx_t n = SelectNarrowed(first, input, count, rows, row_count, *other);
+      return n == 0 ? 0 : SelectNarrowed(second, input, count, &*other, n, sel);
     }
     // OR: what the left side matched is settled, the right side sees the others.
     BorrowedSelection rest(*this, count);
-    const idx_t left = SelectNarrowed(*logic->children_[0], input, count, rows, row_count, *other);
+    const idx_t left = SelectNarrowed(first, input, count, rows, row_count, *other);
     CopyRows(rows, row_count, *rest);
     idx_t n_rest = RemoveRows(*rest, row_count, *other, left);
     if (n_rest > 0) {
-      const idx_t right = SelectNarrowed(*logic->children_[1], input, count, &*rest, n_rest, *other);
+      const idx_t right = SelectNarrowed(second, input, count, &*rest, n_rest, *other);
       n_rest = RemoveRows(*rest, n_rest, *other, right);
     }
     return SubtractRows(rows, row_count, *rest, n_rest, sel);
