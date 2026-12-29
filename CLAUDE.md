@@ -165,6 +165,9 @@ RID = `(file_idx << 32) | row_in_file`. Writes are refused inside explicit trans
 (non-transactional by design, like DDL); `\vacuum <table>` sweeps orphan files + old manifests.
 Version 1 and 2 data pages are read (`PreparePage`: the levels of a version 2 page are never compressed); the DELTA
 and BYTE_STREAM_SPLIT encodings are refused.
+A damaged file must be an error of the query, and only a `bumblebee::Exception` is one: read thrift structs with
+`ReadThrift`. Dictionary indices are checked while they are decoded (`RleBpDecoder::GetIndices`: a run once), and nowhere
+after that.
 Page buffers come from `GlobalParquetAllocator()` (process-wide — scan-local reader state can
 outlive operator states). The reader/writer is ported from the BumbleBee-datalog repo
 (`~/git/BumbleBee`); port further pieces from there rather than writing fresh.

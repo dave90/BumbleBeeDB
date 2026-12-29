@@ -1,0 +1,10 @@
+# The same for the footer, which is read as soon as the table is created.
+# fixture: damaged_footer.parquet
+
+statement error
+CREATE TABLE x () WITH (format='parquet', location='${TMPDIR}');
+
+query
+SELECT 1;
+----
+1

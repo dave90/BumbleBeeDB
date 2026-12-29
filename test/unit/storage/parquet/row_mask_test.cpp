@@ -152,4 +152,39 @@ TEST(RleBpDecoderTest, SkipAndTakeRunKeepThePosition) {
   }
 }
 
+// The width comes from the page. No dictionary needs more than 31 bits.
+TEST(RleBpDecoderTest, WidestValues) {
+  std::mt19937 gen(3);
+  std::vector<uint32_t> values;
+  auto bytes = Encode(31, gen, values);
+  const auto size = static_cast<uint32_t>(bytes.size());
+  RleBpDecoder decoder(bytes.data(), size, 31);
+  std::vector<uint32_t> out(values.size());
+  decoder.GetBatch<uint32_t>(reinterpret_cast<char *>(out.data()), static_cast<uint32_t>(out.size()));
+  EXPECT_EQ(out, values);
+  EXPECT_THROW(RleBpDecoder(bytes.data(), size, 32), Exception);
+}
+
+// Every index is compared with the size of the dictionary, in runs and in bit-packed groups, wherever a batch ends.
+TEST(RleBpDecoderTest, IndicesAreChecked) {
+  std::mt19937 gen(17);
+  for (int round = 0; round < 30; round++) {
+    std::vector<uint32_t> values;
+    auto bytes = Encode(7, gen, values);
+    const auto count = static_cast<uint32_t>(values.size());
+    const uint32_t largest = *std::max_element(values.begin(), values.end());
+    const uint32_t batch = 1 + gen() % 300;
+    std::vector<uint32_t> out(count);
+    const auto decode = [&](uint32_t dictionary_size) {
+      RleBpDecoder decoder(bytes.data(), static_cast<uint32_t>(bytes.size()), 7);
+      for (uint32_t pos = 0; pos < count; pos += batch) {
+        decoder.GetIndices(out.data() + pos, std::min(batch, count - pos), dictionary_size);
+      }
+    };
+    decode(largest + 1);
+    EXPECT_EQ(out, values);
+    EXPECT_THROW(decode(largest), Exception);
+  }
+}
+
 }  // namespace bumblebee

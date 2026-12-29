@@ -70,6 +70,9 @@ class ColumnReader {
     }
     group_rows_available_ = chunk_->meta_data.num_values;
     pending_skip_ = 0;
+    // The dictionary of the row group read before is not this one's.
+    dictionary_size_ = 0;
+    dictionary_pass_.clear();
   }
 
   /**

@@ -1,0 +1,13 @@
+# A page header that thrift cannot read is an error of the query. It once ended the process.
+# fixture: damaged_header.parquet
+
+statement ok
+CREATE TABLE x () WITH (format='parquet', location='${TMPDIR}');
+
+statement error
+SELECT SUM(c) FROM x;
+
+query
+SELECT COUNT(*) FROM x;
+----
+100

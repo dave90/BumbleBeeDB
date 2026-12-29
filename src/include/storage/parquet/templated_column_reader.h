@@ -85,7 +85,11 @@ class TemplatedColumnReader : public ColumnReader {
 
   std::shared_ptr<ByteBuffer> dict_;
 
-  void Dictionary(std::shared_ptr<ByteBuffer> data, idx_t num_entries) override { dict_ = std::move(data); }
+  void Dictionary(std::shared_ptr<ByteBuffer> data, idx_t num_entries) override {
+    // `DictRead` does not check. The entries have the conversion's type, which may be wider than VALUE_TYPE.
+    data->Available(num_entries * sizeof(decltype(VALUE_CONVERSION::Null())));
+    dict_ = std::move(data);
+  }
 
   void SkipPlain(ByteBuffer &plain_data, idx_t num_values) override {
     if (PlainIsBitwise<VALUE_TYPE, VALUE_CONVERSION>(*this)) {

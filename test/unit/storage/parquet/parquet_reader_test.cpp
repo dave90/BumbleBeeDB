@@ -192,4 +192,34 @@ TEST_F(ParquetScanTest, CorruptGzipPageThrows) {
   EXPECT_THROW(reader.Scan(state, chunk), Exception);
 }
 
+/** Damaged files (make_damaged_pages.py) have to raise the exception type that a query reports, and for the right
+ * reason. */
+TEST_F(ParquetScanTest, DamagedFilesThrow) {
+  const auto error_of = [&](const std::string &name) -> std::string {
+    try {
+      ParquetReader reader(allocator_, FixturePath("damaged_" + name + ".parquet"));
+      ParquetReaderScanState state;
+      reader.InitializeScan(state, {0}, {0});
+      DataChunk chunk;
+      chunk.Initialize(reader.return_types_);
+      do {
+        chunk.Reset();
+        reader.Scan(state, chunk);
+      } while (chunk.GetSize() > 0);
+    } catch (const Exception &e) {
+      return e.what();
+    }
+    return "no error";
+  };
+  const std::vector<std::pair<std::string, std::string>> cases = {{"header", "Invalid parquet page header"},
+                                                                  {"footer", "Invalid parquet footer"},
+                                                                  {"gzip", "shorter than declared"},
+                                                                  {"index_int", "Dictionary index out of range"},
+                                                                  {"index_str", "Dictionary index out of range"}};
+  for (const auto &[name, reason] : cases) {
+    const auto error = error_of(name);
+    EXPECT_NE(error.find(reason), std::string::npos) << name << ": " << error;
+  }
+}
+
 }  // namespace bumblebee
