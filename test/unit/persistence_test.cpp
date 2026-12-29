@@ -368,7 +368,7 @@ TEST(PersistenceTest, RejectsCorruptPageList) {
 
   // With checksums that fit, the page list itself has to be refused.
   Store<uint64_t>(Checksum(bytes.data() + record, length), reinterpret_cast<data_ptr_t>(bytes.data() + 16));
-  Store<uint64_t>(Checksum(bytes.data(), 24), reinterpret_cast<data_ptr_t>(bytes.data() + 24));
+  Store<uint64_t>(Checksum(bytes.data(), 32), reinterpret_cast<data_ptr_t>(bytes.data() + 32));
   WriteFile(path, bytes);
   EXPECT_THROW(Database(path, 32), Exception);
   std::filesystem::remove(path);
@@ -468,8 +468,9 @@ TEST(PersistenceTest, UnchangedDatabaseIsNotWritten) {
 }
 
 /** @brief Run `sql` in a new instance on `path` and close it, letting no file grow past `max_size`. */
-static auto RunAndClose(const std::filesystem::path &path, const std::string &sql, rlim_t max_size) -> bool {
-  BumbleBeeInstance instance(path);
+static auto RunAndClose(const std::filesystem::path &path, const std::string &sql, rlim_t max_size,
+                        size_t frames = BUFFER_POOL_SIZE) -> bool {
+  BumbleBeeInstance instance(path, frames);
   instance.ExecuteSqlResults(sql);
   rlimit old_limit{};
   EXPECT_EQ(getrlimit(RLIMIT_FSIZE, &old_limit), 0);
@@ -527,6 +528,37 @@ TEST(PersistenceTest, InterruptedCloseKeepsSavedRows) {
     EXPECT_EQ(CountRows(path), std::make_pair(idx_t{300}, idx_t{200}));
     WriteFile(path, after.substr(0, PAGE_SIZE) + before.substr(PAGE_SIZE, used - PAGE_SIZE) + after.substr(used));
     EXPECT_EQ(CountRows(path), std::make_pair(idx_t{300}, idx_t{0}));
+  }
+  std::filesystem::remove(path);
+}
+
+// As above, but the session touches more pages than the buffer pool holds, so evictions have changed saved pages
+// before the close finds no room for the new catalog. The file keeps the old one, and all rows must be visible in it.
+TEST(PersistenceTest, FailedCloseKeepsEvictedRows) {
+  const auto path = TempDbPath("bbdb_persist_evicted.db");
+  std::filesystem::remove(path);
+  const auto old_file = ReadFile(std::filesystem::path(__FILE__).parent_path() / "data" / "catalog_v4.bin");
+  WriteFile(path, old_file);
+  Database(path, 64).Close();
+  const auto new_file = ReadFile(path);
+  for (const auto &before : {old_file, new_file}) {
+    WriteFile(path, before);
+    size_t used = 0;
+    {
+      Database db(path, 64);
+      ASSERT_TRUE(db.GetBufferPool().GetFreePages().empty()) << "the new catalog has to need room";
+      used = static_cast<size_t>(db.GetBufferPool().GetNextPageId()) * PAGE_SIZE;
+    }
+    WriteFile(path, before);
+    EXPECT_FALSE(RunAndClose(path,
+                             "UPDATE t SET k = 0 - 1 WHERE k < 200; CREATE TABLE big (a INT);"
+                             "INSERT INTO big SELECT x.k FROM t AS x, t AS y WHERE y.k > 250",
+                             used, 32));
+    EXPECT_NE(ReadFile(path).substr(0, used), before.substr(0, used)) << "no saved page was evicted";
+    EXPECT_EQ(CountRows(path), std::make_pair(idx_t{300}, idx_t{200}));
+    // The next close saves it as usual.
+    EXPECT_TRUE(RunAndClose(path, "UPDATE t SET k = 0 - 2 WHERE k < 250", RLIM_INFINITY));
+    EXPECT_EQ(CountRows(path), std::make_pair(idx_t{300}, idx_t{250}));
   }
   std::filesystem::remove(path);
 }
@@ -589,8 +621,8 @@ TEST(PersistenceTest, RejectsDamagedCatalog) {
   }
   const auto good = ReadFile(path);
   const auto chain = static_cast<size_t>(Load<page_id_t>(reinterpret_cast<const_data_ptr_t>(good.data() + 8)));
-  for (const size_t at :
-       {size_t{0}, size_t{4}, size_t{8}, size_t{16}, size_t{24}, chain * PAGE_SIZE, chain * PAGE_SIZE + 20}) {
+  for (const size_t at : {size_t{0}, size_t{4}, size_t{8}, size_t{16}, size_t{24}, size_t{32}, chain * PAGE_SIZE,
+                          chain * PAGE_SIZE + 20}) {
     auto bad = good;
     bad[at] = static_cast<char>(bad[at] ^ 1);
     WriteFile(path, bad);

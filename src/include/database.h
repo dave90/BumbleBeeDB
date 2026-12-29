@@ -86,8 +86,24 @@ class Database {
   /** @brief Write `record` across `pages`, which must have room for it. The root page is not touched. */
   void WriteCatalogChain(const std::vector<char> &record, const std::vector<page_id_t> &pages);
 
-  /** @brief Make the root page point to the chain that starts at `first_page` and holds `record`. */
-  void WriteCatalogRoot(const std::vector<char> &record, page_id_t first_page);
+  /**
+   * @brief Make the root page point to a catalog record.
+   * @param record_size The length of the record in bytes.
+   * @param record_checksum The checksum of the record.
+   * @param first_page The first page of the chain that holds it.
+   * @param last_commit_ts The latest commit timestamp a row in the file can have.
+   */
+  void WriteCatalogRoot(uint32_t record_size, uint64_t record_checksum, page_id_t first_page,
+                        timestamp_t last_commit_ts);
+
+  /**
+   * @brief Save what can be saved in place after the new catalog could not be written.
+   *
+   * Evictions may already have changed saved pages, and some of their rows then have a commit timestamp above the
+   * saved catalog's, or that of a transaction, which makes them invisible. So give the saved catalog, which stays,
+   * the latest timestamp, and write the saved pages that are in memory. Neither needs more room.
+   */
+  void SaveInPlace();
 
   /** @brief Reopen one index at its persisted `KeySize` (a runtime dispatch over supported sizes). */
   void LoadIndexDispatch(size_t key_size, index_oid_t oid, const std::string &name, const std::string &table_name,
@@ -101,9 +117,10 @@ class Database {
   static constexpr uint32_t kRootPointerVersion = 7;  // the first format whose root page holds no part of the record
   static constexpr uint32_t kMinVersion = 4;          // the oldest format this build still opens
   static constexpr page_id_t kCatalogRootPage = 0;    // page 0 is reserved for the catalog chain head
-  // The root page is magic(4), record length(4), first chain page(4), version(4), checksum of the record(8),
-  // checksum of the bytes so far(8). A chain page is the next page(4) and a slice of the record.
-  static constexpr size_t kRootChecksumOffset = 24;
+  // The root page is magic(4), record length(4), first chain page(4), version(4), checksum of the record(8), latest
+  // commit timestamp(8), checksum of the bytes so far(8). The timestamp is also in the record: see `SaveInPlace`. A
+  // chain page is the next page(4) and a slice of the record.
+  static constexpr size_t kRootChecksumOffset = 32;
   static constexpr size_t kChainPayload = PAGE_SIZE - 4;
   // Before v7 the record itself followed the first chain page, which made its version land in the same place.
   static constexpr size_t kOldRootPayload = PAGE_SIZE - 12;
@@ -116,6 +133,8 @@ class Database {
   std::vector<page_id_t> catalog_pages_;
   /** The checksum of that record; none for a fresh file or one of an older format. */
   std::optional<uint64_t> saved_checksum_;
+  /** Where the commit timestamp lies in the record the file was opened with. */
+  size_t commit_ts_offset_{0};
   size_t num_frames_;
   /** Commit-ts high-water mark read from the catalog record; seeded into `txn_manager_` after recovery. */
   timestamp_t recovered_commit_ts_{0};

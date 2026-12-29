@@ -132,6 +132,7 @@ auto Database::ReadCatalogChain(std::vector<char> &record) -> bool {
     record.assign(bytes + PAGE_SIZE - kOldRootPayload, bytes + PAGE_SIZE - kOldRootPayload + take);
   } else {
     const auto record_checksum = head.GetU64();
+    recovered_commit_ts_ = head.GetI64();
     if (head.GetU64() != Checksum(bytes, kRootChecksumOffset)) {
       throw Exception("the root page of the database file is damaged");
     }
@@ -170,7 +171,8 @@ void Database::WriteCatalogChain(const std::vector<char> &record, const std::vec
   BUMBLEBEE_ASSERT(offset == record.size(), "the chain must have room for the whole record");
 }
 
-void Database::WriteCatalogRoot(const std::vector<char> &record, page_id_t first_page) {
+void Database::WriteCatalogRoot(uint32_t record_size, uint64_t record_checksum, page_id_t first_page,
+                                timestamp_t last_commit_ts) {
   // Only the first bytes change, and they lie in one disk sector, which a drive writes whole or not at all.
   // The rest is written as it was: a root page of an older format, cut off half way, is then still readable.
   std::array<data_t, PAGE_SIZE> page{};
@@ -179,15 +181,58 @@ void Database::WriteCatalogRoot(const std::vector<char> &record, page_id_t first
   }
   ByteWriter root;
   root.PutU32(kMagic);
-  root.PutU32(static_cast<uint32_t>(record.size()));
+  root.PutU32(record_size);
   root.PutI32(first_page);
   root.PutU32(kVersion);  // where an older build finds its record's version, and so refuses the file
-  root.PutU64(Checksum(record.data(), record.size()));
+  root.PutU64(record_checksum);
+  root.PutI64(last_commit_ts);
   BUMBLEBEE_ASSERT(root.Size() == kRootChecksumOffset, "the root's checksum covers all that is before it");
   root.PutU64(Checksum(root.Data().data(), root.Size()));
   std::memcpy(page.data(), root.Data().data(), root.Size());
   if (!dm_->WritePage(kCatalogRootPage, page.data())) {
     throw Exception("cannot write the root page of the database file");
+  }
+}
+
+void Database::SaveInPlace() {
+  std::array<data_t, PAGE_SIZE> page{};
+  if (catalog_pages_.empty() && commit_ts_offset_ == 0) {
+    return;  // a new file: nothing was saved in it
+  }
+  if (!dm_->ReadPage(kCatalogRootPage, page.data())) {
+    return;
+  }
+  ByteReader root(reinterpret_cast<const char *>(page.data()), PAGE_SIZE);
+  root.GetU32();
+  const auto record_size = root.GetU32();
+  const auto first_page = root.GetI32();
+  const auto version = root.GetU32();
+  const auto last_commit_ts = txn_manager_->GetLastCommitTs();
+  if (version >= kRootPointerVersion) {
+    WriteCatalogRoot(record_size, root.GetU64(), first_page, last_commit_ts);
+  } else {
+    // The timestamp is in the record alone, after a list that can be long. It may even lie across two pages.
+    for (size_t i = 0; i < sizeof(last_commit_ts); i++) {
+      auto offset = commit_ts_offset_ + i;
+      auto page_id = kCatalogRootPage;
+      auto payload = kOldRootPayload;
+      if (offset >= kOldRootPayload) {
+        page_id = catalog_pages_.at((offset - kOldRootPayload) / kChainPayload);
+        offset = (offset - kOldRootPayload) % kChainPayload;
+        payload = kChainPayload;
+      }
+      if (!dm_->ReadPage(page_id, page.data())) {
+        return;
+      }
+      page[PAGE_SIZE - payload + offset] = reinterpret_cast<const data_t *>(&last_commit_ts)[i];
+      if (!dm_->WritePage(page_id, page.data())) {
+        return;
+      }
+    }
+  }
+  if (dm_->SyncBarrier()) {
+    bpm_->FlushAllPages();  // new pages that do not fit fail here again, and the saved catalog knows none of them
+    dm_->Sync();
   }
 }
 
@@ -206,7 +251,10 @@ void Database::LoadCatalog(ByteReader &r) {
   }
   auto next_table_oid = r.GetU32();
   auto next_index_oid = r.GetU32();
-  recovered_commit_ts_ = r.GetI64();  // commit-ts high-water mark (v2), applied to the txn manager in the ctor
+  // The commit-ts high-water mark (v2), applied to the txn manager in the ctor. The root page's is the later one if
+  // `SaveInPlace` had to raise it.
+  commit_ts_offset_ = (5 + static_cast<size_t>(free_count)) * sizeof(uint32_t);  // all before it has 4 bytes
+  recovered_commit_ts_ = std::max(recovered_commit_ts_, r.GetI64());
 
   // Rebuild the buffer pool seeded with the persisted allocator state, then the catalog over it.
   bpm_ = std::make_unique<BufferPoolManager>(num_frames_, dm_.get(), next_page_id);
@@ -401,14 +449,22 @@ void Database::Close() {
 
   ByteWriter record;
   SerializeCatalog(record, free_pages, txn_manager_->GetLastCommitTs());
-  if (!bpm_->FlushNewPages()) {
-    throw Exception("cannot write the database file: changes since it was opened are lost");
+  try {
+    if (!bpm_->FlushNewPages()) {
+      throw Exception("cannot write the database file: changes since it was opened are lost");
+    }
+    WriteCatalogChain(record.Data(), pages);
+  } catch (const Exception &) {
+    if (bpm_->HasOverwrittenPages()) {
+      SaveInPlace();
+    }
+    throw;
   }
-  WriteCatalogChain(record.Data(), pages);
   if (!dm_->SyncBarrier()) {
     throw Exception("cannot sync the database file: changes since it was opened are lost");
   }
-  WriteCatalogRoot(record.Data(), pages.front());
+  WriteCatalogRoot(static_cast<uint32_t>(record.Size()), Checksum(record.Data().data(), record.Size()), pages.front(),
+                   txn_manager_->GetLastCommitTs());
   if (!dm_->SyncBarrier()) {
     throw Exception("cannot sync the database file: changes since it was opened may be lost");
   }

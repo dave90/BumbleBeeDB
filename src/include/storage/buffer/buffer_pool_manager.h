@@ -168,6 +168,9 @@ class BufferPoolManager {
    */
   auto FlushNewPages() -> bool;
 
+  /** @return Whether an eviction wrote a page in place that was allocated before the pool was created. */
+  auto HasOverwrittenPages() const -> bool { return has_overwritten_pages_.load(); }
+
   /** @return Whether an in-memory page has changes that are not in the file. */
   auto HasDirtyPages() -> bool;
 
@@ -195,6 +198,9 @@ class BufferPoolManager {
    */
   auto TakeFrameLocked() -> std::optional<frame_id_t>;
 
+  /** @return Whether the page was allocated, from the free list or not, since the pool was created. */
+  auto IsNewPage(page_id_t page_id) -> bool;
+
   /** @return The page ids currently resident, snapshotted under the pool latch. */
   auto GetAllPages() -> std::vector<page_id_t>;
 
@@ -207,6 +213,8 @@ class BufferPoolManager {
   std::vector<page_id_t> free_pages_;
   /** The ids below `first_new_page_id_` that `NewPage` took from the free list. Also under `alloc_latch_`. */
   std::unordered_set<page_id_t> reused_pages_;
+  /** See `HasOverwrittenPages`. */
+  std::atomic<bool> has_overwritten_pages_{false};
 
   /** The pool latch: guards `frames_`, `page_table_`, `free_frames_`, `replacer_`, and page I/O state. */
   std::mutex latch_;

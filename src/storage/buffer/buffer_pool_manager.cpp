@@ -184,6 +184,9 @@ auto BufferPoolManager::EvictOneLocked(std::unique_lock<std::mutex> &lk) -> bool
   frame->rwlatch_.lock();  // exclusive; the victim is unpinned so no guard contends here
   bool ok = disk_scheduler_->WritePage(page_id, frame->data_.get());
   frame->rwlatch_.unlock();
+  if (ok && !has_overwritten_pages_.load() && !IsNewPage(page_id)) {
+    has_overwritten_pages_ = true;
+  }
 
   lk.lock();
   flushing_.erase(page_id);
@@ -387,16 +390,20 @@ auto BufferPoolManager::FlushAllPages() -> bool {
   return ok;
 }
 
+auto BufferPoolManager::IsNewPage(page_id_t page_id) -> bool {
+  if (page_id >= first_new_page_id_) {
+    return true;
+  }
+  std::lock_guard lk(alloc_latch_);
+  return reused_pages_.find(page_id) != reused_pages_.end();
+}
+
 auto BufferPoolManager::FlushNewPages() -> bool {
   bool ok = true;
   for (auto &page_id : GetAllPages()) {
-    if (page_id < first_new_page_id_) {
-      std::lock_guard lk(alloc_latch_);
-      if (reused_pages_.find(page_id) == reused_pages_.end()) {
-        continue;
-      }
+    if (IsNewPage(page_id)) {
+      ok = (FlushPage(page_id) || !GetPinCount(page_id).has_value()) && ok;
     }
-    ok = (FlushPage(page_id) || !GetPinCount(page_id).has_value()) && ok;
   }
   return ok;
 }
