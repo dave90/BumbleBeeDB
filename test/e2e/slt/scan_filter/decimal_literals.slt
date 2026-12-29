@@ -138,3 +138,38 @@ query
 SELECT COUNT(*) FROM t WHERE CAST(s AS DOUBLE) = 1.25;
 ----
 1
+
+# Literals that have 19 digits at the scale of the column, just beyond what it holds.
+statement ok
+CREATE TABLE u (id INT, d DECIMAL(18,6), g DECIMAL(18,17), e DECIMAL(4,2));
+
+statement ok
+INSERT INTO u VALUES (1, CAST(1.5 AS DECIMAL(18,6)), CAST(1.5 AS DECIMAL(18,17)), CAST(99.98 AS DECIMAL(4,2)));
+
+query
+SELECT id FROM u WHERE d < 9999999999999.5 AND d > -9999999999999.5;
+----
+1
+
+query
+SELECT id FROM u WHERE g < 99.98;
+----
+1
+
+query
+SELECT id FROM u WHERE e IN (g, 99.98);
+----
+1
+
+query
+SELECT id FROM u WHERE e NOT IN (g, 99.98);
+----
+
+statement error
+INSERT INTO u VALUES (2, CAST(9999999999999.5 AS DECIMAL(18,6)), NULL, NULL);
+
+# A CAST rounds the digits as written. The nearest DOUBLE to 1.005 is below it.
+query
+SELECT CAST(1.005 AS DECIMAL(18,2)) FROM u;
+----
+1.01

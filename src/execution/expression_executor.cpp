@@ -94,12 +94,12 @@ static auto CastForComparison(Vector v, const LogicalType &target, idx_t count) 
   const auto source = v.GetLogicalType();
   const bool from_decimal = source.GetTypeId() == LogicalTypeId::DECIMAL;
   const int source_scale = from_decimal ? source.GetDecimalData().scale_ : 0;
-  if (target.GetTypeId() != LogicalTypeId::DECIMAL || source.GetTypeId() == LogicalTypeId::UNKNOWN ||
+  if (target.GetTypeId() != LogicalTypeId::DECIMAL || !source.IsNumeric() ||
       (from_decimal && source_scale == target.GetDecimalData().scale_ &&
        source.GetPhysicalType() == target.GetPhysicalType())) {
     return CastIfNeeded(std::move(v), target, count);
   }
-  // The common type of a DECIMAL and another type is a DECIMAL only for integers, and always the widest one.
+  // The common type of a DECIMAL and another number is a DECIMAL only for integers, and always the widest one.
   switch (source.GetPhysicalType()) {
     case PhysicalType::TINYINT:
       return RescaleForComparison<int8_t>(v, source_scale, target, count);
@@ -967,7 +967,7 @@ auto ExpressionExecutor::GetInList(const AbstractExpression &expr) -> const InLi
   const auto ptype = common.GetPhysicalType();
   const bool strings = ptype == PhysicalType::STRING;
   // Constants with more digits after the point than the tested value has are compared one by one, see `Evaluate`.
-  const auto &tested = children[0]->GetReturnType().GetType();
+  const auto tested = children[0]->GetReturnType().GetType();
   const int tested_scale = tested.GetTypeId() == LogicalTypeId::DECIMAL ? tested.GetDecimalData().scale_ : 0;
   const bool finer = common.GetTypeId() == LogicalTypeId::DECIMAL && common.GetDecimalData().scale_ > tested_scale;
   if (!prepared.constants_ || finer || (!strings && !IsBinarySearchable(ptype))) {

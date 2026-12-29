@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <string>
 
 #include "gtest/gtest.h"
 
@@ -39,6 +40,27 @@ TEST(DecimalTest, RendersSmallNumbers) {
   EXPECT_EQ(Decimal::ToString(int16_t{0}, 2), "0.00");
   EXPECT_EQ(Decimal::ToString(int16_t{-5}, 2), "-0.05");
   EXPECT_EQ(Decimal::ToString(int32_t{-105}, 2), "-1.05");
+}
+
+static auto Parses(const std::string &text, int width, int scale, int64_t &result) -> bool {
+  return Decimal::TryParse(text.data(), text.size(), width, scale, result, /*error=*/nullptr);
+}
+
+/** A 19th digit can overflow an int64 and wrap around to a number that looks small enough. */
+TEST(DecimalTest, RefusesOneDigitTooMany) {
+  int64_t result = 0;
+  for (const std::string text : {"1000000000000000000", "9223372036854775807", "9223372036854775808",
+                                 "9999999999999999999", "99999999999999999999999999", "999999999999999999.5"}) {
+    for (const std::string sign : {"", "-"}) {
+      EXPECT_FALSE(Parses(sign + text, 18, 0, result)) << sign << text;
+    }
+  }
+  EXPECT_FALSE(Parses("99.98", 18, 17, result));
+  EXPECT_FALSE(Parses("9999999999999.5", 18, 6, result));
+  EXPECT_TRUE(Parses("-999999999999999999.4", 18, 0, result));
+  EXPECT_EQ(result, -999999999999999999);
+  EXPECT_TRUE(Parses("0.00", 4, 2, result));
+  EXPECT_EQ(result, 0);
 }
 
 }  // namespace bumblebee
