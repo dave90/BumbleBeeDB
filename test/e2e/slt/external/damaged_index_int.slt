@@ -1,0 +1,13 @@
+# A dictionary index past the end of the dictionary is an error of the query. It once gave a wrong value.
+# fixture: damaged_index_int.parquet
+
+statement ok
+CREATE TABLE x () WITH (format='parquet', location='${TMPDIR}');
+
+statement error
+SELECT MAX(c) FROM x;
+
+query
+SELECT COUNT(*) FROM x;
+----
+20000

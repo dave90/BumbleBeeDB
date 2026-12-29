@@ -28,11 +28,12 @@ class RleBpDecoder {
         current_value_(0),
         repeat_count_(0),
         literal_count_(0) {
-    if (bit_width >= 64) {
+    // No level or dictionary index needs more than 31 bits: a dictionary's size is a signed 32-bit number.
+    if (bit_width > 31) {
       throw Exception("Decode bit width too large");
     }
     byte_encoded_len_ = ((bit_width_ + 7) / 8);
-    max_val_ = (1 << bit_width_) - 1;
+    max_val_ = (uint32_t{1} << bit_width_) - 1;
   }
 
   /** @brief Decode `batch_size` values of type `T` into `values_target_ptr`. */

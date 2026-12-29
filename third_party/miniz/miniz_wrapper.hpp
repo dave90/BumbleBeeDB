@@ -68,6 +68,9 @@ struct MiniZStream {
 		if (mz_ret != bumblebee::MZ_OK && mz_ret != bumblebee::MZ_STREAM_END) {
 			formatException("Failed to decompress GZIP block", mz_ret);
 		}
+		if (stream.total_out != out_size) {
+			formatException("Failed to decompress GZIP block: the data is shorter than declared");
+		}
 	}
 	size_t MaxCompressedLength(size_t input_size) {
 		return bumblebee::mz_compressBound(input_size) + GZIP_HEADER_MINSIZE + GZIP_FOOTER_SIZE;

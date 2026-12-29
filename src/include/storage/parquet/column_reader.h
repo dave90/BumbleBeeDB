@@ -70,6 +70,9 @@ class ColumnReader {
     }
     group_rows_available_ = chunk_->meta_data.num_values;
     pending_skip_ = 0;
+    // The dictionary of the row group read before is not this one's.
+    dictionary_size_ = 0;
+    dictionary_pass_.clear();
   }
 
   /**
@@ -192,6 +195,8 @@ class ColumnReader {
   void PrepareRead(idx_t &skip);
   /** @brief Move past the rows noted by `Skip`. */
   void ApplyPendingSkip();
+  /** @brief Throw unless all `count` indices point into the current dictionary: nothing after this checks them. */
+  void CheckDictionaryIndices(const uint32_t *indices, idx_t count) const;
   /** @brief Run `filter` over the current dictionary, into `dictionary_pass_`. */
   void TestDictionary(const dictionary_filter_t &filter, data_ptr_t entries);
   /** @brief Read the page after `page_hdr` into `block_`, decompressed. */

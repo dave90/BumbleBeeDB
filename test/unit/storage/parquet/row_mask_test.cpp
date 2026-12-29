@@ -152,4 +152,17 @@ TEST(RleBpDecoderTest, SkipAndTakeRunKeepThePosition) {
   }
 }
 
+// The width comes from the page. No dictionary needs more than 31 bits.
+TEST(RleBpDecoderTest, WidestValues) {
+  std::mt19937 gen(3);
+  std::vector<uint32_t> values;
+  auto bytes = Encode(31, gen, values);
+  const auto size = static_cast<uint32_t>(bytes.size());
+  RleBpDecoder decoder(bytes.data(), size, 31);
+  std::vector<uint32_t> out(values.size());
+  decoder.GetBatch<uint32_t>(reinterpret_cast<char *>(out.data()), static_cast<uint32_t>(out.size()));
+  EXPECT_EQ(out, values);
+  EXPECT_THROW(RleBpDecoder(bytes.data(), size, 32), Exception);
+}
+
 }  // namespace bumblebee

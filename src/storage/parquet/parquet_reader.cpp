@@ -35,7 +35,9 @@ using format::Type;
 static auto CreateThriftProtocol(Allocator &allocator, ParquetFileHandle &file_handle)
     -> std::unique_ptr<thrift::protocol::TProtocol> {
   auto transport = std::make_shared<ThriftFileTransport>(allocator, file_handle);
-  return std::make_unique<thrift::protocol::TCompactProtocolT<ThriftFileTransport>>(std::move(transport));
+  // Nothing in the file can be longer than the file. Without a limit, a damaged length is allocated first.
+  const auto limit = static_cast<int32_t>(MinValue<idx_t>(file_handle.FileSize(), NumericLimits<int32_t>::Maximum()));
+  return std::make_unique<thrift::protocol::TCompactProtocolT<ThriftFileTransport>>(std::move(transport), limit, limit);
 }
 
 // Process-wide cache of parsed parquet footers, keyed by path + size + mtime. The footer of a
@@ -81,7 +83,7 @@ static auto LoadMetadata(Allocator &allocator, ParquetFileHandle &file_handle)
     throw Exception(fmt::format("No magic bytes found at end of file '{}'", file_handle.path_));
   }
   // Read the four-byte footer length from just before the end magic bytes.
-  auto footer_len = *reinterpret_cast<uint32_t *>(buf.ptr_);
+  const idx_t footer_len = Load<uint32_t>(reinterpret_cast<data_ptr_t>(buf.ptr_));
   if (footer_len == 0 || file_size < 12 + footer_len) {
     throw Exception(fmt::format("Footer length error in file '{}'", file_handle.path_));
   }
@@ -90,7 +92,7 @@ static auto LoadMetadata(Allocator &allocator, ParquetFileHandle &file_handle)
   transport.Prefetch(metadata_pos, footer_len);
 
   auto metadata = std::make_unique<format::FileMetaData>();
-  metadata->read(proto.get());
+  ReadThrift(*metadata, *proto, fmt::format("footer in file '{}'", file_handle.path_));
   auto cache = std::make_shared<ParquetFileMetadataCache>(std::move(metadata), current_time);
   {
     std::lock_guard<std::mutex> lock(g_md_cache_mutex);

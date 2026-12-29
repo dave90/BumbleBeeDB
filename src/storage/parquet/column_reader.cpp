@@ -146,7 +146,10 @@ void ColumnReader::PrepareRead(idx_t &skip) {
   block_.reset();
 
   PageHeader page_hdr;
-  page_hdr.read(protocol_);
+  ReadThrift(page_hdr, *protocol_, "page header");
+  if (page_hdr.compressed_page_size < 0 || page_hdr.uncompressed_page_size < 0) {
+    throw Exception("Invalid page size in page header (corrupt page?)");
+  }
 
   if (page_hdr.type == PageType::DATA_PAGE || page_hdr.type == PageType::DATA_PAGE_V2) {
     const auto rows =
@@ -171,11 +174,17 @@ void ColumnReader::PrepareRead(idx_t &skip) {
       PrepareDataPage(page_hdr);
       BeginDataPage();
       break;
-    case PageType::DICTIONARY_PAGE:
-      dictionary_size_ = page_hdr.dictionary_page_header.num_values;
+    case PageType::DICTIONARY_PAGE: {
+      // An entry takes at least one byte. The readers allocate by this count, so it is checked before that.
+      const auto entries = page_hdr.dictionary_page_header.num_values;
+      if (entries < 0 || static_cast<idx_t>(entries) > block_->len_) {
+        throw Exception("Invalid dictionary size in page header (corrupt page?)");
+      }
+      dictionary_size_ = static_cast<idx_t>(entries);
       dictionary_pass_.clear();
       Dictionary(std::move(block_), dictionary_size_);
       break;
+    }
     default:
       break;  // ignore INDEX page type and any other custom extensions
   }
@@ -236,9 +245,6 @@ static void Decompress(CompressionCodec::type codec, const char *data, idx_t siz
 
 void ColumnReader::PreparePage(const PageHeader &page_hdr, bool poolable) {
   auto &trans = reinterpret_cast<ThriftFileTransport &>(*protocol_->getTransport());
-  if (page_hdr.compressed_page_size < 0 || page_hdr.uncompressed_page_size < 0) {
-    throw Exception("Invalid page size in page header (corrupt page?)");
-  }
   const auto compressed_size = static_cast<idx_t>(page_hdr.compressed_page_size);
   const auto uncompressed_size = static_cast<idx_t>(page_hdr.uncompressed_page_size);
 
@@ -438,6 +444,7 @@ auto ColumnReader::ReadInternal(idx_t num_values, parquet_filter_t &filter, uint
       uint32_t run_value = 0;
       bool dropped = false;
       if (pass != nullptr && null_count == 0 && dict_decoder_->TakeRun(read_now, run_value)) {
+        CheckDictionaryIndices(&run_value, 1);
         dropped = pass[run_value] == 0;
         if (dropped) {
           filter.ClearRange(result_offset, read_now);
@@ -446,6 +453,7 @@ auto ColumnReader::ReadInternal(idx_t num_values, parquet_filter_t &filter, uint
         }
       } else {
         dict_decoder_->GetBatch<uint32_t>(offset_buffer_.ptr_, read_now - null_count);
+        CheckDictionaryIndices(offsets, read_now - null_count);
         if (pass != nullptr) {
           const uint32_t *next = offsets;
           if (null_count == 0) {
@@ -474,6 +482,30 @@ auto ColumnReader::ReadInternal(idx_t num_values, parquet_filter_t &filter, uint
   group_rows_available_ -= num_values;
   chunk_read_offset_ = trans.GetLocation();
   return all_tested;
+}
+
+void ColumnReader::CheckDictionaryIndices(const uint32_t *indices, idx_t count) const {
+  // Every index is below 2^31 (see RleBpDecoder), so adding 2^31 - size sets the top bit of those outside only. This is
+  // on the hot path: blocks of a fixed size and one accumulator per position let compilers vectorize it at -O2.
+  constexpr idx_t BLOCK = 16;
+  const uint32_t bias = (uint32_t{1} << 31) - static_cast<uint32_t>(dictionary_size_);
+  uint32_t seen[BLOCK] = {};
+  idx_t i = 0;
+  for (; i + BLOCK <= count; i += BLOCK) {
+    for (idx_t j = 0; j < BLOCK; j++) {
+      seen[j] |= indices[i + j] + bias;
+    }
+  }
+  for (; i < count; i++) {
+    seen[0] |= indices[i] + bias;
+  }
+  uint32_t any = 0;
+  for (const auto bits : seen) {
+    any |= bits;
+  }
+  if ((any >> 31) != 0) {
+    throw Exception("Dictionary index out of range (corrupt page?)");
+  }
 }
 
 void ColumnReader::TestDictionary(const dictionary_filter_t &filter, data_ptr_t entries) {

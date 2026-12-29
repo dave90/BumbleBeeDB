@@ -1,0 +1,17 @@
+# The same for strings, where it once ended the process. A filter on the column is tested once per dictionary entry and
+# takes a whole run at once, so it looks the index up on another path.
+# fixture: damaged_index_str.parquet
+
+statement ok
+CREATE TABLE x () WITH (format='parquet', location='${TMPDIR}');
+
+statement error
+SELECT MAX(c) FROM x;
+
+statement error
+SELECT COUNT(*) FROM x WHERE c <> '';
+
+query
+SELECT COUNT(*) FROM x;
+----
+20000

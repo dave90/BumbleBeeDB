@@ -12,8 +12,14 @@
 
 #pragma once
 
+#include <new>
+#include <string>
+
 #include "common/allocator.h"
+#include "common/exception.h"
 #include "storage/parquet/parquet_file.h"
+#include "thrift/Thrift.h"
+#include "thrift/protocol/TProtocol.h"
 #include "thrift/transport/TVirtualTransport.h"
 
 namespace bumblebee {
@@ -57,5 +63,24 @@ class ThriftFileTransport : public thrift::transport::TVirtualTransport<ThriftFi
   alloc_data_ptr_t prefetched_data_;
   idx_t prefetch_location_{0};
 };
+
+/**
+ * @brief Read a thrift struct, turning what thrift throws on damaged bytes into an `Exception`: nothing above a
+ * query catches anything else.
+ *
+ * @param target The struct to fill.
+ * @param protocol The protocol, positioned at the struct.
+ * @param what What is being read, for the message.
+ */
+template <class T>
+void ReadThrift(T &target, thrift::protocol::TProtocol &protocol, const std::string &what) {
+  try {
+    target.read(&protocol);
+  } catch (const thrift::TException &e) {
+    throw Exception("Invalid parquet " + what + " (corrupt file?): " + e.what());
+  } catch (const std::bad_alloc &) {
+    throw Exception("Invalid parquet " + what + " (corrupt file?): out of memory");
+  }
+}
 
 }  // namespace bumblebee

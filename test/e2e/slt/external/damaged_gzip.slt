@@ -1,0 +1,14 @@
+# A gzip page with fewer bytes than its header declares is an error of the query. The missing bytes were once read
+# from uninitialized memory.
+# fixture: damaged_gzip.parquet
+
+statement ok
+CREATE TABLE x () WITH (format='parquet', location='${TMPDIR}');
+
+statement error
+SELECT SUM(c) FROM x;
+
+query
+SELECT COUNT(*) FROM x;
+----
+1000
