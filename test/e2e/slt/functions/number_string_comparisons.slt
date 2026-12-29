@@ -317,6 +317,130 @@ SELECT k FROM nh WHERE k = 6 OR s = 10;
 1
 6
 
+# A BIGINT and a string column: any number is one, and those beyond 2^53 are told apart.
+statement ok
+CREATE TABLE nhb (k INT, b BIGINT, w DECIMAL(17,2), s VARCHAR);
+
+statement ok
+INSERT INTO nhb VALUES (1, 10, CAST('9.5' AS DECIMAL(17,2)), '9.50'), (2, 1, CAST('1' AS DECIMAL(17,2)), '1.0'), (3, 9007199254740993, CAST('123456789012345.67' AS DECIMAL(17,2)), '9007199254740992'), (4, 9007199254740993, CAST('9.5' AS DECIMAL(17,2)), '9007199254740993.0'), (5, 100, CAST('100' AS DECIMAL(17,2)), '1e2'), (6, 1, CAST('9.5' AS DECIMAL(17,2)), '9.499'), (7, NULL, NULL, '1');
+
+query rowsort
+SELECT k FROM nhb WHERE b = s;
+----
+2
+4
+5
+
+query rowsort
+SELECT k FROM nhb WHERE s <> b;
+----
+1
+3
+6
+
+query rowsort
+SELECT k FROM nhb WHERE b > s;
+----
+1
+3
+
+query rowsort
+SELECT k FROM nhb WHERE b >= s;
+----
+1
+2
+3
+4
+5
+
+query rowsort
+SELECT k FROM nhb WHERE s > b;
+----
+6
+
+query rowsort
+SELECT k FROM nhb WHERE s <= b;
+----
+1
+2
+3
+4
+5
+
+query rowsort
+SELECT k FROM nhb WHERE w = s;
+----
+1
+2
+5
+
+query rowsort
+SELECT k FROM nhb WHERE w > s;
+----
+6
+
+query rowsort
+SELECT k FROM nhb WHERE w < s;
+----
+3
+4
+
+query rowsort
+SELECT k FROM nhb WHERE s = 3000000000;
+----
+
+query rowsort
+SELECT k FROM nhb WHERE s = 1;
+----
+2
+7
+
+query rowsort
+SELECT k FROM nhb WHERE s > 3000000000;
+----
+3
+4
+
+query rowsort
+SELECT x.k, y.k FROM nhb x JOIN nhb y ON x.b = y.s;
+----
+2 2
+2 7
+3 4
+4 4
+5 5
+6 2
+6 7
+
+query rowsort
+SELECT x.k, y.k FROM nhb x LEFT JOIN nhb y ON x.w = y.s WHERE x.k < 4;
+----
+1 1
+2 2
+2 7
+3 NULL
+
+query rowsort
+SELECT k FROM nhb WHERE b IN (SELECT s FROM nhb);
+----
+2
+3
+4
+5
+6
+
+query rowsort
+SELECT k FROM nhb WHERE s IN (SELECT b FROM nhb);
+----
+2
+4
+5
+7
+
+query rowsort
+SELECT s FROM nhb WHERE k < 3 GROUP BY s HAVING SUM(k) = s;
+----
+
 # Joins.
 query rowsort
 SELECT k, n FROM nh JOIN uh ON i = uh.s;
@@ -383,6 +507,72 @@ SELECT k, n FROM nh JOIN uh ON i = CAST(uh.s AS DOUBLE);
 
 statement ok
 DELETE FROM uh WHERE n = 6;
+
+# A subquery key is a join key, too. NOT IN has to know, and fails.
+statement ok
+INSERT INTO uh VALUES (6, 'x');
+
+query rowsort
+SELECT k FROM nh WHERE i IN (SELECT s FROM uh);
+----
+1
+2
+
+query rowsort
+SELECT k FROM nh WHERE NOT EXISTS (SELECT 1 FROM uh WHERE uh.s = i);
+----
+3
+4
+5
+6
+
+query rowsort
+SELECT n FROM uh WHERE s IN (SELECT i FROM nh);
+----
+1
+2
+3
+4
+
+statement error
+SELECT k FROM nh WHERE i NOT IN (SELECT s FROM uh);
+
+# A CAST next to another key only sees the rows that match on it.
+query rowsort
+SELECT k, n FROM nh JOIN uh ON k = n AND i = CAST(uh.s AS DOUBLE) WHERE k < 6;
+----
+1 1
+
+query rowsort
+SELECT n, k FROM uh LEFT JOIN nh ON n < 3 AND CAST(uh.s AS DOUBLE) = i WHERE n > 1;
+----
+2 1
+3 NULL
+4 NULL
+5 NULL
+6 NULL
+
+statement ok
+DELETE FROM uh WHERE n = 6;
+
+# Dates written by a cast are no numbers: compared as dates.
+statement ok
+CREATE TABLE nhd (k INT, dt DATE, s VARCHAR);
+
+statement ok
+INSERT INTO nhd VALUES (1, CAST('2024-01-01' AS DATE), '2024-01-02'), (2, CAST('2024-01-02' AS DATE), '2024-01-02');
+
+query rowsort
+SELECT x.k, y.k FROM nhd x JOIN nhd y ON CAST(x.dt AS VARCHAR) = y.dt;
+----
+1 1
+2 2
+
+query rowsort
+SELECT x.k, y.k FROM nhd x JOIN nhd y ON x.s = y.dt;
+----
+1 2
+2 2
 
 # Three tables: '10' = 10 and 10 = '010' do not make '10' = '010'.
 query rowsort
@@ -776,6 +966,130 @@ SELECT k FROM np WHERE k = 6 OR s = 10;
 1
 6
 
+# A BIGINT and a string column: any number is one, and those beyond 2^53 are told apart.
+statement ok
+CREATE TABLE npb (k INT, b BIGINT, w DECIMAL(17,2), s VARCHAR) WITH (format='parquet', location='${TMPDIR}/npb');
+
+statement ok
+INSERT INTO npb VALUES (1, 10, CAST('9.5' AS DECIMAL(17,2)), '9.50'), (2, 1, CAST('1' AS DECIMAL(17,2)), '1.0'), (3, 9007199254740993, CAST('123456789012345.67' AS DECIMAL(17,2)), '9007199254740992'), (4, 9007199254740993, CAST('9.5' AS DECIMAL(17,2)), '9007199254740993.0'), (5, 100, CAST('100' AS DECIMAL(17,2)), '1e2'), (6, 1, CAST('9.5' AS DECIMAL(17,2)), '9.499'), (7, NULL, NULL, '1');
+
+query rowsort
+SELECT k FROM npb WHERE b = s;
+----
+2
+4
+5
+
+query rowsort
+SELECT k FROM npb WHERE s <> b;
+----
+1
+3
+6
+
+query rowsort
+SELECT k FROM npb WHERE b > s;
+----
+1
+3
+
+query rowsort
+SELECT k FROM npb WHERE b >= s;
+----
+1
+2
+3
+4
+5
+
+query rowsort
+SELECT k FROM npb WHERE s > b;
+----
+6
+
+query rowsort
+SELECT k FROM npb WHERE s <= b;
+----
+1
+2
+3
+4
+5
+
+query rowsort
+SELECT k FROM npb WHERE w = s;
+----
+1
+2
+5
+
+query rowsort
+SELECT k FROM npb WHERE w > s;
+----
+6
+
+query rowsort
+SELECT k FROM npb WHERE w < s;
+----
+3
+4
+
+query rowsort
+SELECT k FROM npb WHERE s = 3000000000;
+----
+
+query rowsort
+SELECT k FROM npb WHERE s = 1;
+----
+2
+7
+
+query rowsort
+SELECT k FROM npb WHERE s > 3000000000;
+----
+3
+4
+
+query rowsort
+SELECT x.k, y.k FROM npb x JOIN npb y ON x.b = y.s;
+----
+2 2
+2 7
+3 4
+4 4
+5 5
+6 2
+6 7
+
+query rowsort
+SELECT x.k, y.k FROM npb x LEFT JOIN npb y ON x.w = y.s WHERE x.k < 4;
+----
+1 1
+2 2
+2 7
+3 NULL
+
+query rowsort
+SELECT k FROM npb WHERE b IN (SELECT s FROM npb);
+----
+2
+3
+4
+5
+6
+
+query rowsort
+SELECT k FROM npb WHERE s IN (SELECT b FROM npb);
+----
+2
+4
+5
+7
+
+query rowsort
+SELECT s FROM npb WHERE k < 3 GROUP BY s HAVING SUM(k) = s;
+----
+
 # Joins.
 query rowsort
 SELECT k, n FROM np JOIN up ON i = up.s;
@@ -842,6 +1156,72 @@ SELECT k, n FROM np JOIN up ON i = CAST(up.s AS DOUBLE);
 
 statement ok
 DELETE FROM up WHERE n = 6;
+
+# A subquery key is a join key, too. NOT IN has to know, and fails.
+statement ok
+INSERT INTO up VALUES (6, 'x');
+
+query rowsort
+SELECT k FROM np WHERE i IN (SELECT s FROM up);
+----
+1
+2
+
+query rowsort
+SELECT k FROM np WHERE NOT EXISTS (SELECT 1 FROM up WHERE up.s = i);
+----
+3
+4
+5
+6
+
+query rowsort
+SELECT n FROM up WHERE s IN (SELECT i FROM np);
+----
+1
+2
+3
+4
+
+statement error
+SELECT k FROM np WHERE i NOT IN (SELECT s FROM up);
+
+# A CAST next to another key only sees the rows that match on it.
+query rowsort
+SELECT k, n FROM np JOIN up ON k = n AND i = CAST(up.s AS DOUBLE) WHERE k < 6;
+----
+1 1
+
+query rowsort
+SELECT n, k FROM up LEFT JOIN np ON n < 3 AND CAST(up.s AS DOUBLE) = i WHERE n > 1;
+----
+2 1
+3 NULL
+4 NULL
+5 NULL
+6 NULL
+
+statement ok
+DELETE FROM up WHERE n = 6;
+
+# Dates written by a cast are no numbers: compared as dates.
+statement ok
+CREATE TABLE npd (k INT, dt DATE, s VARCHAR) WITH (format='parquet', location='${TMPDIR}/npd');
+
+statement ok
+INSERT INTO npd VALUES (1, CAST('2024-01-01' AS DATE), '2024-01-02'), (2, CAST('2024-01-02' AS DATE), '2024-01-02');
+
+query rowsort
+SELECT x.k, y.k FROM npd x JOIN npd y ON CAST(x.dt AS VARCHAR) = y.dt;
+----
+1 1
+2 2
+
+query rowsort
+SELECT x.k, y.k FROM npd x JOIN npd y ON x.s = y.dt;
+----
+1 2
+2 2
 
 # Three tables: '10' = 10 and 10 = '010' do not make '10' = '010'.
 query rowsort
@@ -930,6 +1310,39 @@ SELECT n FROM uh WHERE 1 = (SELECT COUNT(*) FROM (SELECT i + 0 AS i FROM nh) x W
 2
 3
 4
+
+# A string with a point or an exponent is an integer if its value is one.
+query rowsort
+SELECT CAST('10.00' AS INT), CAST('-25e1' AS INT), CAST('1.50e1' AS TINYINT), CAST('1200e-2' AS INT), CAST('9223372036854775807.0' AS BIGINT), CAST('0.0e999' AS INT);
+----
+10 -250 15 12 9223372036854775807 0
+
+statement error
+SELECT CAST('9.5' AS INT);
+
+statement error
+SELECT CAST('15e-1' AS INT);
+
+statement error
+SELECT CAST('.' AS INT);
+
+statement error
+SELECT CAST('1e 5' AS INT);
+
+statement error
+SELECT CAST('1e99' AS BIGINT);
+
+statement error
+SELECT CAST('128.0' AS TINYINT);
+
+statement error
+SELECT CAST('1.2.3' AS INT);
+
+statement error
+SELECT CAST('1.0x' AS INT);
+
+statement error
+SELECT CAST('- 1' AS INT);
 
 # Numbers of different types as join keys: a DECIMAL has the bytes of an integer, but not its value.
 statement ok
@@ -1083,6 +1496,12 @@ SELECT CAST('.' AS DOUBLE);
 
 statement error
 SELECT CAST('1e' AS DOUBLE);
+
+statement error
+SELECT CAST('1e 5' AS DOUBLE);
+
+statement error
+SELECT CAST('12345678901234567890e 5' AS DOUBLE);
 
 statement error
 SELECT CAST('1e999' AS DOUBLE);

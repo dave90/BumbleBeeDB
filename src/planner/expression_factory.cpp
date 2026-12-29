@@ -197,9 +197,10 @@ static auto HasType(const AbstractExpressionRef &expr, LogicalTypeId id) -> bool
   return expr->GetReturnType().GetType().GetTypeId() == id;
 }
 
-/** @brief `CastToType` for the string `arg`, marked as a cast that the query does not have. */
-static auto CastForComparison(AbstractExpressionRef arg, const LogicalType &target) -> AbstractExpressionRef {
-  auto cast = std::make_shared<CastExpression>(std::move(arg), target, /*strict=*/true);
+/** @brief Cast `arg`, marked as a cast that the query does not have. */
+static auto CastForComparison(AbstractExpressionRef arg, const LogicalType &target,
+                              bool strict = true) -> AbstractExpressionRef {
+  auto cast = std::make_shared<CastExpression>(std::move(arg), target, strict);
   cast->for_comparison_ = true;
   return cast;
 }
@@ -250,11 +251,77 @@ void Planner::CastComparedStrings(std::vector<AbstractExpressionRef> &operands) 
   }
 }
 
-void Planner::CastSubqueryKey(AbstractExpressionRef &left_key, AbstractPlanNodeRef &subplan, uint32_t column) {
+/** @brief Is `expr` a constant that a DOUBLE holds exactly? */
+static auto IsExactDouble(const AbstractExpressionRef &expr) -> bool {
+  constexpr int64_t MAX_EXACT = int64_t{1} << 53;
+  const auto *constant = dynamic_cast<const ConstantValueExpression *>(expr.get());
+  if (constant == nullptr || constant->val_.IsNull() || !HasType(expr, LogicalTypeId::BIGINT)) {
+    return false;
+  }
+  const auto value = constant->val_.GetAs<int64_t>();
+  return value >= -MAX_EXACT && value <= MAX_EXACT;
+}
+
+/**
+ * @brief Compare a string that is only known at run time with a number of a type whose values a DOUBLE may confuse.
+ *
+ * As DOUBLEs first, which any number can be: '9.50' is none of the other type. Two numbers that are the same DOUBLE are
+ * then compared in the other type, where a string that has no value in it is a NULL.
+ *
+ * @return The comparison, or nullptr if the operands are others.
+ */
+static auto CompareExactly(const std::vector<AbstractExpressionRef> &operands,
+                           ComparisonType type) -> AbstractExpressionRef {
+  const LogicalType real(LogicalTypeId::DOUBLE);
+  const size_t text = HasType(operands[0], LogicalTypeId::STRING) ? 0 : 1;
+  const auto &number = operands[1 - text];
+  const auto number_type = number->GetReturnType().GetType();
+  if (!HasType(operands[text], LogicalTypeId::STRING) || !number_type.IsNumeric() ||
+      dynamic_cast<const ConstantValueExpression *>(operands[text].get()) != nullptr) {
+    return nullptr;
+  }
+  const auto exact = StringComparisonType(number_type);
+  if (exact == real || exact.GetTypeId() == LogicalTypeId::FLOAT) {
+    return nullptr;
+  }
+  const auto compare_as = [&](const LogicalType &common, bool strict, ComparisonType comparison) {
+    std::vector<AbstractExpressionRef> sides(2);
+    sides[text] = CastForComparison(operands[text], common, strict);
+    sides[1 - text] = number_type == common ? number : CastForComparison(number, common);
+    return std::make_shared<ComparisonExpression>(std::move(sides[0]), std::move(sides[1]), comparison);
+  };
+  auto as_double = compare_as(real, /*strict=*/true, type);
+  if (IsExactDouble(number)) {
+    return as_double;
+  }
+  auto as_exact = compare_as(exact, /*strict=*/false, type);
+  if (type == ComparisonType::Equal) {
+    return std::make_shared<LogicExpression>(std::move(as_double), std::move(as_exact),
+                                             LogicType::And);  // two join keys
+  }
+  std::vector<AbstractExpressionRef> branches{compare_as(real, /*strict=*/true, ComparisonType::Equal),
+                                              std::move(as_exact), std::move(as_double)};
+  return std::make_shared<CaseExpression>(std::move(branches), LogicalType(LogicalTypeId::BOOLEAN));
+}
+
+/** @brief Make a string cast for a comparison a NULL, not an error, if it fails. */
+static auto WithoutError(AbstractExpressionRef key) -> AbstractExpressionRef {
+  const auto *cast = dynamic_cast<const CastExpression *>(key.get());
+  if (cast == nullptr || !cast->for_comparison_) {
+    return key;
+  }
+  return CastForComparison(cast->GetChildAt(0), cast->GetReturnType().GetType(), /*strict=*/false);
+}
+
+void Planner::CastSubqueryKey(AbstractExpressionRef &left_key, AbstractPlanNodeRef &subplan, uint32_t column,
+                              bool null_aware) {
   const auto &columns = subplan->OutputSchema().GetColumns();
   std::vector<AbstractExpressionRef> keys{left_key,
                                           std::make_shared<ColumnValueExpression>(0, column, columns[column])};
   CastComparedStrings(keys);
+  if (!null_aware) {
+    keys = {WithoutError(keys[0]), WithoutError(keys[1])};
+  }
   left_key = keys[0];
   if (HasType(keys[1], columns[column].GetType().GetTypeId())) {
     return;
@@ -298,6 +365,9 @@ auto Planner::GetBinaryExpressionFromFactory(const std::string &op_name, Abstrac
                                              AbstractExpressionRef right) -> AbstractExpressionRef {
   if (const auto comparison = ComparisonFromName(op_name); comparison.has_value()) {
     std::vector<AbstractExpressionRef> operands{std::move(left), std::move(right)};
+    if (auto exact = CompareExactly(operands, *comparison); exact != nullptr) {
+      return exact;
+    }
     CastComparedStrings(operands);
     return std::make_shared<ComparisonExpression>(std::move(operands[0]), std::move(operands[1]), *comparison);
   }

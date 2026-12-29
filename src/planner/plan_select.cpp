@@ -683,7 +683,7 @@ auto Planner::PlanSubqueryPredicate(const BoundSubqueryExpr &subquery, AbstractP
       throw PlannerException("IN subquery must return exactly one column");
     }
     auto [_, tested] = PlanExpression(*subquery.testexpr_, {outer});
-    CastSubqueryKey(tested, subplan, 0);
+    CastSubqueryKey(tested, subplan, 0, /*null_aware=*/subquery.negated_);
     auto right_key = std::make_shared<ColumnValueExpression>(1, 0, subplan->OutputSchema().GetColumn(0));
     auto join = std::make_shared<HashJoinPlanNode>(
         outer->output_schema_, outer, std::move(subplan), std::vector<AbstractExpressionRef>{std::move(tested)},
@@ -731,7 +731,7 @@ auto Planner::PlanCorrelatedExists(const BoundSubqueryExpr &subquery, AbstractPl
   std::vector<AbstractExpressionRef> right_keys;
   for (size_t i = 0; i < pairs.size(); i++) {
     auto [_, outer_key] = PlanExpression(*pairs[i].outer_, {outer});
-    CastSubqueryKey(outer_key, subplan, static_cast<uint32_t>(i));
+    CastSubqueryKey(outer_key, subplan, static_cast<uint32_t>(i), /*null_aware=*/false);
     left_keys.push_back(std::move(outer_key));
     right_keys.push_back(
         std::make_shared<ColumnValueExpression>(1, i, subplan->OutputSchema().GetColumn(static_cast<uint32_t>(i))));

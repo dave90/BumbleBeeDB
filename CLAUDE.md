@@ -243,9 +243,12 @@ casts to BOOLEAN only from `true`/`t`/`1` and `false`/`f`/`0`, in any case; a nu
 cast to a string it is `true` or `false`).
 A string compared with a BOOLEAN is cast to BOOLEAN, strictly. Compared with a number (`=`, `<`, IN, BETWEEN, joins,
 subqueries) it is the number it spells, else an error (`Planner::CastComparedStrings`). A constant gets the other side's
-type if that holds it exactly, else a wider one: `i = '9.5'` matches nothing, where DuckDB rounds. As the key of a join
-(`ON a.s = b.i`) a string that spells no number is no error but matches nothing (`MakeKey`), because all rows compute
-their key, also those another condition drops. Conditions (WHERE, HAVING, ON, operands of AND/OR) go
+type if that holds it exactly, else a wider one: `i = '9.5'` matches nothing, where DuckDB rounds. A string
+column is compared as DOUBLE, and with a BIGINT or a DECIMAL of more than 15 digits also in that type (`CompareExactly`).
+As the key of a join (`ON a.s = b.i`, IN, EXISTS; not NOT IN) a string that spells no number is no error but matches
+nothing, because all rows compute their key, also those another condition drops. A CAST that the query has is a hash join
+key only if it is the whole condition. A string is cast to an integer if its value is one (`'10.00'`, `'1e2'`).
+Conditions (WHERE, HAVING, ON, operands of AND/OR) go
 through `Planner::PlanCondition`, which casts them to BOOLEAN: the executor reads a condition as one byte per row.
 Scalar functions: `lower`, `upper`, `length` (characters),
 `extract(part FROM x)` / `date_part`, `date_trunc` (the unit must be a string literal), `to_timestamp`
