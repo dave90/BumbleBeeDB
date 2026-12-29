@@ -438,4 +438,31 @@ TEST_F(VectorOperationsCastTest, TryCastReportsFailureButConvertsGoodRows) {
   EXPECT_EQ(result.GetValue(3).GetAs<uint16_t>(), 3);
 }
 
+// A string spells a BOOLEAN in a few ways and is stored as exactly 1 or 0: comparisons read the byte.
+TEST_F(VectorOperationsCastTest, StringIntoBoolean) {
+  const auto cast = [](const std::string &text) -> Value {
+    Vector input(LogicalType(LogicalTypeId::STRING), 1);
+    input.SetValue(0, Value(text));
+    Vector result(LogicalType(LogicalTypeId::BOOLEAN), 1);
+    std::string error;
+    const bool ok = VectorOperations::TryCast(input, result, 1, &error);
+    EXPECT_EQ(ok, !result.GetValue(0).IsNull()) << text;
+    EXPECT_EQ(ok, error.empty()) << text;
+    return result.GetValue(0);
+  };
+  for (const auto *text : {"true", "t", "1", "TRUE", "T", "tRuE"}) {
+    const auto value = cast(text);
+    ASSERT_FALSE(value.IsNull()) << text;
+    EXPECT_EQ(value.GetAs<uint8_t>(), 1) << text;
+  }
+  for (const auto *text : {"false", "f", "0", "FALSE", "F", "fAlSe"}) {
+    const auto value = cast(text);
+    ASSERT_FALSE(value.IsNull()) << text;
+    EXPECT_EQ(value.GetAs<uint8_t>(), 0) << text;
+  }
+  for (const auto *text : {"", "7", "-1", "01", "1.0", "tru", "truee", "falsey", " true", "true ", "yes"}) {
+    EXPECT_TRUE(cast(text).IsNull()) << text;
+  }
+}
+
 }  // namespace bumblebee

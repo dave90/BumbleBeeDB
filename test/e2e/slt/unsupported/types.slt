@@ -1,6 +1,6 @@
 # Negative coverage: the column-type ceiling. Columns of these types can be declared, but there is
 # no way to get a value into them — there are no typed literals for them and no CAST — so any INSERT
-# is rejected. The reachable, end-to-end-usable types are INT, BIGINT, DOUBLE, VARCHAR and NULL
+# is rejected. The reachable, end-to-end-usable types are INT, BIGINT, DOUBLE, VARCHAR, BOOLEAN and NULL
 # (positive multi-type coverage lives across the slt/ subgroups). These pin the boundary.
 
 # TINYINT / SMALLINT: an integer literal binds as BIGINT and does not narrow into them.
@@ -23,12 +23,12 @@ CREATE TABLE t3(a FLOAT);
 statement error
 INSERT INTO t3 VALUES (1.5);
 
-# BOOLEAN: TRUE / FALSE are not supported literals (they parse to an unimplemented cast).
+# BOOLEAN: TRUE and FALSE work (see functions/booleans.slt), a string needs a CAST.
 statement ok
 CREATE TABLE t4(a BOOLEAN);
 
 statement error
-INSERT INTO t4 VALUES (TRUE);
+INSERT INTO t4 VALUES ('true');
 
 # DECIMAL: no decimal literal type.
 statement ok
