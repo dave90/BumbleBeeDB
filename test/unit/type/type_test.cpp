@@ -222,8 +222,6 @@ TEST(ValueTest, ScalarHasNoChildren) {
   EXPECT_TRUE(Value{static_cast<int32_t>(1)}.GetChildren().empty());
 }
 
-// A temporal type must absorb a string in a comparison: '1995-01-01' vs a DATE column coerces the
-// LITERAL to DATE — resolving to STRING instead would format every date of the column per row.
 TEST(LogicalTypeTest, CommonTypeOfBoolean) {
   const LogicalType boolean{LogicalTypeId::BOOLEAN};
   const LogicalType str{LogicalTypeId::STRING};
@@ -235,8 +233,20 @@ TEST(LogicalTypeTest, CommonTypeOfBoolean) {
     EXPECT_EQ(LogicalType::CommonType(boolean, LogicalType{id}).GetTypeId(), id);
     EXPECT_EQ(LogicalType::CommonType(LogicalType{id}, boolean).GetTypeId(), id);
   }
+  // Of a whole list: the order makes no difference.
+  const LogicalType integer{LogicalTypeId::INTEGER};
+  std::vector<LogicalType> types{str, boolean, integer};
+  for (int i = 0; i < 3; i++) {
+    std::rotate(types.begin(), types.begin() + 1, types.end());
+    EXPECT_EQ(LogicalType::CommonType(types).GetTypeId(), LogicalTypeId::STRING);
+    EXPECT_EQ(LogicalType::CommonType({types[1], types[0], types[2]}).GetTypeId(), LogicalTypeId::STRING);
+  }
+  EXPECT_EQ(LogicalType::CommonType(std::vector{str, boolean}).GetTypeId(), LogicalTypeId::BOOLEAN);
+  EXPECT_EQ(LogicalType::CommonType(std::vector<LogicalType>{}).GetTypeId(), LogicalTypeId::UNKNOWN);
 }
 
+// A temporal type must absorb a string in a comparison: '1995-01-01' vs a DATE column coerces the
+// LITERAL to DATE — resolving to STRING instead would format every date of the column per row.
 TEST(LogicalTypeTest, CommonTypeTemporalAbsorbsString) {
   const LogicalType str{LogicalTypeId::STRING};
   const LogicalType date{LogicalTypeId::DATE};

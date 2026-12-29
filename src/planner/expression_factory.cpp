@@ -114,8 +114,20 @@ static auto HasType(const AbstractExpressionRef &expr, LogicalTypeId id) -> bool
 }
 
 void Planner::CastStringsComparedToBoolean(std::vector<AbstractExpressionRef> &operands) {
-  if (std::none_of(operands.begin(), operands.end(),
-                   [](const auto &operand) { return HasType(operand, LogicalTypeId::BOOLEAN); })) {
+  const auto has = [&](LogicalTypeId id) {
+    return std::any_of(operands.begin(), operands.end(), [id](const auto &operand) { return HasType(operand, id); });
+  };
+  if (!has(LogicalTypeId::BOOLEAN) || !has(LogicalTypeId::STRING)) {
+    return;
+  }
+  // `i IN ('2', true)`: the number decides, and compares as strings. There a BOOLEAN is '1' or '0', not 'true'.
+  if (std::any_of(operands.begin(), operands.end(),
+                  [](const auto &operand) { return operand->GetReturnType().GetType().IsNumeric(); })) {
+    for (auto &operand : operands) {
+      if (HasType(operand, LogicalTypeId::BOOLEAN)) {
+        operand = CastAndFold(std::move(operand), LogicalType(LogicalTypeId::INTEGER));
+      }
+    }
     return;
   }
   for (auto &operand : operands) {
@@ -331,13 +343,14 @@ auto Planner::PlanCase(const BoundCase &expr, const std::vector<AbstractPlanNode
   for (const auto &child : expr.children_) {
     planned.push_back(std::get<1>(PlanExpression(*child, children)));
   }
-  LogicalType type(LogicalTypeId::UNKNOWN);
+  std::vector<LogicalType> types;
   const auto is_condition = [&planned](size_t i) { return i % 2 == 0 && i + 1 < planned.size(); };
   for (size_t i = 0; i < planned.size(); i++) {
     if (!is_condition(i)) {
-      type = LogicalType::CommonType(type, planned[i]->GetReturnType().GetType());
+      types.push_back(planned[i]->GetReturnType().GetType());
     }
   }
+  auto type = LogicalType::CommonType(types);
   if (type.GetTypeId() == LogicalTypeId::UNKNOWN) {
     type = LogicalType(LogicalTypeId::INTEGER);  // every result is NULL: any type will do
   }

@@ -1101,3 +1101,268 @@ query
 SELECT CAST(7 AS TINYINT) = true, true = CAST(7 AS TINYINT), true = CAST(1 AS TINYINT), true = 7;
 ----
 false false true false
+
+# Heap table: a term that casts sees only the rows the other terms leave, so 'n/a' is no error.
+statement ok
+CREATE TABLE guardh (k INT, b BOOLEAN, s VARCHAR);
+
+statement ok
+INSERT INTO guardh VALUES (1, true, '1'), (2, false, '0'), (3, true, 'n/a'), (4, false, '1'), (5, true, 't'), (6, false, 'f');
+
+query rowsort
+SELECT k FROM guardh WHERE s <> 'n/a' AND b = s;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE k <> 3 AND b = s;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE s IN ('0', '1') AND b = s;
+----
+1
+2
+
+query rowsort
+SELECT k FROM guardh WHERE s LIKE '_' AND b = s;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE k = 3 OR b = s;
+----
+1
+2
+3
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE k <> 3 AND s;
+----
+1
+4
+5
+
+query rowsort
+SELECT k FROM guardh WHERE k <> 3 AND k > 1 AND (k = 2 OR s);
+----
+2
+4
+5
+
+query rowsort
+SELECT k FROM guardh WHERE s IN ('0', '1') AND CAST(s AS INT) = 1;
+----
+1
+4
+
+query rowsort
+SELECT k FROM guardh WHERE k < 3 AND CAST(s AS INT) IN (1, 7);
+----
+1
+
+query rowsort
+SELECT k FROM guardh WHERE k <> 3 AND s IN (true);
+----
+1
+4
+5
+
+query rowsort
+SELECT k FROM guardh WHERE CASE WHEN k <> 3 THEN b = s END;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE k IN ('2', true);
+----
+1
+2
+
+query rowsort
+SELECT k FROM guardh WHERE k IN (true, '2');
+----
+1
+2
+
+query rowsort
+SELECT x.k, y.k FROM guardh x JOIN guardh y ON x.k = y.k AND x.b = y.s WHERE y.s <> 'n/a';
+----
+1 1
+2 2
+5 5
+6 6
+
+statement error
+SELECT k FROM guardh WHERE k <> 2 AND b = s;
+
+# An outer join whose condition is always true keeps the WHERE.
+query
+SELECT COUNT(*) FROM guardh x LEFT JOIN guardh y ON 0.5 WHERE x.k > 5;
+----
+6
+
+query
+SELECT COUNT(*) FROM guardh x LEFT JOIN guardh y ON 1 WHERE x.k > 5 AND y.k < 3;
+----
+2
+
+query
+SELECT COUNT(*) FROM guardh x LEFT JOIN guardh y ON 't' WHERE x.k > 9;
+----
+0
+
+# Parquet table: a term that casts sees only the rows the other terms leave, so 'n/a' is no error.
+statement ok
+CREATE TABLE guardp (k INT, b BOOLEAN, s VARCHAR) WITH (format='parquet', location='${TMPDIR}/guardp');
+
+statement ok
+INSERT INTO guardp VALUES (1, true, '1'), (2, false, '0'), (3, true, 'n/a'), (4, false, '1'), (5, true, 't'), (6, false, 'f');
+
+query rowsort
+SELECT k FROM guardp WHERE s <> 'n/a' AND b = s;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE k <> 3 AND b = s;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE s IN ('0', '1') AND b = s;
+----
+1
+2
+
+query rowsort
+SELECT k FROM guardp WHERE s LIKE '_' AND b = s;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE k = 3 OR b = s;
+----
+1
+2
+3
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE k <> 3 AND s;
+----
+1
+4
+5
+
+query rowsort
+SELECT k FROM guardp WHERE k <> 3 AND k > 1 AND (k = 2 OR s);
+----
+2
+4
+5
+
+query rowsort
+SELECT k FROM guardp WHERE s IN ('0', '1') AND CAST(s AS INT) = 1;
+----
+1
+4
+
+query rowsort
+SELECT k FROM guardp WHERE k < 3 AND CAST(s AS INT) IN (1, 7);
+----
+1
+
+query rowsort
+SELECT k FROM guardp WHERE k <> 3 AND s IN (true);
+----
+1
+4
+5
+
+query rowsort
+SELECT k FROM guardp WHERE CASE WHEN k <> 3 THEN b = s END;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE k IN ('2', true);
+----
+1
+2
+
+query rowsort
+SELECT k FROM guardp WHERE k IN (true, '2');
+----
+1
+2
+
+query rowsort
+SELECT x.k, y.k FROM guardp x JOIN guardp y ON x.k = y.k AND x.b = y.s WHERE y.s <> 'n/a';
+----
+1 1
+2 2
+5 5
+6 6
+
+statement error
+SELECT k FROM guardp WHERE k <> 2 AND b = s;
+
+# An outer join whose condition is always true keeps the WHERE.
+query
+SELECT COUNT(*) FROM guardp x LEFT JOIN guardp y ON 0.5 WHERE x.k > 5;
+----
+6
+
+query
+SELECT COUNT(*) FROM guardp x LEFT JOIN guardp y ON 1 WHERE x.k > 5 AND y.k < 3;
+----
+2
+
+query
+SELECT COUNT(*) FROM guardp x LEFT JOIN guardp y ON 't' WHERE x.k > 9;
+----
+0
+
+# With a number among them, strings and booleans become strings, in any order.
+query rowsort
+SELECT * FROM (VALUES ('x'), (true), (1)) AS t(x);
+----
+'x'
+'true'
+'1'
+
+query rowsort
+SELECT * FROM (VALUES (true), (1), ('x')) AS t(x);
+----
+'x'
+'true'
+'1'

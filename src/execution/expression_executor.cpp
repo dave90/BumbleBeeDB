@@ -716,6 +716,18 @@ static void ReleaseView(DataChunk &view, const std::vector<idx_t> &columns) {
   }
 }
 
+auto ExpressionExecutor::CanFailOnARow(const AbstractExpression &expr) -> bool {
+  if (const auto *cast = dynamic_cast<const CastExpression *>(&expr); cast != nullptr && cast->strict_) {
+    std::vector<idx_t> columns;
+    CollectColumns(expr, columns);
+    if (!columns.empty()) {
+      return true;
+    }
+  }
+  return std::any_of(expr.children_.begin(), expr.children_.end(),
+                     [](const auto &child) { return CanFailOnARow(*child); });
+}
+
 auto ExpressionExecutor::GetCaseState(const CaseExpression &expr, DataChunk &input, idx_t count) -> CaseState & {
   auto [it, inserted] = case_states_.try_emplace(&expr);
   auto &state = it->second;
@@ -956,7 +968,8 @@ auto ExpressionExecutor::SelectRows(const AbstractExpression &expr, DataChunk &i
   // a boolean vector per node, AND them element-wise over EVERY row, and rescan the result per
   // row — a date-range `a >= x AND a < y` over a full scan pays that on all 100M rows.
   std::vector<const ComparisonExpression *> conjuncts;
-  if (count > 0 && CollectComparisonConjuncts(expr, conjuncts)) {
+  if (count > 0 && CollectComparisonConjuncts(expr, conjuncts) &&
+      std::none_of(conjuncts.begin() + 1, conjuncts.end(), [](const auto *cmp) { return CanFailOnARow(*cmp); })) {
     return SelectConjuncts(conjuncts, input, count, nullptr, count, sel, scratch);
   }
   return count > 0 ? SelectNarrowed(expr, input, count, nullptr, count, sel) : 0;
@@ -1016,11 +1029,16 @@ static auto SubtractRows(const SelectionVector *rows, idx_t row_count, const Sel
 
 auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChunk &input, idx_t count,
                                         const SelectionVector *rows, idx_t row_count, SelectionVector &sel) -> idx_t {
+  const auto *logic = dynamic_cast<const LogicExpression *>(&expr);
+  if (logic == nullptr && rows != nullptr && CanFailOnARow(expr)) {
+    return SelectEvaluated(expr, input, count, rows, row_count, sel);
+  }
+
   if (const auto *cmp = dynamic_cast<const ComparisonExpression *>(&expr); cmp != nullptr) {
     return SelectConjuncts({cmp}, input, count, rows, row_count, sel, sel);  // one comparison: no scratch
   }
 
-  if (const auto *logic = dynamic_cast<const LogicExpression *>(&expr); logic != nullptr) {
+  if (logic != nullptr) {
     BorrowedSelection other(*this, count);
     if (logic->logic_type_ == LogicType::And) {
       const idx_t n = SelectNarrowed(*logic->children_[0], input, count, rows, row_count, *other);
@@ -1066,7 +1084,7 @@ auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChun
 auto ExpressionExecutor::SelectEvaluated(const AbstractExpression &expr, DataChunk &input, idx_t count,
                                          const SelectionVector *rows, idx_t row_count, SelectionVector &sel) -> idx_t {
   // Over a view of the rows to test, unless that is most of them: reading through a selection costs too.
-  const bool use_view = rows != nullptr && row_count < count / 2;
+  const bool use_view = rows != nullptr && (row_count < count / 2 || CanFailOnARow(expr));
   ViewState *state = nullptr;
   if (use_view) {
     auto [it, inserted] = view_states_.try_emplace(&expr);

@@ -138,7 +138,8 @@ runs pipelines with morsel-parallel tasks → a `PhysicalResultCollector` sinks 
   entries only if that row is deleted, changed or invisible. The row has to be read: the index knows nothing of MVCC.
   Page reads all take the buffer pool's one latch, so fewer of them count for more than more tasks.
 - Conditions every branch of an OR repeats are pulled out of it (`factor_or.cpp`). A filter's terms are tested one after
-  the other, each only on the rows still undecided (`ExpressionExecutor::SelectNarrowed`).
+  the other, each only on the rows still undecided (`ExpressionExecutor::SelectNarrowed`). A term that casts strictly must never
+  see a row an earlier term dropped (`CanFailOnARow`); the parquet scan, which reorders the terms, runs those last.
 - Join ordering (`src/optimizer/join_order/`) works from row counts alone. The columns of a key shared by two tables
   are NOT independent: they have at most as many combinations as the smaller table has rows. Equalities the query
   implies (`p = l AND ps = l` gives `p = ps`) are join edges too, and subqueries in FROM are sized from their plan.

@@ -83,6 +83,14 @@ class ExpressionExecutor {
    */
   auto Select(DataChunk &input, SelectionVector &sel) -> idx_t;
 
+  /**
+   * @brief May evaluating `expr` fail on one row and not on another? True if it casts, strictly, what it reads.
+   *
+   * Such a term of a condition must only see the rows the terms before it left: `s <> '' AND CAST(s AS INT) = 1`
+   * is no error if some `s` is empty.
+   */
+  static auto CanFailOnARow(const AbstractExpression &expr) -> bool;
+
  private:
   /** Lets a set of `std::string` be asked for a view, without copying it. */
   struct StringViewHash {
@@ -162,7 +170,8 @@ class ExpressionExecutor {
   /**
    * @brief Run AND-ed comparisons as a narrowing chain over the rows `rows` (nullptr = all) names.
    *
-   * The operands are evaluated over the whole input, only the comparisons are restricted to the rows.
+   * The operands are evaluated over the whole input, only the comparisons are restricted to the rows. So no
+   * comparison but one that is given all rows may fail on a row (`CanFailOnARow`).
    *
    * @param conjuncts The comparisons, at least one.
    * @param input The rows.

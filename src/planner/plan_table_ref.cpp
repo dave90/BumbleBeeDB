@@ -180,10 +180,12 @@ auto Planner::PlanExpressionListRef(const BoundExpressionListRef &table_ref) -> 
   std::vector<Column> cols;
   cols.reserve(width);
   for (idx_t idx = 0; idx < width; idx++) {
-    LogicalType common = all_exprs[0][idx]->GetReturnType().GetType();
-    for (idx_t r = 1; r < all_exprs.size(); r++) {
-      common = LogicalType::CommonType(common, all_exprs[r][idx]->GetReturnType().GetType());
+    std::vector<LogicalType> types;
+    types.reserve(all_exprs.size());
+    for (const auto &row : all_exprs) {
+      types.push_back(row[idx]->GetReturnType().GetType());
     }
+    const auto common = LogicalType::CommonType(types);
     // Take the Column of the first row already AT the common type — it carries the extra metadata a
     // variable-length type needs (a VARCHAR's length). Only when no row matches exactly (a widened
     // numeric, or an all-NULL column) is the bare fixed-size constructor safe to use.

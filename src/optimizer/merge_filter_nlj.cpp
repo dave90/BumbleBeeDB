@@ -113,15 +113,16 @@ auto Optimizer::OptimizeMergeFilterNLJ(const AbstractPlanNodeRef &plan) -> Abstr
                                             nlj_plan.GetRightPlan()->OutputSchema().GetColumnCount());
 
   AbstractExpressionRef merged;
+  if (nlj_plan.GetJoinType() != JoinType::INNER) {
+    // Outer join: folding the filter in would change the answer, even into a condition that is always true.
+    return optimized_plan;
+  }
   if (IsPredicateTrue(nlj_plan.Predicate())) {
     // Cross product: the filter becomes the join predicate outright.
     merged = std::move(rewritten);
-  } else if (nlj_plan.GetJoinType() == JoinType::INNER) {
+  } else {
     // Inner join: ON and WHERE are interchangeable, so conjoin them.
     merged = std::make_shared<LogicExpression>(nlj_plan.Predicate(), std::move(rewritten), LogicType::And);
-  } else {
-    // Outer join with an existing predicate: folding the filter in would change the answer.
-    return optimized_plan;
   }
 
   return std::make_shared<NestedLoopJoinPlanNode>(filter_plan.output_schema_, nlj_plan.GetLeftPlan(),

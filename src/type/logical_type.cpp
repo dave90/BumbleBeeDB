@@ -404,6 +404,40 @@ auto LogicalType::CommonType(const LogicalType &lhs, const LogicalType &rhs) -> 
   return SizeOf(lhs.ctype_) >= SizeOf(rhs.ctype_) ? lhs : rhs;
 }
 
+auto LogicalType::CommonType(const std::vector<LogicalType> &types) -> LogicalType {
+  const auto has = [&](LogicalTypeId id) {
+    return std::any_of(types.begin(), types.end(), [id](const auto &type) { return type.type_ == id; });
+  };
+  if (has(LogicalTypeId::STRING) && has(LogicalTypeId::BOOLEAN) &&
+      std::any_of(types.begin(), types.end(), [](const auto &type) { return type.IsNumeric(); })) {
+    return LogicalTypeId::STRING;
+  }
+  LogicalType common(LogicalTypeId::UNKNOWN);
+  for (const auto &type : types) {
+    common = CommonType(common, type);
+  }
+  return common;
+}
+
+auto LogicalType::IsNumeric() const -> bool {
+  switch (type_) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
+    case LogicalTypeId::DECIMAL:
+      return true;
+    default:
+      return false;
+  }
+}
+
 auto LogicalType::FromString(const std::string &type_name) -> LogicalType {
   const auto name = StringUtil::Lower(type_name);
 
