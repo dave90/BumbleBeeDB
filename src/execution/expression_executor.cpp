@@ -739,18 +739,32 @@ static auto CastNeverFails(const LogicalType &from, const LogicalType &to) -> bo
   }
 }
 
-auto ExpressionExecutor::CanFailOnARow(const AbstractExpression &expr) -> bool {
-  if (const auto *cast = dynamic_cast<const CastExpression *>(&expr);
-      cast != nullptr && cast->strict_ &&
-      !CastNeverFails(cast->children_[0]->GetReturnType().GetType(), cast->GetReturnType().GetType())) {
-    std::vector<idx_t> columns;
-    CollectColumns(expr, columns);
-    if (!columns.empty()) {
-      return true;
-    }
+/** @brief Does `expr` itself, whatever its children do, fail on some values it may read? */
+static auto IsFailingCast(const AbstractExpression &expr) -> bool {
+  const auto *cast = dynamic_cast<const CastExpression *>(&expr);
+  if (cast == nullptr || !cast->strict_ ||
+      CastNeverFails(cast->children_[0]->GetReturnType().GetType(), cast->GetReturnType().GetType())) {
+    return false;
   }
-  return std::any_of(expr.children_.begin(), expr.children_.end(),
-                     [](const auto &child) { return CanFailOnARow(*child); });
+  std::vector<idx_t> columns;
+  CollectColumns(expr, columns);
+  return !columns.empty();  // a cast of constants fails on every row or on none
+}
+
+auto ExpressionExecutor::CanFailOnARow(const AbstractExpression &expr) -> bool {
+  return IsFailingCast(expr) || std::any_of(expr.children_.begin(), expr.children_.end(),
+                                            [](const auto &child) { return CanFailOnARow(*child); });
+}
+
+auto ExpressionExecutor::MarkFailing(const AbstractExpression &expr) -> bool {
+  bool fails = IsFailingCast(expr);
+  for (const auto &child : expr.children_) {
+    fails |= MarkFailing(*child);
+  }
+  if (fails) {
+    failing_.insert(&expr);
+  }
+  return fails;
 }
 
 auto ExpressionExecutor::GetCaseState(const CaseExpression &expr, DataChunk &input, idx_t count) -> CaseState & {
@@ -995,7 +1009,7 @@ auto ExpressionExecutor::SelectRows(const AbstractExpression &expr, DataChunk &i
   std::vector<const ComparisonExpression *> conjuncts;
   if (count > 0 && CollectComparisonConjuncts(expr, conjuncts) &&
       std::none_of(conjuncts.begin(), conjuncts.end(),
-                   [&](const auto *cmp) { return conjuncts.size() > 1 && CanFailOnARow(*cmp); })) {
+                   [&](const auto *cmp) { return conjuncts.size() > 1 && CanFail(*cmp); })) {
     return SelectConjuncts(conjuncts, input, count, nullptr, count, sel, scratch);
   }
   return count > 0 ? SelectNarrowed(expr, input, count, nullptr, count, sel) : 0;
@@ -1056,7 +1070,7 @@ static auto SubtractRows(const SelectionVector *rows, idx_t row_count, const Sel
 auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChunk &input, idx_t count,
                                         const SelectionVector *rows, idx_t row_count, SelectionVector &sel) -> idx_t {
   const auto *logic = dynamic_cast<const LogicExpression *>(&expr);
-  if (logic == nullptr && rows != nullptr && CanFailOnARow(expr)) {
+  if (logic == nullptr && rows != nullptr && CanFail(expr)) {
     return SelectEvaluated(expr, input, count, rows, row_count, sel);
   }
 
@@ -1067,7 +1081,7 @@ auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChun
   if (logic != nullptr) {
     BorrowedSelection other(*this, count);
     // The side that can fail goes last, wherever the query has it: the other one may be its guard.
-    const bool swap = CanFailOnARow(*logic->children_[0]) && !CanFailOnARow(*logic->children_[1]);
+    const bool swap = CanFail(*logic->children_[0]) && !CanFail(*logic->children_[1]);
     const auto &first = *logic->children_[swap ? 1 : 0];
     const auto &second = *logic->children_[swap ? 0 : 1];
     if (logic->logic_type_ == LogicType::And) {
@@ -1114,7 +1128,7 @@ auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChun
 auto ExpressionExecutor::SelectEvaluated(const AbstractExpression &expr, DataChunk &input, idx_t count,
                                          const SelectionVector *rows, idx_t row_count, SelectionVector &sel) -> idx_t {
   // Over a view of the rows to test, unless that is most of them: reading through a selection costs too.
-  const bool use_view = rows != nullptr && (row_count < count / 2 || CanFailOnARow(expr));
+  const bool use_view = rows != nullptr && (row_count < count / 2 || CanFail(expr));
   ViewState *state = nullptr;
   if (use_view) {
     auto [it, inserted] = view_states_.try_emplace(&expr);
