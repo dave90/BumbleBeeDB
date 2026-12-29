@@ -198,8 +198,8 @@ static auto HasType(const AbstractExpressionRef &expr, LogicalTypeId id) -> bool
 }
 
 /** @brief Cast `arg`, marked as a cast that the query does not have. */
-static auto CastForComparison(AbstractExpressionRef arg, const LogicalType &target,
-                              bool strict = true) -> AbstractExpressionRef {
+static auto CastForComparison(AbstractExpressionRef arg, const LogicalType &target, bool strict = true)
+    -> AbstractExpressionRef {
   auto cast = std::make_shared<CastExpression>(std::move(arg), target, strict);
   cast->for_comparison_ = true;
   return cast;
@@ -270,8 +270,8 @@ static auto IsExactDouble(const AbstractExpressionRef &expr) -> bool {
  *
  * @return The comparison, or nullptr if the operands are others.
  */
-static auto CompareExactly(const std::vector<AbstractExpressionRef> &operands,
-                           ComparisonType type) -> AbstractExpressionRef {
+static auto CompareExactly(const std::vector<AbstractExpressionRef> &operands, ComparisonType type)
+    -> AbstractExpressionRef {
   const LogicalType real(LogicalTypeId::DOUBLE);
   const size_t text = HasType(operands[0], LogicalTypeId::STRING) ? 0 : 1;
   const auto &number = operands[1 - text];
