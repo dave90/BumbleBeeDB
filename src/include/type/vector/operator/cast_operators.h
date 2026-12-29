@@ -13,6 +13,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -258,79 +259,64 @@ struct TryIntegerCast {
   }
 };
 
-/** @brief Fold the accumulated fractional digits into `result`. */
-template <class T, bool NEGATIVE>
-static void ComputeDoubleResult(T &result, idx_t decimal, idx_t decimal_factor) {
-  if (decimal_factor > 1) {
-    if (NEGATIVE) {
-      result -= static_cast<T>(decimal) / static_cast<T>(decimal_factor);
-    } else {
-      result += static_cast<T>(decimal) / static_cast<T>(decimal_factor);
+/**
+ * @brief Parse `len` bytes of `buf`, which starts with no space, as a floating-point value.
+ *
+ * The result is the DOUBLE closest to the number, which is also what a numeric literal and a cast of a DECIMAL
+ * give: 6 + 69 / 100 is not 6.69, and the two would not compare equal.
+ *
+ * @return True on a full parse. The result may still be infinite.
+ */
+inline auto ParseDouble(const char *buf, idx_t len, double &result) -> bool {
+  constexpr uint64_t MAX_EXACT = 1ULL << 53;  // a DOUBLE holds every integer up to here
+  constexpr int64_t MAX_EXACT_POWER = 22;     // and every power of ten up to this one
+  while (len > 0 && StringUtil::CharacterIsSpace(buf[len - 1])) {
+    len--;
+  }
+  const bool negative = len > 0 && *buf == '-';
+  idx_t pos = len > 0 && (*buf == '-' || *buf == '+') ? 1 : 0;
+  uint64_t digits = 0;
+  int64_t exponent = 0;
+  bool any_digit = false;
+  bool exact = true;
+  bool in_fraction = false;
+  for (; pos < len; pos++) {
+    if (buf[pos] == '.' && !in_fraction) {
+      in_fraction = true;
+      continue;
+    }
+    if (!StringUtil::CharacterIsDigit(buf[pos])) {
+      break;
+    }
+    any_digit = true;
+    exact = exact && digits <= MAX_EXACT;
+    if (exact) {
+      digits = digits * 10 + static_cast<uint64_t>(buf[pos] - '0');
+      exponent -= in_fraction ? 1 : 0;
     }
   }
-}
-
-/** @brief Parse `len` bytes of `buf` as a floating-point value into `result`. */
-template <class T, bool NEGATIVE>
-static auto DoubleCastLoop(const char *buf, idx_t len, T &result) -> bool {
-  idx_t start_pos = (NEGATIVE || *buf == '+') ? 1 : 0;
-  idx_t pos = start_pos;
-  idx_t decimal = 0;
-  idx_t decimal_factor = 0;
-  while (pos < len) {
-    if (!StringUtil::CharacterIsDigit(buf[pos])) {
-      if (buf[pos] == '.') {
-        if (decimal_factor != 0) {
-          // A second decimal point.
-          return false;
-        }
-        decimal_factor = 1;
-        pos++;
-        continue;
-      }
-      if (StringUtil::CharacterIsSpace(buf[pos])) {
-        // Skip trailing spaces; anything else after them is a parse error.
-        while (++pos < len) {
-          if (!StringUtil::CharacterIsSpace(buf[pos])) {
-            return false;
-          }
-        }
-        ComputeDoubleResult<T, NEGATIVE>(result, decimal, decimal_factor);
-        return true;
-      }
-      if (buf[pos] == 'e' || buf[pos] == 'E') {
-        if (pos == start_pos) {
-          return false;
-        }
-        // An exponent: parse an integer, this time without allowing another exponent.
-        pos++;
-        int64_t exponent = 0;
-        if (!TryIntegerCast::Operation<string_t, int64_t, true, false>(buf + pos, len - pos, exponent)) {
-          return false;
-        }
-        ComputeDoubleResult<T, NEGATIVE>(result, decimal, decimal_factor);
-        if (result > NumericLimits<T>::Maximum() / static_cast<T>(std::pow(10.0L, static_cast<long double>(exponent)))) {
-          return false;
-        }
-        result = result * static_cast<T>(std::pow(10.0L, static_cast<long double>(exponent)));
-        return true;
-      }
+  if (!any_digit) {
+    return false;
+  }
+  if (pos < len) {
+    int64_t written = 0;
+    if ((buf[pos] != 'e' && buf[pos] != 'E') ||
+        !TryIntegerCast::Operation<string_t, int64_t, true, false>(buf + pos + 1, len - pos - 1, written)) {
       return false;
     }
-    T digit = static_cast<T>(buf[pos++] - '0');
-    if (decimal_factor == 0) {
-      result = result * 10 + (NEGATIVE ? -digit : digit);
-    } else {
-      if (decimal_factor >= 1000000000000000000ULL) {
-        // The fractional part would overflow: ignore any further digits.
-        continue;
-      }
-      decimal = decimal * 10 + static_cast<idx_t>(digit);
-      decimal_factor *= 10;
-    }
+    exact = exact && written >= -MAX_EXACT_POWER && written <= MAX_EXACT_POWER;
+    exponent += exact ? written : 0;
   }
-  ComputeDoubleResult<T, NEGATIVE>(result, decimal, decimal_factor);
-  return pos > start_pos;
+  if (exact && digits <= MAX_EXACT && std::abs(exponent) <= MAX_EXACT_POWER) {
+    // One operation on two exact numbers rounds once.
+    const double power = NumericHelper::DOUBLE_POWERS_OF_TEN[std::abs(exponent)];
+    result = exponent < 0 ? static_cast<double>(digits) / power : static_cast<double>(digits) * power;
+    result = negative && digits != 0 ? -result : result;  // no -0, whose bytes a hash tells from those of 0
+    return true;
+  }
+  result = std::strtod(std::string(buf, len).c_str(), nullptr);
+  result = result == 0 ? 0 : result;
+  return true;
 }
 
 /** @return True if `value` is a finite number. */
@@ -365,18 +351,11 @@ struct TryDoubleCast {
     if (len == 0) {
       return false;
     }
-    bool negative = *buf == '-';
-
-    result = 0;
-    if (!negative) {
-      if (!DoubleCastLoop<T, false>(buf, len, result)) {
-        return false;
-      }
-    } else {
-      if (!DoubleCastLoop<T, true>(buf, len, result)) {
-        return false;
-      }
+    double parsed;
+    if (!ParseDouble(buf, len, parsed)) {
+      return false;
     }
+    result = static_cast<T>(parsed);
     return CheckDoubleValidity<T>(result);
   }
 };

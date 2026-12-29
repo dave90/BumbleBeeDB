@@ -1,0 +1,1103 @@
+# A number compared with a string: the string is compared as the number it spells, and one that spells none is an
+# error. The same queries run on a heap table and on an external parquet table.
+
+statement ok
+CREATE TABLE nh (k INT, i INT, d DECIMAL(6,2), f DOUBLE, s VARCHAR, b BIGINT);
+
+statement ok
+INSERT INTO nh VALUES (1, 10, CAST('10' AS DECIMAL(6,2)), 10.0, '10', 9007199254740993), (2, 9, CAST('9.5' AS DECIMAL(6,2)), 9.5, '9.50', 9007199254740992), (3, 100, CAST('6.69' AS DECIMAL(6,2)), 6.69, '1e2', 5), (4, -3, CAST('-3' AS DECIMAL(6,2)), -3.0, ' -3 ', 5), (5, NULL, NULL, NULL, NULL, NULL);
+
+statement ok
+CREATE TABLE uh (n INT, s VARCHAR);
+
+statement ok
+INSERT INTO uh VALUES (1, '10'), (2, '10.0'), (3, '9'), (4, '010'), (5, NULL);
+
+# However the number is written.
+query rowsort
+SELECT k FROM nh WHERE d = '10';
+----
+1
+
+query rowsort
+SELECT k FROM nh WHERE d = '9.5';
+----
+2
+
+query rowsort
+SELECT k FROM nh WHERE '9.500' = d;
+----
+2
+
+query rowsort
+SELECT k FROM nh WHERE i = '10';
+----
+1
+
+query rowsort
+SELECT k FROM nh WHERE i = '010';
+----
+1
+
+query rowsort
+SELECT k FROM nh WHERE i = ' 10 ';
+----
+1
+
+query rowsort
+SELECT k FROM nh WHERE i = '1e1';
+----
+1
+
+query rowsort
+SELECT k FROM nh WHERE i = '10.0';
+----
+1
+
+query rowsort
+SELECT k FROM nh WHERE f = '10';
+----
+1
+
+query rowsort
+SELECT k FROM nh WHERE f = '6.69';
+----
+3
+
+query rowsort
+SELECT k FROM nh WHERE d = '6.69';
+----
+3
+
+query rowsort
+SELECT k FROM nh WHERE d <> '10';
+----
+2
+3
+4
+
+# By value, not letter by letter.
+query rowsort
+SELECT k FROM nh WHERE i < '9';
+----
+4
+
+query rowsort
+SELECT k FROM nh WHERE i > '9';
+----
+1
+3
+
+query rowsort
+SELECT k FROM nh WHERE i >= '9';
+----
+1
+2
+3
+
+query rowsort
+SELECT k FROM nh WHERE d < '9';
+----
+3
+4
+
+query rowsort
+SELECT k FROM nh WHERE i >= '9' AND i <= '10';
+----
+1
+2
+
+query rowsort
+SELECT k FROM nh WHERE i + 1 = '11';
+----
+1
+
+# A number the column's type cannot hold is not rounded and not an error.
+query rowsort
+SELECT k FROM nh WHERE i = '9.5';
+----
+
+query rowsort
+SELECT k FROM nh WHERE i < '9.5';
+----
+2
+4
+
+query rowsort
+SELECT k FROM nh WHERE i = '95e-1';
+----
+
+query rowsort
+SELECT k FROM nh WHERE d = '9.499';
+----
+
+query rowsort
+SELECT k FROM nh WHERE d > '9.499';
+----
+1
+2
+
+query rowsort
+SELECT k FROM nh WHERE d < '1000000';
+----
+1
+2
+3
+4
+
+query rowsort
+SELECT k FROM nh WHERE i < '99999999999';
+----
+1
+2
+3
+4
+
+query rowsort
+SELECT k FROM nh WHERE CAST(i AS TINYINT) < '300';
+----
+1
+2
+3
+4
+
+query rowsort
+SELECT k FROM nh WHERE i > '-1e30';
+----
+1
+2
+3
+4
+
+query rowsort
+SELECT k FROM nh WHERE b = '9007199254740993';
+----
+1
+
+# IN lists, NULLs and CASE.
+query rowsort
+SELECT k FROM nh WHERE i IN ('010', '9');
+----
+1
+2
+
+query rowsort
+SELECT k FROM nh WHERE i IN ('010', 9);
+----
+1
+2
+
+query rowsort
+SELECT k FROM nh WHERE i NOT IN ('010', '9');
+----
+3
+4
+
+query rowsort
+SELECT k FROM nh WHERE d IN ('10', '9.5');
+----
+1
+2
+
+query rowsort
+SELECT k FROM nh WHERE i IN ('10', '9.5');
+----
+1
+
+query rowsort
+SELECT k FROM nh WHERE i IN ('10', true, '9');
+----
+1
+2
+
+query rowsort
+SELECT k FROM nh WHERE s IN (10, 100);
+----
+1
+3
+
+query rowsort
+SELECT k FROM nh WHERE i IN ('10', NULL);
+----
+1
+
+query rowsort
+SELECT k FROM nh WHERE i = CAST(NULL AS VARCHAR);
+----
+
+query rowsort
+SELECT k, CASE i WHEN '010' THEN 'ten' WHEN '9.0' THEN 'nine' END FROM nh WHERE k < 4;
+----
+1 'ten'
+2 'nine'
+3 NULL
+
+# A column of strings.
+query rowsort
+SELECT k FROM nh WHERE s = 10;
+----
+1
+
+query rowsort
+SELECT k FROM nh WHERE s = 9.5;
+----
+2
+
+query rowsort
+SELECT k FROM nh WHERE s < 10;
+----
+2
+4
+
+query rowsort
+SELECT k FROM nh WHERE i = s;
+----
+1
+3
+4
+
+query rowsort
+SELECT k FROM nh WHERE d = s;
+----
+1
+2
+4
+
+query rowsort
+SELECT k FROM nh WHERE f = s;
+----
+1
+2
+4
+
+query rowsort
+SELECT k FROM nh WHERE s = d AND k = 1;
+----
+1
+
+# Strings that are not numbers. A term that keeps them away protects the comparison.
+statement error
+SELECT k FROM nh WHERE i = 'x';
+
+statement error
+SELECT k FROM nh WHERE i = '';
+
+statement error
+SELECT k FROM nh WHERE d = '1.2.3';
+
+statement error
+SELECT k FROM nh WHERE f = 'nan';
+
+statement error
+SELECT k FROM nh WHERE i IN ('10', 'x');
+
+statement ok
+INSERT INTO nh VALUES (6, 6, NULL, NULL, 'n/a', 6);
+
+statement error
+SELECT k FROM nh WHERE i = s;
+
+query rowsort
+SELECT k FROM nh WHERE s <> 'n/a' AND i = s;
+----
+1
+3
+4
+
+query rowsort
+SELECT k FROM nh WHERE i = s AND k < 6;
+----
+1
+3
+4
+
+query rowsort
+SELECT k FROM nh WHERE k = 6 OR s = 10;
+----
+1
+6
+
+# Joins.
+query rowsort
+SELECT k, n FROM nh JOIN uh ON i = uh.s;
+----
+1 1
+1 2
+1 4
+2 3
+
+query rowsort
+SELECT k, n FROM nh, uh WHERE d = uh.s;
+----
+1 1
+1 2
+1 4
+
+query rowsort
+SELECT k, n FROM nh LEFT JOIN uh ON i = uh.s WHERE k < 4;
+----
+1 1
+1 2
+1 4
+2 3
+3 NULL
+
+query rowsort
+SELECT k, n FROM uh JOIN nh ON CAST(uh.s AS DOUBLE) = i AND k <> n;
+----
+1 2
+1 4
+2 3
+
+query rowsort
+SELECT a.k, b.k FROM nh a JOIN nh b ON a.i = b.d;
+----
+1 1
+4 4
+
+# As a join key a string that is no number matches nothing: another condition may keep it away. A CAST still fails.
+statement ok
+INSERT INTO uh VALUES (6, 'x');
+
+query rowsort
+SELECT k, n FROM nh JOIN uh ON i = uh.s AND n < 3;
+----
+1 1
+1 2
+
+query rowsort
+SELECT n, k FROM uh LEFT JOIN nh ON uh.s <> 'x' AND uh.s = i WHERE n > 3;
+----
+4 1
+5 NULL
+6 NULL
+
+query rowsort
+SELECT n, k FROM uh LEFT JOIN nh ON uh.s = i WHERE uh.s <> 'x' AND n > 2;
+----
+3 2
+4 1
+
+statement error
+SELECT k, n FROM nh JOIN uh ON i = CAST(uh.s AS DOUBLE);
+
+statement ok
+DELETE FROM uh WHERE n = 6;
+
+# Three tables: '10' = 10 and 10 = '010' do not make '10' = '010'.
+query rowsort
+SELECT k, x.n, y.n FROM nh, uh x, uh y WHERE i = x.s AND i = y.s AND x.n < y.n;
+----
+1 1 2
+1 1 4
+1 2 4
+
+query rowsort
+SELECT x.n, y.n FROM nh, uh x, uh y WHERE i = x.s AND x.s = y.s;
+----
+1 1
+2 2
+3 3
+4 4
+
+# Subqueries.
+query rowsort
+SELECT k FROM nh WHERE i IN (SELECT s FROM uh);
+----
+1
+2
+
+query rowsort
+SELECT k FROM nh WHERE d IN (SELECT s FROM uh);
+----
+1
+
+query rowsort
+SELECT k FROM nh WHERE i NOT IN (SELECT s FROM uh WHERE n < 5);
+----
+3
+4
+6
+
+query rowsort
+SELECT n FROM uh WHERE s IN (SELECT i FROM nh);
+----
+1
+2
+3
+4
+
+query rowsort
+SELECT k FROM nh WHERE EXISTS (SELECT 1 FROM uh WHERE uh.s = i);
+----
+1
+2
+
+query rowsort
+SELECT k FROM nh WHERE NOT EXISTS (SELECT 1 FROM uh WHERE uh.s = i);
+----
+3
+4
+5
+6
+
+query rowsort
+SELECT k FROM nh WHERE i = (SELECT MIN(s) FROM uh);
+----
+1
+
+# One group for '10', '10.0' and '010': each outer row is joined once.
+query rowsort
+SELECT k FROM nh WHERE 3 = (SELECT COUNT(*) FROM uh WHERE uh.s = i);
+----
+1
+
+query rowsort
+SELECT n FROM uh WHERE 1 = (SELECT COUNT(*) FROM nh WHERE i = uh.s);
+----
+1
+2
+3
+4
+
+statement ok
+CREATE TABLE np (k INT, i INT, d DECIMAL(6,2), f DOUBLE, s VARCHAR, b BIGINT) WITH (format='parquet', location='${TMPDIR}/np');
+
+statement ok
+INSERT INTO np VALUES (1, 10, CAST('10' AS DECIMAL(6,2)), 10.0, '10', 9007199254740993), (2, 9, CAST('9.5' AS DECIMAL(6,2)), 9.5, '9.50', 9007199254740992), (3, 100, CAST('6.69' AS DECIMAL(6,2)), 6.69, '1e2', 5), (4, -3, CAST('-3' AS DECIMAL(6,2)), -3.0, ' -3 ', 5), (5, NULL, NULL, NULL, NULL, NULL);
+
+statement ok
+CREATE TABLE up (n INT, s VARCHAR) WITH (format='parquet', location='${TMPDIR}/up');
+
+statement ok
+INSERT INTO up VALUES (1, '10'), (2, '10.0'), (3, '9'), (4, '010'), (5, NULL);
+
+# However the number is written.
+query rowsort
+SELECT k FROM np WHERE d = '10';
+----
+1
+
+query rowsort
+SELECT k FROM np WHERE d = '9.5';
+----
+2
+
+query rowsort
+SELECT k FROM np WHERE '9.500' = d;
+----
+2
+
+query rowsort
+SELECT k FROM np WHERE i = '10';
+----
+1
+
+query rowsort
+SELECT k FROM np WHERE i = '010';
+----
+1
+
+query rowsort
+SELECT k FROM np WHERE i = ' 10 ';
+----
+1
+
+query rowsort
+SELECT k FROM np WHERE i = '1e1';
+----
+1
+
+query rowsort
+SELECT k FROM np WHERE i = '10.0';
+----
+1
+
+query rowsort
+SELECT k FROM np WHERE f = '10';
+----
+1
+
+query rowsort
+SELECT k FROM np WHERE f = '6.69';
+----
+3
+
+query rowsort
+SELECT k FROM np WHERE d = '6.69';
+----
+3
+
+query rowsort
+SELECT k FROM np WHERE d <> '10';
+----
+2
+3
+4
+
+# By value, not letter by letter.
+query rowsort
+SELECT k FROM np WHERE i < '9';
+----
+4
+
+query rowsort
+SELECT k FROM np WHERE i > '9';
+----
+1
+3
+
+query rowsort
+SELECT k FROM np WHERE i >= '9';
+----
+1
+2
+3
+
+query rowsort
+SELECT k FROM np WHERE d < '9';
+----
+3
+4
+
+query rowsort
+SELECT k FROM np WHERE i >= '9' AND i <= '10';
+----
+1
+2
+
+query rowsort
+SELECT k FROM np WHERE i + 1 = '11';
+----
+1
+
+# A number the column's type cannot hold is not rounded and not an error.
+query rowsort
+SELECT k FROM np WHERE i = '9.5';
+----
+
+query rowsort
+SELECT k FROM np WHERE i < '9.5';
+----
+2
+4
+
+query rowsort
+SELECT k FROM np WHERE i = '95e-1';
+----
+
+query rowsort
+SELECT k FROM np WHERE d = '9.499';
+----
+
+query rowsort
+SELECT k FROM np WHERE d > '9.499';
+----
+1
+2
+
+query rowsort
+SELECT k FROM np WHERE d < '1000000';
+----
+1
+2
+3
+4
+
+query rowsort
+SELECT k FROM np WHERE i < '99999999999';
+----
+1
+2
+3
+4
+
+query rowsort
+SELECT k FROM np WHERE CAST(i AS TINYINT) < '300';
+----
+1
+2
+3
+4
+
+query rowsort
+SELECT k FROM np WHERE i > '-1e30';
+----
+1
+2
+3
+4
+
+query rowsort
+SELECT k FROM np WHERE b = '9007199254740993';
+----
+1
+
+# IN lists, NULLs and CASE.
+query rowsort
+SELECT k FROM np WHERE i IN ('010', '9');
+----
+1
+2
+
+query rowsort
+SELECT k FROM np WHERE i IN ('010', 9);
+----
+1
+2
+
+query rowsort
+SELECT k FROM np WHERE i NOT IN ('010', '9');
+----
+3
+4
+
+query rowsort
+SELECT k FROM np WHERE d IN ('10', '9.5');
+----
+1
+2
+
+query rowsort
+SELECT k FROM np WHERE i IN ('10', '9.5');
+----
+1
+
+query rowsort
+SELECT k FROM np WHERE i IN ('10', true, '9');
+----
+1
+2
+
+query rowsort
+SELECT k FROM np WHERE s IN (10, 100);
+----
+1
+3
+
+query rowsort
+SELECT k FROM np WHERE i IN ('10', NULL);
+----
+1
+
+query rowsort
+SELECT k FROM np WHERE i = CAST(NULL AS VARCHAR);
+----
+
+query rowsort
+SELECT k, CASE i WHEN '010' THEN 'ten' WHEN '9.0' THEN 'nine' END FROM np WHERE k < 4;
+----
+1 'ten'
+2 'nine'
+3 NULL
+
+# A column of strings.
+query rowsort
+SELECT k FROM np WHERE s = 10;
+----
+1
+
+query rowsort
+SELECT k FROM np WHERE s = 9.5;
+----
+2
+
+query rowsort
+SELECT k FROM np WHERE s < 10;
+----
+2
+4
+
+query rowsort
+SELECT k FROM np WHERE i = s;
+----
+1
+3
+4
+
+query rowsort
+SELECT k FROM np WHERE d = s;
+----
+1
+2
+4
+
+query rowsort
+SELECT k FROM np WHERE f = s;
+----
+1
+2
+4
+
+query rowsort
+SELECT k FROM np WHERE s = d AND k = 1;
+----
+1
+
+# Strings that are not numbers. A term that keeps them away protects the comparison.
+statement error
+SELECT k FROM np WHERE i = 'x';
+
+statement error
+SELECT k FROM np WHERE i = '';
+
+statement error
+SELECT k FROM np WHERE d = '1.2.3';
+
+statement error
+SELECT k FROM np WHERE f = 'nan';
+
+statement error
+SELECT k FROM np WHERE i IN ('10', 'x');
+
+statement ok
+INSERT INTO np VALUES (6, 6, NULL, NULL, 'n/a', 6);
+
+statement error
+SELECT k FROM np WHERE i = s;
+
+query rowsort
+SELECT k FROM np WHERE s <> 'n/a' AND i = s;
+----
+1
+3
+4
+
+query rowsort
+SELECT k FROM np WHERE i = s AND k < 6;
+----
+1
+3
+4
+
+query rowsort
+SELECT k FROM np WHERE k = 6 OR s = 10;
+----
+1
+6
+
+# Joins.
+query rowsort
+SELECT k, n FROM np JOIN up ON i = up.s;
+----
+1 1
+1 2
+1 4
+2 3
+
+query rowsort
+SELECT k, n FROM np, up WHERE d = up.s;
+----
+1 1
+1 2
+1 4
+
+query rowsort
+SELECT k, n FROM np LEFT JOIN up ON i = up.s WHERE k < 4;
+----
+1 1
+1 2
+1 4
+2 3
+3 NULL
+
+query rowsort
+SELECT k, n FROM up JOIN np ON CAST(up.s AS DOUBLE) = i AND k <> n;
+----
+1 2
+1 4
+2 3
+
+query rowsort
+SELECT a.k, b.k FROM np a JOIN np b ON a.i = b.d;
+----
+1 1
+4 4
+
+# As a join key a string that is no number matches nothing: another condition may keep it away. A CAST still fails.
+statement ok
+INSERT INTO up VALUES (6, 'x');
+
+query rowsort
+SELECT k, n FROM np JOIN up ON i = up.s AND n < 3;
+----
+1 1
+1 2
+
+query rowsort
+SELECT n, k FROM up LEFT JOIN np ON up.s <> 'x' AND up.s = i WHERE n > 3;
+----
+4 1
+5 NULL
+6 NULL
+
+query rowsort
+SELECT n, k FROM up LEFT JOIN np ON up.s = i WHERE up.s <> 'x' AND n > 2;
+----
+3 2
+4 1
+
+statement error
+SELECT k, n FROM np JOIN up ON i = CAST(up.s AS DOUBLE);
+
+statement ok
+DELETE FROM up WHERE n = 6;
+
+# Three tables: '10' = 10 and 10 = '010' do not make '10' = '010'.
+query rowsort
+SELECT k, x.n, y.n FROM np, up x, up y WHERE i = x.s AND i = y.s AND x.n < y.n;
+----
+1 1 2
+1 1 4
+1 2 4
+
+query rowsort
+SELECT x.n, y.n FROM np, up x, up y WHERE i = x.s AND x.s = y.s;
+----
+1 1
+2 2
+3 3
+4 4
+
+# Subqueries.
+query rowsort
+SELECT k FROM np WHERE i IN (SELECT s FROM up);
+----
+1
+2
+
+query rowsort
+SELECT k FROM np WHERE d IN (SELECT s FROM up);
+----
+1
+
+query rowsort
+SELECT k FROM np WHERE i NOT IN (SELECT s FROM up WHERE n < 5);
+----
+3
+4
+6
+
+query rowsort
+SELECT n FROM up WHERE s IN (SELECT i FROM np);
+----
+1
+2
+3
+4
+
+query rowsort
+SELECT k FROM np WHERE EXISTS (SELECT 1 FROM up WHERE up.s = i);
+----
+1
+2
+
+query rowsort
+SELECT k FROM np WHERE NOT EXISTS (SELECT 1 FROM up WHERE up.s = i);
+----
+3
+4
+5
+6
+
+query rowsort
+SELECT k FROM np WHERE i = (SELECT MIN(s) FROM up);
+----
+1
+
+# One group for '10', '10.0' and '010': each outer row is joined once.
+query rowsort
+SELECT k FROM np WHERE 3 = (SELECT COUNT(*) FROM up WHERE up.s = i);
+----
+1
+
+query rowsort
+SELECT n FROM up WHERE 1 = (SELECT COUNT(*) FROM np WHERE i = up.s);
+----
+1
+2
+3
+4
+
+# The type of a computed string is known too late to group by the number.
+statement error
+SELECT k FROM nh WHERE 1 = (SELECT COUNT(*) FROM (SELECT lower(s) AS s FROM uh) x WHERE x.s = i);
+
+query rowsort
+SELECT n FROM uh WHERE 1 = (SELECT COUNT(*) FROM (SELECT i + 0 AS i FROM nh) x WHERE x.i = uh.s);
+----
+1
+2
+3
+4
+
+# Numbers of different types as join keys: a DECIMAL has the bytes of an integer, but not its value.
+statement ok
+CREATE TABLE dh1 (k INT, i INT, b BIGINT, a DECIMAL(6,1), w DECIMAL(18,2));
+
+statement ok
+CREATE TABLE dh2 (n INT, a DECIMAL(6,2), w DECIMAL(18,3));
+
+statement ok
+INSERT INTO dh1 VALUES (1, 10, 4000000000, CAST('10' AS DECIMAL(6,1)), CAST('4000000000' AS DECIMAL(18,2))), (2, 1000, 9000000000000000000, CAST('9.5' AS DECIMAL(6,1)), CAST('9000000000000000' AS DECIMAL(18,2)));
+
+statement ok
+INSERT INTO dh2 VALUES (1, CAST('10' AS DECIMAL(6,2)), CAST('4000000000' AS DECIMAL(18,3))), (2, CAST('9.5' AS DECIMAL(6,2)), CAST('10' AS DECIMAL(18,3)));
+
+query rowsort
+SELECT k, n FROM dh1 l JOIN dh2 r ON l.i = r.a;
+----
+1 1
+
+query rowsort
+SELECT k, n FROM dh1 l JOIN dh2 r ON l.b = r.w;
+----
+1 1
+
+query rowsort
+SELECT k, n FROM dh1 l JOIN dh2 r ON l.a = r.a;
+----
+1 1
+2 2
+
+query rowsort
+SELECT k, n FROM dh1 l JOIN dh2 r ON l.w = r.w;
+----
+1 1
+
+query rowsort
+SELECT l.k, r.k FROM dh1 l JOIN dh1 r ON l.b = r.w;
+----
+1 1
+
+query rowsort
+SELECT k FROM dh1 WHERE i IN (SELECT a FROM dh2);
+----
+1
+
+query rowsort
+SELECT k FROM dh1 WHERE a NOT IN (SELECT i FROM dh1);
+----
+2
+
+query rowsort
+SELECT k FROM dh1 WHERE w > '1.255';
+----
+1
+2
+
+query rowsort
+SELECT k FROM dh1 WHERE w = '9000000000000000.00';
+----
+2
+
+statement ok
+CREATE TABLE dp1 (k INT, i INT, b BIGINT, a DECIMAL(6,1), w DECIMAL(18,2)) WITH (format='parquet', location='${TMPDIR}/dp1');
+
+statement ok
+CREATE TABLE dp2 (n INT, a DECIMAL(6,2), w DECIMAL(18,3)) WITH (format='parquet', location='${TMPDIR}/dp2');
+
+statement ok
+INSERT INTO dp1 VALUES (1, 10, 4000000000, CAST('10' AS DECIMAL(6,1)), CAST('4000000000' AS DECIMAL(18,2))), (2, 1000, 9000000000000000000, CAST('9.5' AS DECIMAL(6,1)), CAST('9000000000000000' AS DECIMAL(18,2)));
+
+statement ok
+INSERT INTO dp2 VALUES (1, CAST('10' AS DECIMAL(6,2)), CAST('4000000000' AS DECIMAL(18,3))), (2, CAST('9.5' AS DECIMAL(6,2)), CAST('10' AS DECIMAL(18,3)));
+
+query rowsort
+SELECT k, n FROM dp1 l JOIN dp2 r ON l.i = r.a;
+----
+1 1
+
+query rowsort
+SELECT k, n FROM dp1 l JOIN dp2 r ON l.b = r.w;
+----
+1 1
+
+query rowsort
+SELECT k, n FROM dp1 l JOIN dp2 r ON l.a = r.a;
+----
+1 1
+2 2
+
+query rowsort
+SELECT k, n FROM dp1 l JOIN dp2 r ON l.w = r.w;
+----
+1 1
+
+query rowsort
+SELECT l.k, r.k FROM dp1 l JOIN dp1 r ON l.b = r.w;
+----
+1 1
+
+query rowsort
+SELECT k FROM dp1 WHERE i IN (SELECT a FROM dp2);
+----
+1
+
+query rowsort
+SELECT k FROM dp1 WHERE a NOT IN (SELECT i FROM dp1);
+----
+2
+
+query rowsort
+SELECT k FROM dp1 WHERE w > '1.255';
+----
+1
+2
+
+query rowsort
+SELECT k FROM dp1 WHERE w = '9000000000000000.00';
+----
+2
+
+# UPDATE and DELETE.
+statement ok
+UPDATE nh SET k = 20 WHERE i = '9.0';
+
+query rowsort
+SELECT k FROM nh WHERE i = 9;
+----
+20
+
+statement ok
+DELETE FROM nh WHERE d = '10';
+
+query rowsort
+SELECT COUNT(*) FROM nh;
+----
+5
+
+# A string with more than 15 digits is still the closest DOUBLE.
+query rowsort
+SELECT CAST('6.69' AS DOUBLE) = 6.69, CAST('0.1234567890123456789' AS DOUBLE) = 0.1234567890123456789;
+----
+true true
+
+query rowsort
+SELECT CAST('-0' AS DOUBLE), CAST('1.5e3' AS DOUBLE), CAST('+2.' AS DOUBLE), CAST('.5' AS DOUBLE);
+----
+0 1500 2 0.5
+
+statement error
+SELECT CAST('.' AS DOUBLE);
+
+statement error
+SELECT CAST('1e' AS DOUBLE);
+
+statement error
+SELECT CAST('1e999' AS DOUBLE);
+
+statement error
+SELECT CAST('- 1' AS DOUBLE);
+
+statement error
+SELECT CAST('1 2' AS DOUBLE);
+
+statement error
+SELECT CAST('0x10' AS DOUBLE);
+
+statement error
+SELECT CAST('inf' AS DOUBLE);
+
+statement error
+SELECT CAST('' AS DOUBLE);

@@ -15,6 +15,7 @@
 
 #include "catalog/schema.h"
 #include "common/macros.h"
+#include "execution/expressions/cast_expression.h"
 #include "execution/expressions/column_value_expression.h"
 #include "execution/expressions/comparison_expression.h"
 #include "execution/expressions/logic_expression.h"
@@ -25,10 +26,31 @@
 
 namespace bumblebee {
 
+auto Optimizer::KeyColumn(const AbstractExpression &expr) -> const ColumnValueExpression * {
+  const auto *cast = dynamic_cast<const CastExpression *>(&expr);
+  return dynamic_cast<const ColumnValueExpression *>(cast != nullptr ? cast->GetChildAt(0).get() : &expr);
+}
+
+/**
+ * @brief `side` of an equality as a join key.
+ *
+ * All rows compute their key, also those that another condition keeps away from the comparison: `a.s <> 'x' AND
+ * a.s = b.i`, or a WHERE above a LEFT join. So a string that is no number is no error here. It equals no number,
+ * which as a key is a NULL. A CAST that the query has still fails.
+ */
+static auto MakeKey(const AbstractExpressionRef &side) -> AbstractExpressionRef {
+  const auto *cast = dynamic_cast<const CastExpression *>(side.get());
+  if (cast == nullptr || !cast->for_comparison_) {
+    return side;
+  }
+  return std::make_shared<CastExpression>(cast->GetChildAt(0), cast->GetReturnType().GetType(), /*strict=*/false);
+}
+
 /**
  * @brief Add `conjunct` to the join keys if it is one.
  *
- * A key is a `<column> = <column>` comparison whose two sides come from different inputs.
+ * A key is a `<column> = <column>` comparison whose two sides come from different inputs. Either column may be cast,
+ * as a string compared with a number is.
  *
  * @param left_keys Gets the left-hand key expression.
  * @param right_keys Gets the right-hand key expression, positionally matched.
@@ -43,8 +65,8 @@ static auto ExtractKey(std::vector<AbstractExpressionRef> &left_keys, std::vecto
   }
   BUMBLEBEE_ASSERT(cmp->GetChildren().size() == 2, "a comparison must have exactly two children");
 
-  const auto *lhs = dynamic_cast<const ColumnValueExpression *>(cmp->GetChildAt(0).get());
-  const auto *rhs = dynamic_cast<const ColumnValueExpression *>(cmp->GetChildAt(1).get());
+  const auto *lhs = Optimizer::KeyColumn(*cmp->GetChildAt(0));
+  const auto *rhs = Optimizer::KeyColumn(*cmp->GetChildAt(1));
   // Both sides must be columns, and they must come from *different* inputs — an
   // equality between two columns of the same side is a filter, not a join key.
   if (lhs == nullptr || rhs == nullptr || lhs->GetTupleIdx() == rhs->GetTupleIdx()) {
@@ -54,11 +76,11 @@ static auto ExtractKey(std::vector<AbstractExpressionRef> &left_keys, std::vecto
   // The predicate may be written either way round; normalize so the left key is
   // always the one addressing input 0.
   if (lhs->GetTupleIdx() == 0) {
-    left_keys.push_back(cmp->GetChildAt(0));
-    right_keys.push_back(cmp->GetChildAt(1));
+    left_keys.push_back(MakeKey(cmp->GetChildAt(0)));
+    right_keys.push_back(MakeKey(cmp->GetChildAt(1)));
   } else {
-    left_keys.push_back(cmp->GetChildAt(1));
-    right_keys.push_back(cmp->GetChildAt(0));
+    left_keys.push_back(MakeKey(cmp->GetChildAt(1)));
+    right_keys.push_back(MakeKey(cmp->GetChildAt(0)));
   }
   return true;
 }

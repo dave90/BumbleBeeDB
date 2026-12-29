@@ -523,6 +523,14 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     Vector child = Evaluate(*cast->children_[0], input, count);
     const auto target = cast->GetReturnType().GetType();
     if (!cast->strict_) {
+      const auto &source = child.GetLogicalType();
+      if (source != target &&
+          (source.GetTypeId() == LogicalTypeId::DECIMAL || target.GetTypeId() == LogicalTypeId::DECIMAL)) {
+        // Two types of the same width still differ in scale: 1.00 is stored as 100.
+        Vector out(target);
+        VectorOperations::Cast(child, out, count);
+        return out;
+      }
       return CastIfNeeded(std::move(child), target, count);
     }
     // Explicit SQL CAST: run the try-cast kernels and ERROR on a failed row (the implicit path
