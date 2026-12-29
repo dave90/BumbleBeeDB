@@ -235,6 +235,14 @@ static auto ToDecimalCastSwitch(Vector &source, Vector &result, idx_t count, std
   return input.all_converted_;
 }
 
+/** @brief Turn a number into a BOOLEAN: 0 is false, any other one is true and stored as exactly 1. Never fails. */
+template <class SRC>
+static auto NumericToBooleanLoop(Vector &source, Vector &result, idx_t count) -> bool {
+  UnaryExecution::Execute<SRC, uint8_t>(source, result, count,
+                                        [](SRC input) { return static_cast<uint8_t>(input != 0); });
+  return true;
+}
+
 /** @brief Cast a numeric source to whatever `result` is typed as. */
 template <class SRC>
 static auto NumericCastSwitch(Vector &source, Vector &result, idx_t count, std::string *error_message) -> bool {
@@ -246,6 +254,7 @@ static auto NumericCastSwitch(Vector &source, Vector &result, idx_t count, std::
     case LogicalTypeId::INTEGER:
       return VectorCastLoop<SRC, int32_t, NumericTryCast>(source, result, count, error_message);
     case LogicalTypeId::BOOLEAN:
+      return NumericToBooleanLoop<SRC>(source, result, count);
     case LogicalTypeId::UTINYINT:
       return VectorCastLoop<SRC, uint8_t, NumericTryCast>(source, result, count, error_message);
     case LogicalTypeId::USMALLINT:

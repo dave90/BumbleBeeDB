@@ -220,3 +220,35 @@ query
 SELECT COUNT(*) FROM h;
 ----
 1
+
+# From a number: 0 is false, any other one is true and equals it. 7 used to print as true without equalling it.
+query
+SELECT CAST(0 AS BOOLEAN), CAST(1 AS BOOLEAN), CAST(7 AS BOOLEAN), CAST(300 AS BOOLEAN), CAST(0 - 1 AS BOOLEAN), CAST(0.5 AS BOOLEAN);
+----
+false true true true true true
+
+query
+SELECT CAST(7 AS BOOLEAN) = true, CAST(7 AS BOOLEAN) = CAST(2 AS BOOLEAN), CAST(0 AS BOOLEAN) = false;
+----
+true true true
+
+statement ok
+CREATE TABLE n (x INT);
+
+statement ok
+INSERT INTO n VALUES (0), (1), (2), (7), (300), (NULL);
+
+query rowsort
+SELECT CAST(x AS BOOLEAN), COUNT(*) FROM n GROUP BY CAST(x AS BOOLEAN);
+----
+true 4
+false 1
+NULL 1
+
+query rowsort
+SELECT x FROM n WHERE CAST(x AS BOOLEAN) = true;
+----
+1
+2
+7
+300

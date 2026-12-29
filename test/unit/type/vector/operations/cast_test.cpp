@@ -465,4 +465,26 @@ TEST_F(VectorOperationsCastTest, StringIntoBoolean) {
   }
 }
 
+// Any number but 0 is true, stored as exactly 1: 7 used to be kept as it was and equalled no other true.
+TEST_F(VectorOperationsCastTest, NumberIntoBoolean) {
+  const auto check = [](LogicalTypeId type, const std::vector<Value> &values, const std::vector<uint8_t> &expected) {
+    Vector input(LogicalType(type), values.size() + 1);
+    for (idx_t i = 0; i < values.size(); i++) {
+      input.SetValue(i, values[i]);
+    }
+    input.SetValue(values.size(), Value::Null(LogicalType(type)));
+    Vector result(LogicalType(LogicalTypeId::BOOLEAN), values.size() + 1);
+    std::string error;
+    EXPECT_TRUE(VectorOperations::TryCast(input, result, values.size() + 1, &error));
+    for (idx_t i = 0; i < values.size(); i++) {
+      ASSERT_FALSE(result.GetValue(i).IsNull());
+      EXPECT_EQ(result.GetValue(i).GetAs<uint8_t>(), expected[i]) << values[i].ToString();
+    }
+    EXPECT_TRUE(result.GetValue(values.size()).IsNull());
+  };
+  check(LogicalTypeId::INTEGER, {Value(0), Value(1), Value(7), Value(-1), Value(256)}, {0, 1, 1, 1, 1});
+  check(LogicalTypeId::BIGINT, {Value(int64_t{0}), Value(int64_t{1} << 40)}, {0, 1});
+  check(LogicalTypeId::DOUBLE, {Value(0.0), Value(-0.0), Value(0.5), Value(1e300)}, {0, 0, 1, 1});
+}
+
 }  // namespace bumblebee
