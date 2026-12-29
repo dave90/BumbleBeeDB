@@ -1,0 +1,5 @@
+# A damaged footer that declares a DECIMAL of 0 bytes.
+# fixture: wide_decimal_length_0.parquet
+
+statement error Invalid length 0 of a DECIMAL column
+CREATE TABLE x () WITH (format='parquet', location='${TMPDIR}');

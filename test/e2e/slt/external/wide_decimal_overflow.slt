@@ -1,0 +1,16 @@
+# 400.00 in a column declared DECIMAL(4,2): an error, not a wrong value.
+# fixture: wide_decimal_overflow.parquet
+
+statement ok
+CREATE TABLE x () WITH (format='parquet', location='${TMPDIR}');
+
+statement error DECIMAL value out of range
+SELECT MAX(v_plain) FROM x;
+
+statement error DECIMAL value out of range
+SELECT MAX(v_dict) FROM x;
+
+query
+SELECT COUNT(*) FROM x;
+----
+100

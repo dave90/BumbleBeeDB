@@ -1,0 +1,50 @@
+# A DECIMAL stored in more bytes than its precision needs, here 16. The format allows it, and DECIMAL(4,2) once
+# crashed on it. The columns of one precision hold the same values, without and with a dictionary.
+# fixture: wide_decimal.parquet
+
+statement ok
+CREATE TABLE x () WITH (format='parquet', location='${TMPDIR}');
+
+query rowsort
+SELECT DISTINCT d4_plain, d4_dict, d9_plain, d9_dict, d18_plain, d18_dict FROM x WHERE d4_plain < -18 OR d4_dict = 7;
+----
+-19.00 -19.00 -1900000.00 -1900000.00 -1900000000000000.00 -1900000000000000.00
+-20.00 -20.00 -2000000.00 -2000000.00 -2000000000000000.00 -2000000000000000.00
+7.00 7.00 700000.00 700000.00 700000000000000.00 700000000000000.00
+
+# MIN, MAX and SUM of a DECIMAL are DOUBLEs.
+query
+SELECT COUNT(*), MIN(d4_plain), MAX(d4_plain), MIN(d4_dict), MAX(d4_dict) FROM x;
+----
+3000 -20 29 -20 29
+
+query
+SELECT MIN(d9_plain), MAX(d9_plain), MIN(d9_dict), MAX(d9_dict) FROM x;
+----
+-2000000 2900000 -2000000 2900000
+
+query
+SELECT MIN(d18_plain), MAX(d18_plain), MIN(d18_dict), MAX(d18_dict) FROM x;
+----
+-2000000000000000 2900000000000000 -2000000000000000 2900000000000000
+
+query
+SELECT SUM(d4_plain), SUM(d4_dict), SUM(d9_plain), SUM(d9_dict), SUM(n4_plain), SUM(n4_dict) FROM x;
+----
+13500 13500 1350000000 1350000000 115.38 115.38
+
+query
+SELECT COUNT(*) FROM x WHERE d4_plain = d4_dict AND d9_plain = d9_dict AND d18_plain = d18_dict;
+----
+3000
+
+query
+SELECT COUNT(n4_plain), COUNT(n4_dict), MIN(n4_plain), MAX(n4_dict) FROM x;
+----
+2571 2571 -0.2 0.29
+
+# The other columns are only read for the rows that pass, and skipped for the rest.
+query
+SELECT COUNT(*), MIN(d9_plain), MAX(d18_plain), MIN(n4_plain) FROM x WHERE d4_plain < -19;
+----
+60 -2000000 -2000000000000000 -0.2

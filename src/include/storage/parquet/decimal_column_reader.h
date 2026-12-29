@@ -36,13 +36,9 @@ struct DecimalParquetValueConversion {
       case format::Type::INT64:
         plain_decoder = true;
         return sizeof(int64_t);
-      default: {
-        auto len = static_cast<idx_t>(reader.GetSchema().type_length);
-        if (len == 0) {
-          throw NotImplementedException("Parquet Decimal type with byte length 0");
-        }
-        return len;
-      }
+      default:
+        // Positive: the constructor of DecimalColumnReader checks it.
+        return static_cast<idx_t>(reader.GetSchema().type_length);
     }
   }
 
@@ -64,10 +60,8 @@ struct DecimalParquetValueConversion {
   }
 
   static auto PlainRead(ByteBuffer &plain_data, ColumnReader &reader) -> PHYSICAL_TYPE {
-    PHYSICAL_TYPE res = 0;
     bool plain_read;
     auto byte_len = GetByteLength(reader, plain_read);
-    BUMBLEBEE_ASSERT(byte_len <= sizeof(PHYSICAL_TYPE), "parquet invariant violated");
     plain_data.Available(byte_len);
     if (plain_read) {
       // INT32/INT64 storage: the value is already little-endian two's complement.
@@ -84,21 +78,38 @@ struct DecimalParquetValueConversion {
       plain_data.Inc(byte_len);
       return direct;
     }
-    auto *res_ptr = reinterpret_cast<uint8_t *>(&res);
-
-    // FIXED_LEN_BYTE_ARRAY storage: big-endian two's complement.
-    bool positive = (*plain_data.ptr_ & 0x80) == 0;
-
-    for (idx_t i = 0; i < byte_len; i++) {
-      auto byte = static_cast<uint8_t>(*(plain_data.ptr_ + (byte_len - i - 1)));
-      res_ptr[i] = positive ? byte : byte ^ 0xFF;
-    }
+    const auto res = ReadBigEndian(reinterpret_cast<const uint8_t *>(plain_data.ptr_), byte_len);
     plain_data.Inc(byte_len);
-    if (!positive) {
-      res += 1;
-      return -res;
-    }
     return res;
+  }
+
+  /**
+   * @brief Convert a big-endian two's complement number of `byte_len` bytes (at least one).
+   *
+   * The file chooses `byte_len` and the declared precision chooses PHYSICAL_TYPE, so either can be the
+   * wider one: DECIMAL(4,2) may be stored in 16 bytes.
+   *
+   * @return The value; throws when it does not fit in PHYSICAL_TYPE.
+   */
+  static auto ReadBigEndian(const uint8_t *bytes, idx_t byte_len) -> PHYSICAL_TYPE {
+    const uint8_t sign = (bytes[0] & 0x80) != 0 ? 0xFF : 0;
+    idx_t pos = 0;
+    if (byte_len > sizeof(PHYSICAL_TYPE)) {
+      // The bytes left out must only repeat the sign, and so must the first bit that is kept.
+      const idx_t extra = byte_len - sizeof(PHYSICAL_TYPE);
+      uint8_t lost = (bytes[extra] ^ sign) & 0x80;
+      for (; pos < extra; pos++) {
+        lost |= bytes[pos] ^ sign;
+      }
+      if (lost != 0) {
+        throw Exception("Parquet reader: DECIMAL value out of range for the precision of its column");
+      }
+    }
+    uint64_t value = sign != 0 ? ~uint64_t{0} : 0;
+    for (; pos < byte_len; pos++) {
+      value = (value << 8) | bytes[pos];
+    }
+    return static_cast<PHYSICAL_TYPE>(value);
   }
 
   static void PlainSkip(ByteBuffer &plain_data, ColumnReader &reader) {
@@ -117,7 +128,12 @@ class DecimalColumnReader : public TemplatedColumnReader<PHYSICAL_TYPE, DecimalP
   DecimalColumnReader(ParquetReader &reader, LogicalType type_l, const SchemaElement &schema, idx_t file_idx,
                       idx_t max_define, idx_t max_repeat)
       : TemplatedColumnReader<PHYSICAL_TYPE, DecimalParquetValueConversion<PHYSICAL_TYPE>>(
-            reader, type_l, schema, file_idx, max_define, max_repeat) {}
+            reader, type_l, schema, file_idx, max_define, max_repeat) {
+    if (schema.type == format::Type::FIXED_LEN_BYTE_ARRAY && schema.type_length <= 0) {
+      throw Exception(
+          fmt::format("Invalid length {} of a DECIMAL column in a parquet file (corrupt footer?)", schema.type_length));
+    }
+  }
 
  protected:
   void Dictionary(std::shared_ptr<ByteBuffer> dictionary_data, idx_t num_entries) override {
