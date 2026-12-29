@@ -131,8 +131,7 @@ class BufferPoolManager {
   auto AllocateRawPageId() -> page_id_t { return next_page_id_.fetch_add(1); }
 
   /** @brief Acquire an exclusive write guard, or nullopt if the pool is out of frames. */
-  auto CheckedWritePage(page_id_t page_id,
-                        AccessType access_type = AccessType::Unknown) -> std::optional<WritePageGuard>;
+  auto CheckedWritePage(page_id_t page_id, AccessType access_type = AccessType::Unknown) -> std::optional<WritePageGuard>;
 
   /** @brief Acquire a shared read guard, or nullopt if the pool is out of frames. */
   auto CheckedReadPage(page_id_t page_id, AccessType access_type = AccessType::Unknown) -> std::optional<ReadPageGuard>;
