@@ -1,0 +1,12 @@
+# -327.68 in a DECIMAL(4,2): more than its precision, but it fits in the 2 bytes. Printing it once crashed.
+# fixture: decimal_limits.parquet
+
+statement ok
+CREATE TABLE x () WITH (format='parquet', location='${TMPDIR}');
+
+query rowsort
+SELECT v, CAST(v AS VARCHAR) FROM x;
+----
+-327.67 '-327.67'
+-327.68 '-327.68'
+327.67 '327.67'
