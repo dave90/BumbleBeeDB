@@ -1158,16 +1158,15 @@ static auto SubtractRows(const SelectionVector *rows, idx_t row_count, const Sel
 
 auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChunk &input, idx_t count,
                                         const SelectionVector *rows, idx_t row_count, SelectionVector &sel) -> idx_t {
-  const auto *logic = dynamic_cast<const LogicExpression *>(&expr);
-  if (logic == nullptr && rows != nullptr && CanFail(expr)) {
-    return SelectEvaluated(expr, input, count, rows, row_count, sel);
-  }
-
+  // Comparisons first: they are the common case, and a failed dynamic_cast ahead of them shows up in profiles.
   if (const auto *cmp = dynamic_cast<const ComparisonExpression *>(&expr); cmp != nullptr) {
+    if (rows != nullptr && CanFail(expr)) {
+      return SelectEvaluated(expr, input, count, rows, row_count, sel);
+    }
     return SelectConjuncts({cmp}, input, count, rows, row_count, sel, sel);  // one comparison: no scratch
   }
 
-  if (logic != nullptr) {
+  if (const auto *logic = dynamic_cast<const LogicExpression *>(&expr); logic != nullptr) {
     BorrowedSelection other(*this, count);
     // The side that can fail goes last, wherever the query has it: the other one may be its guard.
     const bool swap = CanFail(*logic->children_[0]) && !CanFail(*logic->children_[1]);
@@ -1187,6 +1186,10 @@ auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChun
       n_rest = RemoveRows(*rest, n_rest, *other, right);
     }
     return SubtractRows(rows, row_count, *rest, n_rest, sel);
+  }
+
+  if (rows != nullptr && CanFail(expr)) {
+    return SelectEvaluated(expr, input, count, rows, row_count, sel);
   }
 
   if (const auto *in = dynamic_cast<const InExpression *>(&expr); in != nullptr && !in->negated_) {
