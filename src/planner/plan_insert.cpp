@@ -40,26 +40,6 @@ auto Planner::MakeDmlResultSchema(const char *column_name) -> SchemaRef {
   return std::make_shared<Schema>(std::vector{Column{column_name, LogicalType(LogicalTypeId::INTEGER)}});
 }
 
-/** @return Whether `t` is a number BumbleBee will implicitly widen between (integers, float, decimal). */
-static auto IsNumericType(const LogicalType &t) -> bool {
-  switch (t.GetTypeId()) {
-    case LogicalTypeId::TINYINT:
-    case LogicalTypeId::SMALLINT:
-    case LogicalTypeId::INTEGER:
-    case LogicalTypeId::BIGINT:
-    case LogicalTypeId::UTINYINT:
-    case LogicalTypeId::USMALLINT:
-    case LogicalTypeId::UINTEGER:
-    case LogicalTypeId::UBIGINT:
-    case LogicalTypeId::FLOAT:
-    case LogicalTypeId::DOUBLE:
-    case LogicalTypeId::DECIMAL:
-      return true;
-    default:
-      return false;
-  }
-}
-
 /**
  * @brief Whether a value of type `from` may be stored into a column of type `to`.
  *
@@ -74,7 +54,7 @@ static auto CanAssign(const LogicalType &from, const LogicalType &to) -> bool {
   const bool string_to_calendar = from.GetTypeId() == LogicalTypeId::STRING &&
                                   (to.GetTypeId() == LogicalTypeId::DATE || to.GetTypeId() == LogicalTypeId::TIMESTAMP);
   return from == to || from.GetTypeId() == LogicalTypeId::UNKNOWN || string_to_calendar ||
-         (IsNumericType(from) && IsNumericType(to) && LogicalType::CommonType(from, to) == to);
+         (from.IsNumeric() && to.IsNumeric() && LogicalType::CommonType(from, to) == to);
 }
 
 auto Planner::InsertTargetTypes(const InsertStatement &statement, const std::vector<LogicalType> &from)

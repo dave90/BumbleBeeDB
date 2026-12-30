@@ -63,7 +63,10 @@ class ExpressionExecutor {
   }
 
   /** @brief Append another root expression. */
-  void AddExpression(const AbstractExpression &expr) { roots_.push_back(&expr); }
+  void AddExpression(const AbstractExpression &expr) {
+    roots_.push_back(&expr);
+    MarkFailing(expr);
+  }
 
   /** @brief Evaluate root `expr_idx` over `input` into `result` (a single vector). */
   void ExecuteExpression(idx_t expr_idx, DataChunk &input, Vector &result);
@@ -82,6 +85,15 @@ class ExpressionExecutor {
    * @return The number of matching rows.
    */
   auto Select(DataChunk &input, SelectionVector &sel) -> idx_t;
+
+  /**
+   * @brief May evaluating `expr` fail on one row and not on another? True if it casts, strictly, what it reads,
+   * unless every value has a counterpart (INT to BIGINT, a number to BOOLEAN): narrowing such a term costs time.
+   *
+   * Such a term of a condition must only see the rows the terms before it left: `s <> '' AND CAST(s AS INT) = 1`
+   * is no error if some `s` is empty. Walks the whole tree: while running, ask `CanFail`.
+   */
+  static auto CanFailOnARow(const AbstractExpression &expr) -> bool;
 
  private:
   /** Lets a set of `std::string` be asked for a view, without copying it. */
@@ -162,7 +174,8 @@ class ExpressionExecutor {
   /**
    * @brief Run AND-ed comparisons as a narrowing chain over the rows `rows` (nullptr = all) names.
    *
-   * The operands are evaluated over the whole input, only the comparisons are restricted to the rows.
+   * The operands are evaluated over the whole input, only the comparisons are restricted to the rows. So no
+   * comparison but one that is given all rows may fail on a row (`CanFailOnARow`).
    *
    * @param conjuncts The comparisons, at least one.
    * @param input The rows.
@@ -225,7 +238,15 @@ class ExpressionExecutor {
   /** @brief The prepared list for `expr`, building it on first use. */
   auto GetInList(const AbstractExpression &expr) -> const InList &;
 
+  /** @brief Add to `failing_` the nodes of `expr` for which `CanFailOnARow` holds. @return Whether `expr` is one. */
+  auto MarkFailing(const AbstractExpression &expr) -> bool;
+
+  /** @brief `CanFailOnARow` of a node of a root, decided when the root was added: this is asked for every chunk. */
+  auto CanFail(const AbstractExpression &expr) const -> bool { return !failing_.empty() && failing_.contains(&expr); }
+
   std::vector<const AbstractExpression *> roots_;
+  /** Empty for nearly every query. */
+  std::unordered_set<const AbstractExpression *> failing_;
   /** Scratch selection for Select's conjunct-narrowing fast path (allocated on first use). */
   SelectionVector narrow_scratch_;
   idx_t narrow_scratch_size_{0};

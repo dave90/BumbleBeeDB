@@ -75,6 +75,28 @@ TEST(PlannerTest, PlanWhere) {
   EXPECT_EQ(filter->GetChildAt(0)->GetType(), PlanType::SeqScan);
 }
 
+// The executor reads a condition as one byte per row, so whatever selects rows must be a BOOLEAN.
+TEST(PlannerTest, ConditionsAreCastToBoolean) {
+  auto catalog = MakeTestCatalog();
+  const auto filter_of = [&](const std::string &query) {
+    const auto filter = FindPlanNode(TryPlan(*catalog, query), PlanType::Filter);
+    return filter == nullptr ? "" : dynamic_cast<const FilterPlanNode &>(*filter).GetPredicate()->ToString();
+  };
+  EXPECT_EQ(filter_of("SELECT x FROM y WHERE z"), "cast(#0.1 as BOOLEAN)");
+  EXPECT_EQ(filter_of("SELECT x FROM y WHERE z = 1 AND z"), "((#0.1=1)andcast(#0.1 as BOOLEAN))");
+  EXPECT_EQ(filter_of("SELECT x FROM y WHERE z OR z = 1"), "(cast(#0.1 as BOOLEAN)or(#0.1=1))");
+  EXPECT_EQ(filter_of("SELECT z FROM y GROUP BY z HAVING z"), "cast(#0.0 as BOOLEAN)");
+  // A constant is cast at once: the optimizer looks for the constant true.
+  EXPECT_EQ(filter_of("SELECT x FROM y WHERE 0.5"), "true");
+  EXPECT_EQ(filter_of("SELECT x FROM y WHERE 'f'"), "false");
+  // One that is no boolean is an error only once a row reaches it.
+  EXPECT_EQ(filter_of("SELECT x FROM y WHERE 'maybe'"), "cast('maybe' as BOOLEAN)");
+
+  const auto join = FindPlanNode(TryPlan(*catalog, "SELECT * FROM a JOIN b ON 0.5"), PlanType::NestedLoopJoin);
+  ASSERT_NE(join, nullptr);
+  EXPECT_EQ(dynamic_cast<const NestedLoopJoinPlanNode &>(*join).Predicate()->ToString(), "true");
+}
+
 TEST(PlannerTest, PlanCrossProduct) {
   auto catalog = MakeTestCatalog();
   auto plan = TryPlan(*catalog, "SELECT * FROM a, b");

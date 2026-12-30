@@ -166,8 +166,8 @@ auto Planner::PlanSelectAgg(const SelectStatement &statement, const std::vector<
   ctx_.group_keys_ = &statement.group_by_;
   if (!statement.having_->IsInvalid()) {
     auto [_, expr] = PlanExpression(*statement.having_, {plan});
-    plan = std::make_shared<FilterPlanNode>(std::make_shared<Schema>(plan->OutputSchema()), std::move(expr),
-                                            std::move(plan));
+    plan = std::make_shared<FilterPlanNode>(std::make_shared<Schema>(plan->OutputSchema()),
+                                            PlanCondition(std::move(expr)), std::move(plan));
   }
 
   return PlanSelectList(statement, hidden, std::move(plan));

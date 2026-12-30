@@ -243,6 +243,13 @@ static auto NumericToBooleanLoop(Vector &source, Vector &result, idx_t count) ->
   return true;
 }
 
+/** @brief Render a BOOLEAN as `true` or `false`; both fit a string's inline bytes. */
+static auto BooleanToStringLoop(Vector &source, Vector &result, idx_t count) -> bool {
+  UnaryExecution::Execute<uint8_t, string_t>(
+      source, result, count, [](uint8_t input) { return input != 0 ? string_t("true") : string_t("false"); });
+  return true;
+}
+
 /** @brief Cast a numeric source to whatever `result` is typed as. */
 template <class SRC>
 static auto NumericCastSwitch(Vector &source, Vector &result, idx_t count, std::string *error_message) -> bool {
@@ -401,6 +408,8 @@ static auto DecimalCastSwitch(Vector &source, Vector &result, idx_t count, std::
                                                                                           &input);
       return true;
     }
+    case LogicalTypeId::BOOLEAN:
+      return NumericToBooleanLoop<INPUT_TYPE>(source, result, count);  // the scale does not matter to a 0
     case LogicalTypeId::DECIMAL:
       return ToDecimalCastSwitch<INPUT_TYPE, DecimalCastOperator>(source, result, count, error_message);
     case LogicalTypeId::FLOAT:
@@ -478,6 +487,10 @@ auto VectorOperations::TryCast(Vector &source, Vector &target, idx_t source_coun
     case LogicalTypeId::INTEGER:
       return NumericCastSwitch<int32_t>(source, target, source_count, error_message);
     case LogicalTypeId::BOOLEAN:
+      if (target.GetLogicalTypeId() == LogicalTypeId::STRING) {
+        return BooleanToStringLoop(source, target, source_count);
+      }
+      return NumericCastSwitch<uint8_t>(source, target, source_count, error_message);
     case LogicalTypeId::UTINYINT:
       return NumericCastSwitch<uint8_t>(source, target, source_count, error_message);
     case LogicalTypeId::USMALLINT:

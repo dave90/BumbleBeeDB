@@ -138,7 +138,8 @@ runs pipelines with morsel-parallel tasks → a `PhysicalResultCollector` sinks 
   entries only if that row is deleted, changed or invisible. The row has to be read: the index knows nothing of MVCC.
   Page reads all take the buffer pool's one latch, so fewer of them count for more than more tasks.
 - Conditions every branch of an OR repeats are pulled out of it (`factor_or.cpp`). A filter's terms are tested one after
-  the other, each only on the rows still undecided (`ExpressionExecutor::SelectNarrowed`).
+  the other, each only on the rows still undecided (`ExpressionExecutor::SelectNarrowed`). A term that casts strictly must never
+  see a row an earlier term dropped (`CanFailOnARow`); the parquet scan, which reorders the terms, runs those last.
 - Join ordering (`src/optimizer/join_order/`) works from row counts alone. The columns of a key shared by two tables
   are NOT independent: they have at most as many combinations as the smaller table has rows. Equalities the query
   implies (`p = l AND ps = l` gives `p = ps`) are join edges too, and subqueries in FROM are sized from their plan.
@@ -238,7 +239,10 @@ DISTINCT, ORDER BY (multi-key ASC/DESC), LIMIT / OFFSET, subqueries, BEGIN/COMMI
 otherwise), EXPLAIN (incl. physical), VARCHAR/INT/BIGINT/DECIMAL/DATE/TIMESTAMP/... types, NULLs,
 `CAST(x AS T)` / `x::T` (strict: failed conversions error), string literals coercing into
 DATE/TIMESTAMP columns and predicates, `true` / `false` (the parser writes them as `CAST('t' AS BOOLEAN)`; a string
-casts to BOOLEAN only from `true`/`t`/`1` and `false`/`f`/`0`, in any case; a number is true unless it is 0).
+casts to BOOLEAN only from `true`/`t`/`1` and `false`/`f`/`0`, in any case; a number is true unless it is 0;
+cast to a string it is `true` or `false`).
+A string compared with a BOOLEAN is cast to BOOLEAN, strictly. Conditions (WHERE, HAVING, ON, operands of AND/OR) go
+through `Planner::PlanCondition`, which casts them to BOOLEAN: the executor reads a condition as one byte per row.
 Scalar functions: `lower`, `upper`, `length` (characters),
 `extract(part FROM x)` / `date_part`, `date_trunc` (the unit must be a string literal), `to_timestamp`
 (whole Unix seconds, UTC), `regexp_replace(str, pattern, replacement [, options])` (RE2, vendored in

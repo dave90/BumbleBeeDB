@@ -252,3 +252,1165 @@ SELECT x FROM n WHERE CAST(x AS BOOLEAN) = true;
 2
 7
 300
+
+# Issue #89: a boolean next to a string, and conditions that are not booleans. First on heap tables.
+statement ok
+CREATE TABLE h9 (b BOOLEAN, i INT, s VARCHAR, f DOUBLE, d DECIMAL(5,2));
+
+statement ok
+INSERT INTO h9 VALUES (CAST(1 AS BOOLEAN), 1, 'true', 0.5, CAST('0.25' AS DECIMAL(5,2))), (false, 2, 'f', 0.0, CAST('0' AS DECIMAL(5,2))), (true, 3, 'T', 2.0, CAST('3' AS DECIMAL(5,2))), (true, 256, '0', 0.1, CAST('0.01' AS DECIMAL(5,2))), (false, 0, '1', 0.0, CAST('0' AS DECIMAL(5,2))), (NULL, NULL, NULL, NULL, NULL);
+
+statement ok
+CREATE TABLE g9 (b BOOLEAN, s VARCHAR);
+
+statement ok
+INSERT INTO g9 VALUES (true, 't'), (false, 'FALSE'), (NULL, NULL);
+
+# Compared with a string: the string is read as a boolean, whatever its spelling.
+query rowsort
+SELECT i FROM h9 WHERE b = 'true';
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM h9 WHERE 'T' = b;
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM h9 WHERE b <> '1';
+----
+2
+0
+
+query rowsort
+SELECT i FROM h9 WHERE b IN ('true');
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM h9 WHERE b NOT IN ('true');
+----
+2
+0
+
+query rowsort
+SELECT i FROM h9 WHERE b IN ('f', NULL);
+----
+2
+0
+
+query rowsort
+SELECT i FROM h9 WHERE b = s;
+----
+1
+2
+3
+
+query rowsort
+SELECT i FROM h9 WHERE s = true;
+----
+1
+3
+0
+
+query rowsort
+SELECT i FROM h9 WHERE s IN (false);
+----
+2
+256
+
+query rowsort
+SELECT i FROM h9 WHERE b = (SELECT 'true');
+----
+1
+3
+256
+
+# A string that is not a boolean is an error, not a NULL.
+statement error
+SELECT i FROM h9 WHERE b = 'maybe';
+
+statement error
+SELECT i FROM h9 WHERE b IN ('true', 'maybe');
+
+statement error
+SELECT i FROM h9 WHERE b = CAST(i AS VARCHAR);
+
+query rowsort
+SELECT i, CASE b WHEN 'true' THEN 'yes' WHEN 'f' THEN 'no' ELSE 'unknown' END FROM h9 WHERE i < 3;
+----
+1 'yes'
+2 'no'
+0 'no'
+
+query rowsort
+SELECT CASE WHEN i > 1 THEN b ELSE 't' END FROM h9 WHERE i < 3;
+----
+true
+false
+true
+
+statement error
+SELECT CASE WHEN i > 1 THEN b ELSE 'x' END FROM h9;
+
+# Joined on a string, and matched with a subquery's.
+query rowsort
+SELECT x.i, y.s FROM h9 x JOIN g9 y ON x.b = y.s;
+----
+1 't'
+3 't'
+256 't'
+2 'FALSE'
+0 'FALSE'
+
+query rowsort
+SELECT x.i, y.b FROM h9 x LEFT JOIN g9 y ON y.b = x.s;
+----
+1 true
+3 true
+0 true
+2 false
+256 false
+NULL NULL
+
+query rowsort
+SELECT i FROM h9 WHERE b IN (SELECT s FROM g9);
+----
+1
+2
+3
+256
+0
+
+query rowsort
+SELECT i FROM h9 WHERE s IN (SELECT b FROM g9 WHERE b = true);
+----
+1
+3
+0
+
+query rowsort
+SELECT i FROM h9 WHERE b NOT IN (SELECT s FROM g9 WHERE s = 't');
+----
+2
+0
+
+query rowsort
+SELECT i FROM h9 WHERE EXISTS (SELECT 1 FROM g9 WHERE g9.s = h9.b AND g9.b = false);
+----
+2
+0
+
+query rowsort
+SELECT i FROM h9 WHERE NOT EXISTS (SELECT 1 FROM g9 WHERE g9.b = h9.s);
+----
+NULL
+
+# Not supported: refused instead of finding no match.
+statement error
+SELECT i FROM h9 WHERE i > (SELECT COUNT(*) FROM g9 WHERE g9.s = h9.b);
+
+# As a string.
+query rowsort
+SELECT i, CAST(b AS VARCHAR), length(b::VARCHAR) FROM h9 WHERE i < 3;
+----
+1 'true' 4
+2 'false' 5
+0 'false' 5
+
+query
+SELECT COUNT(*) FROM h9 WHERE CAST(CAST(b AS VARCHAR) AS BOOLEAN) = b;
+----
+5
+
+# A condition that is not a boolean is cast to one. 256 has a first byte of 0, and so have most DOUBLEs.
+query rowsort
+SELECT i FROM h9 WHERE 0.5;
+----
+1
+2
+3
+256
+0
+NULL
+
+query rowsort
+SELECT i FROM h9 WHERE 256;
+----
+1
+2
+3
+256
+0
+NULL
+
+query rowsort
+SELECT i FROM h9 WHERE 't';
+----
+1
+2
+3
+256
+0
+NULL
+
+query rowsort
+SELECT i FROM h9 WHERE 0;
+----
+
+query rowsort
+SELECT i FROM h9 WHERE 0.0;
+----
+
+query rowsort
+SELECT i FROM h9 WHERE 'f';
+----
+
+query rowsort
+SELECT i FROM h9 WHERE NULL;
+----
+
+query rowsort
+SELECT i FROM h9 WHERE i;
+----
+1
+2
+3
+256
+
+query rowsort
+SELECT i FROM h9 WHERE f;
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM h9 WHERE d;
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM h9 WHERE s;
+----
+1
+3
+0
+
+query rowsort
+SELECT i FROM h9 WHERE b;
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM h9 WHERE i AND f;
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM h9 WHERE f OR s;
+----
+1
+3
+256
+0
+
+query rowsort
+SELECT i FROM h9 WHERE i > 1 AND 'true';
+----
+2
+3
+256
+
+query rowsort
+SELECT i FROM h9 WHERE 256 AND i;
+----
+1
+2
+3
+256
+
+query rowsort
+SELECT i FROM h9 WHERE CASE WHEN d THEN 'f' ELSE 't' END;
+----
+2
+0
+NULL
+
+query rowsort
+SELECT i FROM h9 WHERE (SELECT 0.5);
+----
+1
+2
+3
+256
+0
+NULL
+
+statement error
+SELECT i FROM h9 WHERE 'maybe';
+
+statement error
+SELECT i FROM h9 WHERE CAST(i AS VARCHAR);
+
+query rowsort
+SELECT i, i AND f, i OR f, s AND true FROM h9;
+----
+1 true true true
+2 false true false
+3 true true true
+256 true true false
+0 false false true
+NULL NULL NULL NULL
+
+query
+SELECT COUNT(*) FROM h9 x JOIN h9 y ON 'f';
+----
+0
+
+query
+SELECT COUNT(*) FROM h9 x JOIN h9 y ON 0.5;
+----
+36
+
+query
+SELECT COUNT(*) FROM h9 x JOIN h9 y ON 256;
+----
+36
+
+query
+SELECT COUNT(*) FROM h9 x JOIN h9 y ON x.i;
+----
+24
+
+query
+SELECT COUNT(*) FROM h9 x JOIN h9 y ON x.i AND y.f;
+----
+12
+
+query
+SELECT COUNT(*) FROM h9 x LEFT JOIN h9 y ON 'f';
+----
+6
+
+query
+SELECT COUNT(*) FROM h9 x LEFT JOIN h9 y ON 0.5;
+----
+36
+
+query
+SELECT COUNT(*) FROM h9 x LEFT JOIN h9 y ON y.i;
+----
+24
+
+query
+SELECT COUNT(*) FROM h9 x LEFT JOIN h9 y ON x.f;
+----
+21
+
+query
+SELECT COUNT(*) FROM h9 x RIGHT JOIN h9 y ON y.f;
+----
+21
+
+query rowsort
+SELECT x.i FROM h9 x JOIN g9 y ON x.b = y.b AND x.f;
+----
+1
+3
+256
+
+query rowsort
+SELECT b FROM h9 GROUP BY b HAVING SUM(f);
+----
+true
+
+query
+SELECT COUNT(*) FROM h9 HAVING 'f';
+----
+
+query
+SELECT COUNT(*) FROM h9 HAVING 0.5;
+----
+6
+
+query
+UPDATE h9 SET i = 4 WHERE b = 'TRUE' AND i > 200;
+----
+1
+
+query
+DELETE FROM h9 WHERE f;
+----
+3
+
+query
+DELETE FROM h9 WHERE b IN ('false');
+----
+2
+
+query
+SELECT COUNT(*) FROM h9;
+----
+1
+
+# The same on external tables.
+statement ok
+CREATE TABLE ph (b BOOLEAN, i INT, s VARCHAR, f DOUBLE, d DECIMAL(5,2)) WITH (format='parquet', location='${TMPDIR}/ph');
+
+statement ok
+INSERT INTO ph VALUES (CAST(1 AS BOOLEAN), 1, 'true', 0.5, CAST('0.25' AS DECIMAL(5,2))), (false, 2, 'f', 0.0, CAST('0' AS DECIMAL(5,2))), (true, 3, 'T', 2.0, CAST('3' AS DECIMAL(5,2))), (true, 256, '0', 0.1, CAST('0.01' AS DECIMAL(5,2))), (false, 0, '1', 0.0, CAST('0' AS DECIMAL(5,2))), (NULL, NULL, NULL, NULL, NULL);
+
+statement ok
+CREATE TABLE pg (b BOOLEAN, s VARCHAR) WITH (format='parquet', location='${TMPDIR}/pg');
+
+statement ok
+INSERT INTO pg VALUES (true, 't'), (false, 'FALSE'), (NULL, NULL);
+
+# Compared with a string: the string is read as a boolean, whatever its spelling.
+query rowsort
+SELECT i FROM ph WHERE b = 'true';
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM ph WHERE 'T' = b;
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM ph WHERE b <> '1';
+----
+2
+0
+
+query rowsort
+SELECT i FROM ph WHERE b IN ('true');
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM ph WHERE b NOT IN ('true');
+----
+2
+0
+
+query rowsort
+SELECT i FROM ph WHERE b IN ('f', NULL);
+----
+2
+0
+
+query rowsort
+SELECT i FROM ph WHERE b = s;
+----
+1
+2
+3
+
+query rowsort
+SELECT i FROM ph WHERE s = true;
+----
+1
+3
+0
+
+query rowsort
+SELECT i FROM ph WHERE s IN (false);
+----
+2
+256
+
+query rowsort
+SELECT i FROM ph WHERE b = (SELECT 'true');
+----
+1
+3
+256
+
+# A string that is not a boolean is an error, not a NULL.
+statement error
+SELECT i FROM ph WHERE b = 'maybe';
+
+statement error
+SELECT i FROM ph WHERE b IN ('true', 'maybe');
+
+statement error
+SELECT i FROM ph WHERE b = CAST(i AS VARCHAR);
+
+query rowsort
+SELECT i, CASE b WHEN 'true' THEN 'yes' WHEN 'f' THEN 'no' ELSE 'unknown' END FROM ph WHERE i < 3;
+----
+1 'yes'
+2 'no'
+0 'no'
+
+query rowsort
+SELECT CASE WHEN i > 1 THEN b ELSE 't' END FROM ph WHERE i < 3;
+----
+true
+false
+true
+
+statement error
+SELECT CASE WHEN i > 1 THEN b ELSE 'x' END FROM ph;
+
+# Joined on a string, and matched with a subquery's.
+query rowsort
+SELECT x.i, y.s FROM ph x JOIN pg y ON x.b = y.s;
+----
+1 't'
+3 't'
+256 't'
+2 'FALSE'
+0 'FALSE'
+
+query rowsort
+SELECT x.i, y.b FROM ph x LEFT JOIN pg y ON y.b = x.s;
+----
+1 true
+3 true
+0 true
+2 false
+256 false
+NULL NULL
+
+query rowsort
+SELECT i FROM ph WHERE b IN (SELECT s FROM pg);
+----
+1
+2
+3
+256
+0
+
+query rowsort
+SELECT i FROM ph WHERE s IN (SELECT b FROM pg WHERE b = true);
+----
+1
+3
+0
+
+query rowsort
+SELECT i FROM ph WHERE b NOT IN (SELECT s FROM pg WHERE s = 't');
+----
+2
+0
+
+query rowsort
+SELECT i FROM ph WHERE EXISTS (SELECT 1 FROM pg WHERE pg.s = ph.b AND pg.b = false);
+----
+2
+0
+
+query rowsort
+SELECT i FROM ph WHERE NOT EXISTS (SELECT 1 FROM pg WHERE pg.b = ph.s);
+----
+NULL
+
+# Not supported: refused instead of finding no match.
+statement error
+SELECT i FROM ph WHERE i > (SELECT COUNT(*) FROM pg WHERE pg.s = ph.b);
+
+# As a string.
+query rowsort
+SELECT i, CAST(b AS VARCHAR), length(b::VARCHAR) FROM ph WHERE i < 3;
+----
+1 'true' 4
+2 'false' 5
+0 'false' 5
+
+query
+SELECT COUNT(*) FROM ph WHERE CAST(CAST(b AS VARCHAR) AS BOOLEAN) = b;
+----
+5
+
+# A condition that is not a boolean is cast to one. 256 has a first byte of 0, and so have most DOUBLEs.
+query rowsort
+SELECT i FROM ph WHERE 0.5;
+----
+1
+2
+3
+256
+0
+NULL
+
+query rowsort
+SELECT i FROM ph WHERE 256;
+----
+1
+2
+3
+256
+0
+NULL
+
+query rowsort
+SELECT i FROM ph WHERE 't';
+----
+1
+2
+3
+256
+0
+NULL
+
+query rowsort
+SELECT i FROM ph WHERE 0;
+----
+
+query rowsort
+SELECT i FROM ph WHERE 0.0;
+----
+
+query rowsort
+SELECT i FROM ph WHERE 'f';
+----
+
+query rowsort
+SELECT i FROM ph WHERE NULL;
+----
+
+query rowsort
+SELECT i FROM ph WHERE i;
+----
+1
+2
+3
+256
+
+query rowsort
+SELECT i FROM ph WHERE f;
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM ph WHERE d;
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM ph WHERE s;
+----
+1
+3
+0
+
+query rowsort
+SELECT i FROM ph WHERE b;
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM ph WHERE i AND f;
+----
+1
+3
+256
+
+query rowsort
+SELECT i FROM ph WHERE f OR s;
+----
+1
+3
+256
+0
+
+query rowsort
+SELECT i FROM ph WHERE i > 1 AND 'true';
+----
+2
+3
+256
+
+query rowsort
+SELECT i FROM ph WHERE 256 AND i;
+----
+1
+2
+3
+256
+
+query rowsort
+SELECT i FROM ph WHERE CASE WHEN d THEN 'f' ELSE 't' END;
+----
+2
+0
+NULL
+
+query rowsort
+SELECT i FROM ph WHERE (SELECT 0.5);
+----
+1
+2
+3
+256
+0
+NULL
+
+statement error
+SELECT i FROM ph WHERE 'maybe';
+
+statement error
+SELECT i FROM ph WHERE CAST(i AS VARCHAR);
+
+query rowsort
+SELECT i, i AND f, i OR f, s AND true FROM ph;
+----
+1 true true true
+2 false true false
+3 true true true
+256 true true false
+0 false false true
+NULL NULL NULL NULL
+
+query
+SELECT COUNT(*) FROM ph x JOIN ph y ON 'f';
+----
+0
+
+query
+SELECT COUNT(*) FROM ph x JOIN ph y ON 0.5;
+----
+36
+
+query
+SELECT COUNT(*) FROM ph x JOIN ph y ON 256;
+----
+36
+
+query
+SELECT COUNT(*) FROM ph x JOIN ph y ON x.i;
+----
+24
+
+query
+SELECT COUNT(*) FROM ph x JOIN ph y ON x.i AND y.f;
+----
+12
+
+query
+SELECT COUNT(*) FROM ph x LEFT JOIN ph y ON 'f';
+----
+6
+
+query
+SELECT COUNT(*) FROM ph x LEFT JOIN ph y ON 0.5;
+----
+36
+
+query
+SELECT COUNT(*) FROM ph x LEFT JOIN ph y ON y.i;
+----
+24
+
+query
+SELECT COUNT(*) FROM ph x LEFT JOIN ph y ON x.f;
+----
+21
+
+query
+SELECT COUNT(*) FROM ph x RIGHT JOIN ph y ON y.f;
+----
+21
+
+query rowsort
+SELECT x.i FROM ph x JOIN pg y ON x.b = y.b AND x.f;
+----
+1
+3
+256
+
+query rowsort
+SELECT b FROM ph GROUP BY b HAVING SUM(f);
+----
+true
+
+query
+SELECT COUNT(*) FROM ph HAVING 'f';
+----
+
+query
+SELECT COUNT(*) FROM ph HAVING 0.5;
+----
+6
+
+query
+UPDATE ph SET i = 4 WHERE b = 'TRUE' AND i > 200;
+----
+1
+
+query
+DELETE FROM ph WHERE f;
+----
+3
+
+query
+DELETE FROM ph WHERE b IN ('false');
+----
+2
+
+query
+SELECT COUNT(*) FROM ph;
+----
+1
+
+# A VALUES list with booleans and strings.
+query rowsort
+SELECT * FROM (VALUES (true), ('F'), ('TRUE'), (NULL)) AS t(x);
+----
+true
+false
+true
+NULL
+
+statement error
+SELECT * FROM (VALUES (true), ('x')) AS t(x);
+
+statement error
+SELECT true + 'x';
+
+# Compared with a number, the boolean becomes the number, whichever side it is on.
+query
+SELECT CAST(7 AS TINYINT) = true, true = CAST(7 AS TINYINT), true = CAST(1 AS TINYINT), true = 7;
+----
+false false true false
+
+# Heap table: a term that casts sees only the rows the other terms leave, so 'n/a' is no error.
+statement ok
+CREATE TABLE guardh (k INT, b BOOLEAN, s VARCHAR);
+
+statement ok
+INSERT INTO guardh VALUES (1, true, '1'), (2, false, '0'), (3, true, 'n/a'), (4, false, '1'), (5, true, 't'), (6, false, 'f');
+
+query rowsort
+SELECT k FROM guardh WHERE s <> 'n/a' AND b = s;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE k <> 3 AND b = s;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE s IN ('0', '1') AND b = s;
+----
+1
+2
+
+query rowsort
+SELECT k FROM guardh WHERE s LIKE '_' AND b = s;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE k = 3 OR b = s;
+----
+1
+2
+3
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE k <> 3 AND s;
+----
+1
+4
+5
+
+query rowsort
+SELECT k FROM guardh WHERE k <> 3 AND k > 1 AND (k = 2 OR s);
+----
+2
+4
+5
+
+query rowsort
+SELECT k FROM guardh WHERE s IN ('0', '1') AND CAST(s AS INT) = 1;
+----
+1
+4
+
+query rowsort
+SELECT k FROM guardh WHERE k < 3 AND CAST(s AS INT) IN (1, 7);
+----
+1
+
+query rowsort
+SELECT k FROM guardh WHERE k <> 3 AND s IN (true);
+----
+1
+4
+5
+
+query rowsort
+SELECT k FROM guardh WHERE CASE WHEN k <> 3 THEN b = s END;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE k IN ('2', true);
+----
+1
+2
+
+query rowsort
+SELECT k FROM guardh WHERE k IN (true, '2');
+----
+1
+2
+
+query rowsort
+SELECT k FROM guardh WHERE b = s AND k <> 3;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE b = s AND k > 1 AND s <> 'n/a';
+----
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardh WHERE b = s OR k = 3;
+----
+1
+2
+3
+5
+6
+
+query rowsort
+SELECT x.k, y.k FROM guardh x JOIN guardh y ON x.k = y.k AND x.b = y.s WHERE y.s <> 'n/a';
+----
+1 1
+2 2
+5 5
+6 6
+
+statement error
+SELECT k FROM guardh WHERE k <> 2 AND b = s;
+
+# An outer join whose condition is always true keeps the WHERE.
+query
+SELECT COUNT(*) FROM guardh x LEFT JOIN guardh y ON 0.5 WHERE x.k > 5;
+----
+6
+
+query
+SELECT COUNT(*) FROM guardh x LEFT JOIN guardh y ON 1 WHERE x.k > 5 AND y.k < 3;
+----
+2
+
+query
+SELECT COUNT(*) FROM guardh x LEFT JOIN guardh y ON 't' WHERE x.k > 9;
+----
+0
+
+# Parquet table: a term that casts sees only the rows the other terms leave, so 'n/a' is no error.
+statement ok
+CREATE TABLE guardp (k INT, b BOOLEAN, s VARCHAR) WITH (format='parquet', location='${TMPDIR}/guardp');
+
+statement ok
+INSERT INTO guardp VALUES (1, true, '1'), (2, false, '0'), (3, true, 'n/a'), (4, false, '1'), (5, true, 't'), (6, false, 'f');
+
+query rowsort
+SELECT k FROM guardp WHERE s <> 'n/a' AND b = s;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE k <> 3 AND b = s;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE s IN ('0', '1') AND b = s;
+----
+1
+2
+
+query rowsort
+SELECT k FROM guardp WHERE s LIKE '_' AND b = s;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE k = 3 OR b = s;
+----
+1
+2
+3
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE k <> 3 AND s;
+----
+1
+4
+5
+
+query rowsort
+SELECT k FROM guardp WHERE k <> 3 AND k > 1 AND (k = 2 OR s);
+----
+2
+4
+5
+
+query rowsort
+SELECT k FROM guardp WHERE s IN ('0', '1') AND CAST(s AS INT) = 1;
+----
+1
+4
+
+query rowsort
+SELECT k FROM guardp WHERE k < 3 AND CAST(s AS INT) IN (1, 7);
+----
+1
+
+query rowsort
+SELECT k FROM guardp WHERE k <> 3 AND s IN (true);
+----
+1
+4
+5
+
+query rowsort
+SELECT k FROM guardp WHERE CASE WHEN k <> 3 THEN b = s END;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE k IN ('2', true);
+----
+1
+2
+
+query rowsort
+SELECT k FROM guardp WHERE k IN (true, '2');
+----
+1
+2
+
+query rowsort
+SELECT k FROM guardp WHERE b = s AND k <> 3;
+----
+1
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE b = s AND k > 1 AND s <> 'n/a';
+----
+2
+5
+6
+
+query rowsort
+SELECT k FROM guardp WHERE b = s OR k = 3;
+----
+1
+2
+3
+5
+6
+
+query rowsort
+SELECT x.k, y.k FROM guardp x JOIN guardp y ON x.k = y.k AND x.b = y.s WHERE y.s <> 'n/a';
+----
+1 1
+2 2
+5 5
+6 6
+
+statement error
+SELECT k FROM guardp WHERE k <> 2 AND b = s;
+
+# An outer join whose condition is always true keeps the WHERE.
+query
+SELECT COUNT(*) FROM guardp x LEFT JOIN guardp y ON 0.5 WHERE x.k > 5;
+----
+6
+
+query
+SELECT COUNT(*) FROM guardp x LEFT JOIN guardp y ON 1 WHERE x.k > 5 AND y.k < 3;
+----
+2
+
+query
+SELECT COUNT(*) FROM guardp x LEFT JOIN guardp y ON 't' WHERE x.k > 9;
+----
+0
+
+# With a number among them, strings and booleans become strings, in any order.
+query rowsort
+SELECT * FROM (VALUES ('x'), (true), (1)) AS t(x);
+----
+'x'
+'true'
+'1'
+
+query rowsort
+SELECT * FROM (VALUES (true), (1), ('x')) AS t(x);
+----
+'x'
+'true'
+'1'

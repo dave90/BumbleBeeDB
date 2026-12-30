@@ -10,7 +10,9 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -23,6 +25,7 @@
 #include "execution/expressions/arithmetic_expression.h"
 #include "execution/expressions/case_expression.h"
 #include "execution/expressions/cast_expression.h"
+#include "execution/expressions/column_value_expression.h"
 #include "execution/expressions/comparison_expression.h"
 #include "execution/expressions/constant_value_expression.h"
 #include "execution/expressions/date_part_expression.h"
@@ -33,8 +36,11 @@
 #include "execution/expressions/string_expression.h"
 #include "execution/expressions/to_timestamp_expression.h"
 #include "execution/plans/aggregation_plan.h"
+#include "execution/plans/projection_plan.h"
 #include "fmt/format.h"
 #include "planner/planner.h"
+#include "type/vector/operations/vector_operations.h"
+#include "type/vector/vector.h"
 
 namespace bumblebee {
 
@@ -64,27 +70,123 @@ auto Planner::GetAggCallFromFactory(const std::string &func_name, std::vector<Ab
   throw PlannerException(fmt::format("no aggregate {} taking {} argument(s)", func_name, args.size()));
 }
 
-auto Planner::GetBinaryExpressionFromFactory(const std::string &op_name, AbstractExpressionRef left,
-                                             AbstractExpressionRef right) -> AbstractExpressionRef {
+/** @brief Type an untyped NULL argument as `target`; any other argument passes through. */
+static auto TypeNullArg(AbstractExpressionRef arg, const LogicalType &target) -> AbstractExpressionRef {
+  if (arg->GetReturnType().GetType().GetTypeId() != LogicalTypeId::UNKNOWN) {
+    return arg;
+  }
+  return std::make_shared<ConstantValueExpression>(Value::Null(target));
+}
+
+/** @brief Bring `arg` to `target`: an untyped NULL is typed, anything else of another type is cast. */
+static auto CastToType(AbstractExpressionRef arg, const LogicalType &target) -> AbstractExpressionRef {
+  arg = TypeNullArg(std::move(arg), target);
+  if (arg->GetReturnType().GetType() == target) {
+    return arg;
+  }
+  // Strict, because the implicit cast is a no-op between types of the same width: it would not rescale
+  // a DECIMAL, and it would turn a malformed string into a NULL.
+  return std::make_shared<CastExpression>(std::move(arg), target, /*strict=*/true);
+}
+
+/** @brief `CastToType`, but a constant is cast right away if it can be: one that cannot fails when it is evaluated. */
+static auto CastAndFold(AbstractExpressionRef arg, const LogicalType &target) -> AbstractExpressionRef {
+  auto cast = CastToType(arg, target);
+  const auto *constant = dynamic_cast<const ConstantValueExpression *>(arg.get());
+  if (cast == arg || constant == nullptr || constant->val_.IsNull()) {
+    return cast;
+  }
+  Vector source(constant->val_);
+  Vector result(target, 1);
+  if (!VectorOperations::TryCast(source, result, 1, nullptr)) {
+    return cast;
+  }
+  return std::make_shared<ConstantValueExpression>(result.GetValue(0));
+}
+
+auto Planner::PlanCondition(AbstractExpressionRef expr) -> AbstractExpressionRef {
+  return CastAndFold(std::move(expr), LogicalType(LogicalTypeId::BOOLEAN));
+}
+
+/** @return Whether the values of `expr` have the type `id`. */
+static auto HasType(const AbstractExpressionRef &expr, LogicalTypeId id) -> bool {
+  return expr->GetReturnType().GetType().GetTypeId() == id;
+}
+
+void Planner::CastStringsComparedToBoolean(std::vector<AbstractExpressionRef> &operands) {
+  const auto has = [&](LogicalTypeId id) {
+    return std::any_of(operands.begin(), operands.end(), [id](const auto &operand) { return HasType(operand, id); });
+  };
+  if (!has(LogicalTypeId::BOOLEAN) || !has(LogicalTypeId::STRING)) {
+    return;
+  }
+  // `i IN ('2', true)`: the number decides, and compares as strings. There a BOOLEAN is '1' or '0', not 'true'.
+  if (std::any_of(operands.begin(), operands.end(),
+                  [](const auto &operand) { return operand->GetReturnType().GetType().IsNumeric(); })) {
+    for (auto &operand : operands) {
+      if (HasType(operand, LogicalTypeId::BOOLEAN)) {
+        operand = CastAndFold(std::move(operand), LogicalType(LogicalTypeId::INTEGER));
+      }
+    }
+    return;
+  }
+  for (auto &operand : operands) {
+    if (HasType(operand, LogicalTypeId::STRING)) {
+      operand = CastAndFold(std::move(operand), LogicalType(LogicalTypeId::BOOLEAN));
+    }
+  }
+}
+
+void Planner::CastSubqueryKeyToBoolean(AbstractExpressionRef &left_key, AbstractPlanNodeRef &subplan, uint32_t column) {
+  const auto &columns = subplan->OutputSchema().GetColumns();
+  std::vector<AbstractExpressionRef> keys{left_key,
+                                          std::make_shared<ColumnValueExpression>(0, column, columns[column])};
+  CastStringsComparedToBoolean(keys);
+  left_key = keys[0];
+  if (HasType(keys[1], columns[column].GetType().GetTypeId())) {
+    return;
+  }
+  // Below the join, not in its key: the optimizer moves a join whose keys are plain columns.
+  std::vector<AbstractExpressionRef> exprs;
+  std::vector<std::string> names;
+  for (uint32_t i = 0; i < columns.size(); i++) {
+    exprs.push_back(i == column ? keys[1] : std::make_shared<ColumnValueExpression>(0, i, columns[i]));
+    names.push_back(columns[i].GetName());
+  }
+  auto schema = std::make_shared<Schema>(
+      ProjectionPlanNode::RenameSchema(ProjectionPlanNode::InferProjectionSchema(exprs), names));
+  subplan = std::make_shared<ProjectionPlanNode>(std::move(schema), std::move(exprs), std::move(subplan));
+}
+
+/** @return The comparison `op_name` names, if it names one. */
+static auto ComparisonFromName(const std::string &op_name) -> std::optional<ComparisonType> {
   if (op_name == "=" || op_name == "==") {
-    return std::make_shared<ComparisonExpression>(std::move(left), std::move(right), ComparisonType::Equal);
+    return ComparisonType::Equal;
   }
   if (op_name == "!=" || op_name == "<>") {
-    return std::make_shared<ComparisonExpression>(std::move(left), std::move(right), ComparisonType::NotEqual);
+    return ComparisonType::NotEqual;
   }
   if (op_name == "<") {
-    return std::make_shared<ComparisonExpression>(std::move(left), std::move(right), ComparisonType::LessThan);
+    return ComparisonType::LessThan;
   }
   if (op_name == "<=") {
-    return std::make_shared<ComparisonExpression>(std::move(left), std::move(right),
-                                                  ComparisonType::LessThanOrEqual);
+    return ComparisonType::LessThanOrEqual;
   }
   if (op_name == ">") {
-    return std::make_shared<ComparisonExpression>(std::move(left), std::move(right), ComparisonType::GreaterThan);
+    return ComparisonType::GreaterThan;
   }
   if (op_name == ">=") {
-    return std::make_shared<ComparisonExpression>(std::move(left), std::move(right),
-                                                  ComparisonType::GreaterThanOrEqual);
+    return ComparisonType::GreaterThanOrEqual;
+  }
+  return std::nullopt;
+}
+
+auto Planner::GetBinaryExpressionFromFactory(const std::string &op_name, AbstractExpressionRef left,
+                                             AbstractExpressionRef right) -> AbstractExpressionRef {
+  if (const auto comparison = ComparisonFromName(op_name); comparison.has_value()) {
+    std::vector<AbstractExpressionRef> operands{std::move(left), std::move(right)};
+    CastStringsComparedToBoolean(operands);
+    return std::make_shared<ComparisonExpression>(std::move(operands[0]), std::move(operands[1]), *comparison);
   }
   if (op_name == "+") {
     return std::make_shared<ArithmeticExpression>(std::move(left), std::move(right), ArithmeticType::Plus);
@@ -99,10 +201,12 @@ auto Planner::GetBinaryExpressionFromFactory(const std::string &op_name, Abstrac
     return std::make_shared<ArithmeticExpression>(std::move(left), std::move(right), ArithmeticType::Divide);
   }
   if (op_name == "and") {
-    return std::make_shared<LogicExpression>(std::move(left), std::move(right), LogicType::And);
+    return std::make_shared<LogicExpression>(PlanCondition(std::move(left)), PlanCondition(std::move(right)),
+                                             LogicType::And);
   }
   if (op_name == "or") {
-    return std::make_shared<LogicExpression>(std::move(left), std::move(right), LogicType::Or);
+    return std::make_shared<LogicExpression>(PlanCondition(std::move(left)), PlanCondition(std::move(right)),
+                                             LogicType::Or);
   }
   // libpg_query names LIKE "~~" and NOT LIKE "!~~".
   if (op_name == "~~") {
@@ -121,14 +225,6 @@ static void CheckArgCount(const std::string &func_name, const std::vector<Abstra
     throw PlannerException(fmt::format("{} takes exactly {} argument{}, got {}", func_name, expected,
                                        expected == 1 ? "" : "s", args.size()));
   }
-}
-
-/** @brief Type an untyped NULL argument as `target`; any other argument passes through. */
-static auto TypeNullArg(AbstractExpressionRef arg, const LogicalType &target) -> AbstractExpressionRef {
-  if (arg->GetReturnType().GetType().GetTypeId() != LogicalTypeId::UNKNOWN) {
-    return arg;
-  }
-  return std::make_shared<ConstantValueExpression>(Value::Null(target));
 }
 
 /**
@@ -239,17 +335,6 @@ auto Planner::GetFuncCallFromFactory(const std::string &func_name, std::vector<A
   throw PlannerException(fmt::format("the function {} cannot be planned", func_name));
 }
 
-/** @brief Bring `arg` to `target`: an untyped NULL is typed, anything else of another type is cast. */
-static auto CastToType(AbstractExpressionRef arg, const LogicalType &target) -> AbstractExpressionRef {
-  arg = TypeNullArg(std::move(arg), target);
-  if (arg->GetReturnType().GetType() == target) {
-    return arg;
-  }
-  // Strict, because the implicit cast is a no-op between types of the same width: it would not rescale
-  // a DECIMAL, and it would turn a malformed string into a NULL.
-  return std::make_shared<CastExpression>(std::move(arg), target, /*strict=*/true);
-}
-
 auto Planner::PlanCase(const BoundCase &expr, const std::vector<AbstractPlanNodeRef> &children)
     -> AbstractExpressionRef {
   // In order, conditions and results alike: this is what pairs each aggregate placeholder with its call.
@@ -258,13 +343,14 @@ auto Planner::PlanCase(const BoundCase &expr, const std::vector<AbstractPlanNode
   for (const auto &child : expr.children_) {
     planned.push_back(std::get<1>(PlanExpression(*child, children)));
   }
-  LogicalType type(LogicalTypeId::UNKNOWN);
+  std::vector<LogicalType> types;
   const auto is_condition = [&planned](size_t i) { return i % 2 == 0 && i + 1 < planned.size(); };
   for (size_t i = 0; i < planned.size(); i++) {
     if (!is_condition(i)) {
-      type = LogicalType::CommonType(type, planned[i]->GetReturnType().GetType());
+      types.push_back(planned[i]->GetReturnType().GetType());
     }
   }
+  auto type = LogicalType::CommonType(types);
   if (type.GetTypeId() == LogicalTypeId::UNKNOWN) {
     type = LogicalType(LogicalTypeId::INTEGER);  // every result is NULL: any type will do
   }
