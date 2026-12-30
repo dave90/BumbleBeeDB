@@ -207,3 +207,8 @@ query
 SELECT d > 0.0, COUNT(*) FROM v GROUP BY d > 0.00;
 ----
 true 2
+
+query
+SELECT d > -.5, COUNT(*) FROM v GROUP BY d > -0.50;
+----
+true 2

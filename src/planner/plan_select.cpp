@@ -40,6 +40,7 @@
 #include "binder/table_ref/bound_join_ref.h"
 #include "catalog/schema.h"
 #include "common/exception.h"
+#include "common/util/string_util.h"
 #include "execution/expressions/abstract_expression.h"
 #include "execution/expressions/column_value_expression.h"
 #include "execution/expressions/constant_value_expression.h"
@@ -365,10 +366,10 @@ static auto StripAlias(const BoundExpression &item) -> const BoundExpression & {
   return item.type_ == ExpressionType::ALIAS ? *dynamic_cast<const BoundAlias &>(item).child_ : item;
 }
 
-/** @return The digits of the number `text` spells, without the point, the exponent and the zeros at both ends. */
+/** @return The digits of the number `text` spells, without sign, point, exponent and the zeros at both ends. */
 static auto SignificantDigits(const std::string &text) -> std::string {
   auto digits = text.substr(0, text.find_first_of("eE"));
-  std::erase(digits, '.');
+  std::erase_if(digits, [](char c) { return !StringUtil::CharacterIsDigit(c); });
   digits.erase(0, digits.find_first_not_of('0'));
   digits.erase(digits.find_last_not_of('0') + 1);
   return digits;
