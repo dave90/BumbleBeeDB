@@ -390,8 +390,8 @@ auto Planner::SameExpression(const BoundExpression &a, const BoundExpression &b)
       }
       // Two literals may be the same DOUBLE and still not equal the same DECIMALs. Of one DOUBLE, they are of one
       // magnitude, so that the digits alone tell them apart.
-      return left.IsNull() || (left == right && SignificantDigits(left_constant.digits_) ==
-                                                    SignificantDigits(right_constant.digits_));
+      return left.IsNull() ||
+             (left == right && SignificantDigits(left_constant.digits_) == SignificantDigits(right_constant.digits_));
     }
     case ExpressionType::COLUMN_REF:
       return dynamic_cast<const BoundColumnRef &>(a).col_name_ == dynamic_cast<const BoundColumnRef &>(b).col_name_;
