@@ -69,6 +69,21 @@ def test_an_incomplete_review_is_an_error(text):
         pr_gate.parse_review(text)
 
 
+def test_a_review_with_a_token_is_not_posted():
+    with pytest.raises(ValueError):
+        pr_gate.parse_review('{"assessment": "it is sk-ant-oat01-abc", "findings": []}')
+
+
+def test_each_build_has_its_own_external_tables(tmp_path):
+    source = tmp_path / "hits"
+    source.mkdir()
+    (source / "hits.parquet").write_text("data")
+    (source / "_bbdb_manifest.0").write_text("written by another build")
+    folder = compare_builds.own_folder(tmp_path / "head", str(source))
+    assert [file.name for file in folder.iterdir()] == ["hits.parquet"]
+    assert (folder / "hits.parquet").read_text() == "data"
+
+
 def test_an_unknown_severity_blocks():
     _, parsed = pr_gate.parse_review('{"assessment": "a", "findings": [{"severity": "?", "title": "t", "body": "b"}]}')
     assert parsed[0][0]

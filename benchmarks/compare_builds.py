@@ -93,12 +93,30 @@ class Result:
         return exp(mean(log(ratio) for ratio in ratios)) if ratios else 1.0
 
 
+def own_folder(harness: Path, location: str) -> Path:
+    """A folder of this build with links to the parquet files in ``location``."""
+    folder = harness / "external" / location.strip("/").replace("/", "_")
+    folder.mkdir(parents=True, exist_ok=True)
+    for file in Path(location).glob("*.parquet"):
+        link = folder / file.name
+        if not link.exists():
+            link.symlink_to(file.resolve())
+    return folder
+
+
 def make_harness(work: Path, build: str) -> Path:
-    """Copy the harness for one build. The big data files stay where the setup scripts point."""
+    """Copy the harness for one build, with its own databases and its own external tables.
+
+    The first build that opens a folder of parquet files writes a manifest into it, and the other one
+    would read that. So each build gets its own folders, with links to the same big files.
+    """
     harness = work / build
     shutil.copytree(HERE, harness, ignore=lambda folder, _: {"data", "results"} if Path(folder) == HERE else set())
     for part in ("setup", "dml"):
         shutil.copytree(HERE / "data" / part, harness / "data" / part)
+    for script in (harness / "data" / "setup").glob("bumblebeedb_*.sql"):
+        script.write_text(re.sub(r"location='([^']+)'", lambda match: f"location='{own_folder(harness, match[1])}'",
+                                 script.read_text()))
     # The base saves its query results as the reference, and the head compares its own with them.
     (work / "expected").mkdir(exist_ok=True)
     (harness / "results").mkdir()

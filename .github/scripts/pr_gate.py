@@ -41,6 +41,8 @@ RESULT_MARK = "<!-- bumblebeedb-pr-gate -->"
 BOT = "github-actions[bot]"
 # Anyone can comment on a public repository. Only these authors' words reach the reviewer.
 TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
+# What access tokens of Claude and GitHub start with. Reviews are public.
+SECRET = re.compile(r"sk-ant-|gh[a-z]_\w{8}|github_pat_")
 MAX_BODY = 60000  # GitHub refuses a comment of more than 65536 characters
 MAX_FILES = 3000  # GitHub lists no more files of a pull request than this
 TESTS_WORKFLOW = "ci.yml"
@@ -148,6 +150,8 @@ def parse_review(text: str) -> tuple[str, list[tuple]]:
 
     Raises ValueError if the answer is not a complete review.
     """
+    if SECRET.search(text):
+        raise ValueError("The review holds something that looks like an access token, so it is not posted")
     try:
         review = json.loads(text)
         findings = [(finding["severity"] != "minor", finding["title"], finding["body"],

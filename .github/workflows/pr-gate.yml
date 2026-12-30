@@ -36,11 +36,12 @@ env:
     "findings":{"type":"array","items":{"type":"object","required":["severity","title","body"],"properties":{
     "severity":{"enum":["blocking","minor"]},"title":{"type":"string"},"body":{"type":"string"},
     "path":{"type":"string"},"line":{"type":"integer"}}}}}}
-  # The reviewer can only read, and only the workspace: the default permission mode refuses the rest.
-  # No git either: `git log --output=<file>` writes any file.
+  # The reviewer can only read, and only the workspace: that is what the default permission mode allows
+  # without asking, and here nobody answers. Do not add --allowedTools: a plain "Grep" there allows it
+  # everywhere. No git either: `git log --output=<file>` writes any file.
   REVIEW_ARGS: >-
     --model opus --max-turns 150 --permission-mode default
-    --allowedTools "Read(./**),Grep,Glob" --disallowedTools "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task"
+    --disallowedTools "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,Read(//proc/**)"
 
 jobs:
   # An independent Claude reviews the change while the tests run. It returns its findings as data:
