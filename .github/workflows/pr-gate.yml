@@ -36,10 +36,11 @@ env:
     "findings":{"type":"array","items":{"type":"object","required":["severity","title","body"],"properties":{
     "severity":{"enum":["blocking","minor"]},"title":{"type":"string"},"body":{"type":"string"},
     "path":{"type":"string"},"line":{"type":"integer"}}}}}}
-  # The default permission mode refuses every tool that is not listed: the reviewer can only read.
+  # The reviewer can only read, and only the workspace: the default permission mode refuses the rest.
+  # No git either: `git log --output=<file>` writes any file.
   REVIEW_ARGS: >-
     --model opus --max-turns 150 --permission-mode default
-    --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git blame:*)"
+    --allowedTools "Read(./**),Grep,Glob" --disallowedTools "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task"
 
 jobs:
   # An independent Claude reviews the change while the tests run. It returns its findings as data:
@@ -54,7 +55,7 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ env.RULES }}', fetch-depth: 0 }
+        with: { ref: '${{ env.RULES }}', fetch-depth: 0, persist-credentials: false }
       - name: Check that the token is there
         env:
           TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -100,7 +101,8 @@ jobs:
 
   # Builds the version the branch started from and the pull request on one machine, and runs the
   # benchmarks on both in turns. It runs the pull request's code: no secrets, no write access, and
-  # only after a clean review and passing tests.
+  # only after a clean review and passing tests. Keep actions/cache out of the workflows: this event
+  # shares main's cache, so this code could fill it.
   benchmark:
     name: benchmark
     needs: [review, tests]
@@ -188,7 +190,7 @@ jobs:
       review: ${{ steps.claude.outputs.structured_output }}
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ env.RULES }}', fetch-depth: 0 }
+        with: { ref: '${{ env.RULES }}', fetch-depth: 0, persist-credentials: false }
       - name: Collect the change and the earlier comments
         env:
           GH_TOKEN: ${{ github.token }}

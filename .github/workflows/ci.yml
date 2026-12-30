@@ -82,6 +82,9 @@ jobs:
           # that separate lock-order detector so its internal CHECK cannot hang CI.
           TSAN_OPTIONS: halt_on_error=1:detect_deadlocks=0
         run: ./${{ matrix.build_dir }}/unit_tests
+      - name: Rules of the pull request gate
+        if: matrix.name == 'release'
+        run: python3 -m pytest test/gate -q
       - name: E2E
         if: matrix.name == 'release'
         run: python3 -m pytest test/e2e -q

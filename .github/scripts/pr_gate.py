@@ -129,6 +129,7 @@ def write_context() -> int:
     pull = api(f"pulls/{env('PR')}")
     (folder / "pull_request.md").write_text(f"# {pull['title']}\n\n{pull['body'] or '(no description)'}\n")
     (folder / "diff.patch").write_text(diff())
+    (folder / "commits.md").write_text(git("log", "--reverse", "--stat", f"{BASE}..{env('HEAD_SHA')}"))
     check_out_code(folder / "code")
     comments = []
     for path in (f"issues/{env('PR')}/comments", f"pulls/{env('PR')}/reviews", f"pulls/{env('PR')}/comments"):

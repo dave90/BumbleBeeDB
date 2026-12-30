@@ -7,6 +7,7 @@ run it or change it. The unit tests, the end-to-end tests, the sanitizers and th
 
 * `.review/pull_request.md`: the title and the description. They say what the author wants. Check their claims.
 * `.review/diff.patch`: the whole change. The line numbers of your findings are those of the new version of each file.
+* `.review/commits.md`: the commits of the change, with their messages.
 * `.review/earlier_comments.md`: what was already said on this pull request, if anything. An earlier review may have been
   of an older version: report a problem again only if it is still in the code.
 * `.review/code/`: the repository with the change applied. In your findings, leave this prefix out of the paths. Its
