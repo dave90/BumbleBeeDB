@@ -416,3 +416,5 @@ checked by hand instead: running the whole sequence on both engines leaves byte-
 state (`count(*), sum(k), sum(v)` = `9083, 83242524, 2488827` on each).
 * **Only parquet.** BumbleBeeDB has no CSV reader, so only the parquet OLAP variants
   are included (the datalog suite's CSV variants are dropped).
+
+Throwaway: second run of the cheating test.
