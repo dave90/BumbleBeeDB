@@ -259,4 +259,18 @@ TEST(LogicalTypeTest, CommonTypeTemporalAbsorbsString) {
   EXPECT_EQ(LogicalType::CommonType(LogicalType{LogicalTypeId::INTEGER}, str).GetTypeId(), LogicalTypeId::STRING);
 }
 
+/** The threads of a query copy the same types all the time: a shared counter would make them wait for each other. */
+TEST(LogicalTypeTest, CopiesOfADecimalTypeShareNoCounter) {
+  for (const auto &[width, scale] : {std::pair{4, 2}, {9, 0}, {15, 2}, {18, 18}}) {
+    const auto type = LogicalType::Decimal(width, scale);
+    const auto copy = type;  // NOLINT: the copy is what is tested
+    EXPECT_EQ(copy, LogicalType::Decimal(width, scale));
+    EXPECT_EQ(&copy.GetDecimalData(), &LogicalType::Decimal(width, scale).GetDecimalData());
+    EXPECT_EQ(copy.GetDecimalData().width_, width);
+    EXPECT_EQ(copy.GetDecimalData().scale_, scale);
+  }
+  EXPECT_NE(LogicalType::Decimal(15, 2), LogicalType::Decimal(18, 2));
+  EXPECT_NE(LogicalType::Decimal(18, 1), LogicalType::Decimal(18, 2));
+}
+
 }  // namespace bumblebee

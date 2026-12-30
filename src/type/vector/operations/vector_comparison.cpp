@@ -380,10 +380,13 @@ static auto SelectOperation(Vector &left, Vector &right, const SelectionVector *
   }
   // A DECIMAL shares its physical type with integers and with DECIMALs of other scales, but is NOT comparable
   // raw with them: 1.00 (scale 2, raw 100) equals 1.0 (scale 1, raw 10) and the BIGINT 1. Send them down the
-  // DECIMAL path, which brings them onto a common scale first.
-  const bool any_decimal =
-      left.GetLogicalTypeId() == LogicalTypeId::DECIMAL || right.GetLogicalTypeId() == LogicalTypeId::DECIMAL;
-  if (left.GetType() == right.GetType() && (!any_decimal || left.GetLogicalType() == right.GetLogicalType())) {
+  // DECIMAL path, which brings them onto a common scale first. The width makes no difference.
+  const bool left_decimal = left.GetLogicalTypeId() == LogicalTypeId::DECIMAL;
+  const bool right_decimal = right.GetLogicalTypeId() == LogicalTypeId::DECIMAL;
+  const bool same_unit = left_decimal && right_decimal ? left.GetLogicalType().GetDecimalData().scale_ ==
+                                                             right.GetLogicalType().GetDecimalData().scale_
+                                                       : !left_decimal && !right_decimal;
+  if (left.GetType() == right.GetType() && same_unit) {
     return TemplatedSelectOperationSwitchEqualType<OP>(left, right, sel, count, true_sel, false_sel, false_count);
   }
   return TemplatedSelectOperationSwitchLeft<OP>(left, right, sel, count, true_sel, false_sel, false_count);
