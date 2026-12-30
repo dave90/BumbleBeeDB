@@ -965,13 +965,20 @@ auto ExpressionExecutor::GetInList(const AbstractExpression &expr) -> const InLi
   auto &common = prepared.common_;
   common = children[0]->GetReturnType().GetType();
   prepared.constants_ = true;
+  bool any_ubigint = common.GetTypeId() == LogicalTypeId::UBIGINT;
   for (size_t i = 1; i < children.size(); i++) {
-    common = LogicalType::CommonType(common, children[i]->GetReturnType().GetType());
+    const auto type = children[i]->GetReturnType().GetType();
+    common = LogicalType::CommonType(common, type);
+    any_ubigint |= type.GetTypeId() == LogicalTypeId::UBIGINT;
     prepared.constants_ &= dynamic_cast<const ConstantValueExpression *>(children[i].get()) != nullptr;
   }
   const auto tested = children[0]->GetReturnType().GetType();
   const int tested_scale = tested.GetTypeId() == LogicalTypeId::DECIMAL ? tested.GetDecimalData().scale_ : 0;
   const bool finer = common.GetTypeId() == LogicalTypeId::DECIMAL && common.GetDecimalData().scale_ > tested_scale;
+  if (any_ubigint && common.GetTypeId() == LogicalTypeId::DECIMAL) {
+    // A DECIMAL is an int64: several UBIGINTs become the largest one, and may only be compared with a true DECIMAL.
+    return prepared;  // compared one by one, see `Evaluate`
+  }
   if (finer && prepared.constants_) {
     // Search at the scale of the tested value, which holds all of its values. A constant with more digits after the
     // point equals none of them.
@@ -979,8 +986,8 @@ auto ExpressionExecutor::GetInList(const AbstractExpression &expr) -> const InLi
       const auto type = child->GetReturnType().GetType();
       return type.IsNumeric() || type.GetTypeId() == LogicalTypeId::UNKNOWN;
     });
-    if (!numbers || tested.GetTypeId() == LogicalTypeId::UNKNOWN || tested.GetTypeId() == LogicalTypeId::UBIGINT) {
-      return prepared;  // compared one by one, see `Evaluate`
+    if (!numbers || tested.GetTypeId() == LogicalTypeId::UNKNOWN) {
+      return prepared;
     }
     common = LogicalType::Decimal(LogicalType::MAX_DECIMAL_WIDTH_INT64, tested_scale);
   }
