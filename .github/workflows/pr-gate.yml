@@ -11,6 +11,9 @@ name: PR gate
 #   * the job that does run it (`benchmark`) has neither;
 #   * nothing at all runs for a pull request from a fork.
 #
+# Everything the reviewer follows comes from main too. Of the pull request it sees only the code, as files
+# to read: no CLAUDE.md or .claude/ that Claude Code would follow, no description and no comments.
+#
 # A pull request that is moved to main from another branch has no result until its next push.
 on:
   pull_request:  # TEMPORARY, to test the gate before it is on main
@@ -64,7 +67,7 @@ jobs:
           [ -n "$TOKEN" ] && exit 0
           echo "::error::The secret CLAUDE_CODE_OAUTH_TOKEN is missing. Create it with 'claude setup-token'."
           exit 1
-      - name: Collect the change and the earlier comments
+      - name: Collect the change and the earlier reviews
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/pr_gate.py context
@@ -197,7 +200,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { ref: '${{ env.RULES }}', fetch-depth: 0, persist-credentials: false }
-      - name: Collect the change and the earlier comments
+      - name: Collect the change and the earlier reviews
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/pr_gate.py context

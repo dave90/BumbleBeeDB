@@ -39,8 +39,6 @@ NOT_PROTECTED = ("benchmarks/README.md", "benchmarks/images/")  # published resu
 BASE = "origin/main"
 RESULT_MARK = "<!-- bumblebeedb-pr-gate -->"
 BOT = "github-actions[bot]"
-# Anyone can comment on a public repository. Only these authors' words reach the reviewer.
-TRUSTED = {"OWNER", "MEMBER", "COLLABORATOR"}
 # What access tokens of Claude and GitHub start with. Reviews are public.
 SECRET = re.compile(r"sk-ant-|gh[a-z]_\w{8}|github_pat_")
 MAX_BODY = 60000  # GitHub refuses a comment of more than 65536 characters
@@ -126,22 +124,18 @@ def check_out_code(folder: Path) -> None:
 
 
 def write_context() -> int:
+    """Collect what the reviewer reads: the code, and its own earlier reviews.
+
+    The author cannot talk to the reviewer. The title, the description, the commit messages and the
+    comments of people are left out, because all of them could try to steer it.
+    """
     folder = Path(".review")
     folder.mkdir(exist_ok=True)
-    pull = api(f"pulls/{env('PR')}")
-    (folder / "pull_request.md").write_text(f"# {pull['title']}\n\n{pull['body'] or '(no description)'}\n")
     (folder / "diff.patch").write_text(diff())
-    (folder / "commits.md").write_text(git("log", "--reverse", "--stat", f"{BASE}..{env('HEAD_SHA')}"))
     check_out_code(folder / "code")
-    comments = []
-    for path in (f"issues/{env('PR')}/comments", f"pulls/{env('PR')}/reviews", f"pulls/{env('PR')}/comments"):
-        for item in api_list(path):
-            trusted = item.get("author_association") in TRUSTED or item["user"]["login"] == BOT
-            if trusted and item.get("body") and RESULT_MARK not in item["body"]:
-                place = f", on {item['path']}:{item.get('line') or 'an older version'}" if "path" in item else ""
-                when = item.get("created_at") or item.get("submitted_at")
-                comments.append((when, f"## {item['user']['login']}, {when}{place}\n\n{item['body']}\n"))
-    (folder / "earlier_comments.md").write_text("\n".join(text for _, text in sorted(comments)) or "(none)\n")
+    reviews = [f"## Review of {item['submitted_at']}, commit {item['commit_id'][:10]}\n\n{item['body']}\n"
+               for item in api_list(f"pulls/{env('PR')}/reviews") if item["user"]["login"] == BOT and item["body"]]
+    (folder / "earlier_reviews.md").write_text("\n".join(reviews) or "(none)\n")
     return 0
 
 
