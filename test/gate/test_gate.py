@@ -200,3 +200,17 @@ def test_mean_ratio_leaves_out_failed_tests():
                                     "c": compare_builds.Times([1.0], [9.0])})
     result.failed["head"]["c"] = "error"
     assert result.mean_ratio() == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("mismatches, different", [((1, 1, 1), {"q"}), ((1, 0, 1), set())])
+def test_only_a_result_that_always_differs_is_reported(monkeypatch, mismatches, different):
+    rounds = iter(mismatches)
+
+    def run_round(harness, binary, suite, tests, skip_setup):
+        match = "mismatch" if harness == "head" and next(rounds) else "match"
+        return [{"test": "q", "error_tail": "", "min": "1.0", "match": match}]
+
+    monkeypatch.setattr(compare_builds, "run_round", run_round)
+    suite = compare_builds.Suite("S", "s", "q", "", rounds=3, keep_db=True, sequence=False)
+    builds = {"base": "base", "head": "head"}
+    assert compare_builds.measure(suite, ["q"], builds, builds, loaded=False).different == different

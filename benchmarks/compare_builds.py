@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, field
 from math import exp, log
 from pathlib import Path
@@ -146,11 +147,9 @@ def run_round(harness: Path, binary: Path, suite: Suite, tests: list[str], skip_
 
 def measure(suite: Suite, tests: list[str], harness: dict[str, Path], binary: dict[str, Path], loaded: bool) -> Result:
     result = Result()
-    # Where the base saves its query results. A test whose result changes from one round of the base to
-    # the next has ties without a fixed order: comparing the head with it says nothing.
-    saved = harness["base"] / "results" / "_expected" / suite.config
-    first_output: dict[str, str] = {}
-    unstable = set()
+    # Ties without a fixed order make a query differ in some rounds. A change that alters the result makes
+    # it differ in every one, and only that is worth reporting.
+    mismatches: Counter[str] = Counter()
     for number in range(suite.rounds):
         # Swap who goes first, so that neither build always finds the warmer machine.
         for build in BUILDS if number % 2 == 0 else BUILDS[::-1]:
@@ -162,13 +161,9 @@ def measure(suite: Suite, tests: list[str], harness: dict[str, Path], binary: di
                     continue
                 getattr(result.times.setdefault(name, Times()), build).append(float(row["min"]))
                 if build == "head" and row["match"] == "mismatch":
-                    result.different.add(name)
-            if build == "base" and saved.exists():
-                for file in saved.glob("*.out"):
-                    if first_output.setdefault(file.stem, file.read_text()) != file.read_text():
-                        unstable.add(file.stem)
+                    mismatches[name] += 1
         print(f"  {suite.title}: round {number + 1} of {suite.rounds}", flush=True)
-    result.different -= unstable
+    result.different = {name for name, count in mismatches.items() if count == suite.rounds}
     return result
 
 
@@ -204,7 +199,7 @@ def run_suite(suite: Suite, harness: dict[str, Path], binary: dict[str, Path],
                             f"({percent(again.mean_ratio())} when measured again).")
         for build in BUILDS:
             result.failed[build] |= again.failed[build]
-        result.different |= again.different
+        result.different -= {name for name in again.times if name not in again.different}
 
     for name, error in sorted(result.failed["head"].items()):
         # The message is the engine's own text: keep it from being read as Markdown.
@@ -214,7 +209,7 @@ def run_suite(suite: Suite, harness: dict[str, Path], binary: dict[str, Path],
         else:
             problems.append(f"{suite.title} `{name}` fails: `{text}`")
     if result.different:
-        notes.append("Different results on the two builds (expected where ties have no fixed order, or if this change "
+        notes.append("Different results on the two builds in every round (expected only if this change "
                      "fixes a wrong result): " + ", ".join(f"`{name}`" for name in sorted(result.different)) + ".")
 
     compared = result.compared()
