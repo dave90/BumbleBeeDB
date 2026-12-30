@@ -94,7 +94,7 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ env.RULES }}' }
+        with: { ref: '${{ env.RULES }}', persist-credentials: false }
       - name: Wait for the CI workflow
         env:
           GH_TOKEN: ${{ github.token }}
@@ -201,8 +201,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/pr_gate.py context
+      # The job that wrote this ran the pull request's code: unpack it outside, and take the one file.
       - uses: actions/download-artifact@v4
-        with: { name: benchmarks, path: .review }
+        with: { name: benchmarks, path: '${{ runner.temp }}/benchmarks' }
+      - run: test ! -L "$RUNNER_TEMP/benchmarks/benchmarks.md" && cp "$RUNNER_TEMP/benchmarks/benchmarks.md" .review/
       - name: Review
         id: claude
         uses: anthropics/claude-code-action@v1
@@ -224,15 +226,17 @@ jobs:
       pull-requests: write
     steps:
       - uses: actions/checkout@v4
-        with: { ref: '${{ env.RULES }}' }
+        with: { ref: '${{ env.RULES }}', persist-credentials: false }
+      # Never into the workspace: the job that wrote this ran the pull request's code, and a file in it
+      # could replace the script below.
       - uses: actions/download-artifact@v4
         if: needs.benchmark.outputs.measured == 'true'
         continue-on-error: true  # the comment is worth posting without the table too
-        with: { name: benchmarks }
+        with: { name: benchmarks, path: '${{ runner.temp }}/benchmarks' }
       - name: Post the result
         env:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
-          REPORT: benchmarks.md
+          REPORT: ${{ runner.temp }}/benchmarks/benchmarks.md
           FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: python3 .github/scripts/pr_gate.py result

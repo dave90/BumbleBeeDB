@@ -258,7 +258,7 @@ def post_result() -> int:
 
     good = all(ok for ok, _ in rows)
     report = Path(env("REPORT"))
-    if report.exists():
+    if report.is_file() and not report.is_symlink():
         details += ["### Benchmarks", "", report.read_text()]
     text = "\n".join([RESULT_MARK, f"## {'✅ Ready to merge' if good else '❌ Not ready to merge'}", "",
                       "| | Check | Result |", "|---|---|---|", *(line for _, line in rows), "", *details])[:MAX_BODY]
