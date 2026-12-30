@@ -10,7 +10,7 @@
 # ===----------------------------------------------------------------------===
 """Run the benchmarks on two builds of BumbleBeeDB and tell whether the second one is slower.
 
-CI runs this on every pull request (the ``benchmark`` job of .github/workflows/ci.yml), with the
+CI runs this on every pull request (.github/workflows/pr-gate.yml), with the
 build of the target branch as ``--base`` and the build of the pull request as ``--head``.
 
 The builds take turns on the same machine, and the time of a test is its best over all rounds. A
