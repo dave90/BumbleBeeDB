@@ -174,7 +174,7 @@ jobs:
       - name: TEMPORARY, a deliberate slowdown must be found
         if: ${{ !cancelled() && steps.compare.outputs.measured }}
         run: |
-          printf '#!/bin/bash\nsleep 0.02\nexec "%s" "$@"\n' "$RUNNER_TEMP/bin/base" > "$RUNNER_TEMP/bin/slow"
+          printf '#!/bin/bash\nsleep 0.003\nexec "%s" "$@"\n' "$RUNNER_TEMP/bin/base" > "$RUNNER_TEMP/bin/slow"
           chmod +x "$RUNNER_TEMP/bin/slow"
           ! python3 rules/benchmarks/compare_builds.py --base "$RUNNER_TEMP/bin/base" --head "$RUNNER_TEMP/bin/slow" --suites dml
       - uses: actions/upload-artifact@v4
