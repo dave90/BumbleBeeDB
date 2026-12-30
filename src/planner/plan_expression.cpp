@@ -104,7 +104,7 @@ auto Planner::PlanColumnRef(const BoundColumnRef &expr, const std::vector<Abstra
 
 auto Planner::PlanConstant(const BoundConstant &expr, const std::vector<AbstractPlanNodeRef> &children)
     -> AbstractExpressionRef {
-  return std::make_shared<ConstantValueExpression>(expr.val_);
+  return std::make_shared<ConstantValueExpression>(expr.val_, expr.digits_);
 }
 
 void Planner::AddAggCallToContext(BoundExpression &expr) {

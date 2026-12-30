@@ -40,6 +40,7 @@
 #include "binder/table_ref/bound_join_ref.h"
 #include "catalog/schema.h"
 #include "common/exception.h"
+#include "common/util/string_util.h"
 #include "execution/expressions/abstract_expression.h"
 #include "execution/expressions/column_value_expression.h"
 #include "execution/expressions/constant_value_expression.h"
@@ -365,6 +366,15 @@ static auto StripAlias(const BoundExpression &item) -> const BoundExpression & {
   return item.type_ == ExpressionType::ALIAS ? *dynamic_cast<const BoundAlias &>(item).child_ : item;
 }
 
+/** @return The digits of the number `text` spells, without sign, point, exponent and the zeros at both ends. */
+static auto SignificantDigits(const std::string &text) -> std::string {
+  auto digits = text.substr(0, text.find_first_of("eE"));
+  std::erase_if(digits, [](char c) { return !StringUtil::CharacterIsDigit(c); });
+  digits.erase(0, digits.find_first_not_of('0'));
+  digits.erase(digits.find_last_not_of('0') + 1);
+  return digits;
+}
+
 auto Planner::SameExpression(const BoundExpression &a, const BoundExpression &b) -> bool {
   if (a.type_ != b.type_) {
     return false;
@@ -372,12 +382,17 @@ auto Planner::SameExpression(const BoundExpression &a, const BoundExpression &b)
   // What the node itself says; the children are compared below.
   switch (a.type_) {
     case ExpressionType::CONSTANT: {
-      const auto &left = dynamic_cast<const BoundConstant &>(a).val_;
-      const auto &right = dynamic_cast<const BoundConstant &>(b).val_;
+      const auto &left_constant = dynamic_cast<const BoundConstant &>(a);
+      const auto &right_constant = dynamic_cast<const BoundConstant &>(b);
+      const auto &left = left_constant.val_;
+      const auto &right = right_constant.val_;
       if (left.GetType() != right.GetType() || left.IsNull() != right.IsNull()) {
         return false;
       }
-      return left.IsNull() || left == right;
+      // Two literals may be the same DOUBLE and still not equal the same DECIMALs. Of one DOUBLE, they are of one
+      // magnitude, so that the digits alone tell them apart.
+      return left.IsNull() ||
+             (left == right && SignificantDigits(left_constant.digits_) == SignificantDigits(right_constant.digits_));
     }
     case ExpressionType::COLUMN_REF:
       return dynamic_cast<const BoundColumnRef &>(a).col_name_ == dynamic_cast<const BoundColumnRef &>(b).col_name_;

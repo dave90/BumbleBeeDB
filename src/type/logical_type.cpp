@@ -13,7 +13,9 @@
 #include "type/logical_type.h"
 
 #include <algorithm>
+#include <memory>
 #include <utility>
+#include <vector>
 
 #include "common/exception.h"
 #include "common/macros.h"
@@ -266,9 +268,32 @@ auto LogicalType::NameOf(LogicalTypeId type) -> std::string {
 // Construction
 // ---------------------------------------------------------------------------
 
+/**
+ * @brief The data of a DECIMAL type, in a pointer that owns nothing and therefore counts no references.
+ *
+ * Every vector copies its type, and the types of a table's columns and of a query's constants are the same objects for
+ * all threads. Counting the copies made the threads of a scan wait for each other's cache line.
+ */
+static auto DecimalData(int width, int scale) -> std::shared_ptr<LogicalTypeExtraData> {
+  constexpr int SIZE = LogicalType::MAX_DECIMAL_WIDTH_INT64 + 1;
+  // Never freed: other static objects may still hold a type when the process ends.
+  static auto *const all = [] {
+    auto *types = new std::vector<DecimalTypeData>();
+    types->reserve(SIZE * SIZE);
+    for (int i = 0; i < SIZE * SIZE; i++) {
+      types->emplace_back(i / SIZE, i % SIZE);
+    }
+    return types;
+  }();
+  if (width < 0 || width >= SIZE || scale < 0 || scale >= SIZE) {
+    return std::make_shared<DecimalTypeData>(width, scale);
+  }
+  return {std::shared_ptr<void>(), &(*all)[width * SIZE + scale]};
+}
+
 LogicalType::LogicalType(LogicalTypeId type) : ctype_(PhysicalTypeOf(type)), type_(type) {
   if (type == LogicalTypeId::DECIMAL) {
-    data_ = std::make_shared<DecimalTypeData>(MAX_DECIMAL_WIDTH_INT64, 0);
+    data_ = DecimalData(MAX_DECIMAL_WIDTH_INT64, 0);
   }
 }
 
@@ -286,7 +311,7 @@ auto LogicalType::Decimal(int width, int scale) -> LogicalType {
     throw NotImplementedException(
         fmt::format("DECIMAL precision {} exceeds the maximum of {}", width, MAX_DECIMAL_WIDTH_INT64));
   }
-  type.data_ = std::make_shared<DecimalTypeData>(width, scale);
+  type.data_ = DecimalData(width, scale);
   return type;
 }
 

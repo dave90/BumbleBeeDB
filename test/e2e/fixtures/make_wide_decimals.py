@@ -1,4 +1,4 @@
-"""Writes the wide_decimal*.parquet fixtures (pyarrow 27): python3 make_wide_decimals.py <folder>.
+"""Writes the wide_decimal*.parquet and decimal_limits.parquet fixtures (pyarrow 27): python3 make_wide_decimals.py <folder>.
 
 pyarrow always gives a DECIMAL the fewest bytes its precision needs. So the columns are written with a
 precision of 36 to 38, which takes 16 bytes, and the footer is changed afterwards to declare a small one.
@@ -79,6 +79,10 @@ def main(folder):
         [("v_plain", large), ("v_dict", large)],
         lambda footer: declare(footer, 38, 2),
     )
+
+    # -327.68 is the smallest number that the 2 bytes of a DECIMAL(4,2) hold, and beyond its precision.
+    limits = numbers(38, lambda k: [-32768, -32767, 32767][k], 3)
+    write(f"{folder}/decimal_limits.parquet", [("v", limits)], lambda footer: declare(footer, 38, 1))
 
     # A damaged footer: the declared length of a value is 0, or 63.
     for length in (0, 63):

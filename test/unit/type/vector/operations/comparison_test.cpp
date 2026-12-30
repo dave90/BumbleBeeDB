@@ -371,6 +371,19 @@ TEST_F(ComparisonNullTest, EqualsOverDictionaryInput) {
   EXPECT_EQ(true_sel.GetIndex(0), 0U);
 }
 
+// A DECIMAL of more than 9 digits is backed by a BIGINT, but does not compare raw with one.
+TEST_F(VectorOperationsComparisonTest, BigintVsDecimalComparison) {
+  std::vector<int64_t> values = {5, 4000000000, 500, -7};
+  std::vector<int64_t> decimal_values = {500, 400000000000, 500, -700};
+  Vector v1 = GenerateVector(PhysicalType::BIGINT, values);
+  Vector v2 = GenerateRawVector(LogicalType::Decimal(LogicalType::MAX_DECIMAL_WIDTH_INT64, 2), decimal_values);
+  SelectionVector sel(STANDARD_VECTOR_SIZE);
+  ASSERT_EQ(VectorOperations::Equals(v1, v2, nullptr, values.size(), &sel), 3);
+  EXPECT_EQ(sel[2], 3);
+  EXPECT_EQ(VectorOperations::Equals(v2, v1, nullptr, values.size(), nullptr), 3);
+  EXPECT_EQ(VectorOperations::GreaterThan(v1, v2, nullptr, values.size(), nullptr), 1);
+}
+
 // The DECIMAL path casts one side before comparing. A NULL must survive that cast.
 TEST_F(ComparisonNullTest, DecimalComparisonHonorsNull) {
   LogicalType dec_type = LogicalType::Decimal(10, 2);
@@ -387,6 +400,33 @@ TEST_F(ComparisonNullTest, DecimalComparisonHonorsNull) {
   // > 2.00 matches row 3 only. Row 2 is NULL and must be excluded.
   EXPECT_EQ(true_count, 1U);
   EXPECT_EQ(true_sel.GetIndex(0), 3U);
+}
+
+// Of one scale, two DECIMALs are compared as they are, whatever their widths.
+TEST_F(ComparisonNullTest, DecimalVsDecimalDifferentWidths) {
+  const auto narrow_type = LogicalType::Decimal(15, 2);
+  const auto wide_type = LogicalType::Decimal(18, 2);
+  Vector narrow(narrow_type, 5);
+  Vector wide(wide_type, 5);
+  const std::vector<int64_t> narrow_values = {100, 200, 300, 400, 500};
+  const std::vector<int64_t> wide_values = {100, 250, 300, 400, 400};
+  for (idx_t i = 0; i < 5; i++) {
+    narrow.SetValue(i, Value(narrow_values[i]));
+    wide.SetValue(i, Value(wide_values[i]));
+  }
+  narrow.SetValue(3, Value::Null(narrow_type));
+
+  SelectionVector true_sel(STANDARD_VECTOR_SIZE);
+  ASSERT_EQ(VectorOperations::Equals(narrow, wide, nullptr, 5, &true_sel), 2U);
+  EXPECT_EQ(true_sel.GetIndex(0), 0U);
+  EXPECT_EQ(true_sel.GetIndex(1), 2U);
+
+  SelectionVector rows(STANDARD_VECTOR_SIZE);
+  rows.SetIndex(0, 1);
+  rows.SetIndex(1, 3);
+  rows.SetIndex(2, 4);
+  ASSERT_EQ(VectorOperations::GreaterThan(narrow, wide, &rows, 3, &true_sel), 1U);
+  EXPECT_EQ(true_sel.GetIndex(0), 4U);
 }
 
 // Two DECIMALs of DIFFERENT scales share a physical type (both BIGINT) but their raw

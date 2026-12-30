@@ -1,0 +1,106 @@
+# A DECIMAL of more than 9 digits is stored as an integer of 8 bytes. Compared with a BIGINT, or with a DECIMAL
+# of another scale, the two integers must not be compared as they are.
+
+statement ok
+CREATE TABLE t (id INT, d DECIMAL(18,2), e DECIMAL(18,3), n BIGINT);
+
+statement ok
+INSERT INTO t VALUES
+  (1, CAST(5 AS DECIMAL(18,2)), CAST(5 AS DECIMAL(18,3)), CAST(5 AS BIGINT)),
+  (2, CAST(4000000000 AS DECIMAL(18,2)), CAST(5.001 AS DECIMAL(18,3)), 4000000000),
+  (3, CAST('9000000000000000' AS DECIMAL(18,2)), CAST(-5 AS DECIMAL(18,3)), 9000000000000000000),
+  (4, CAST(0 AS DECIMAL(18,2)), NULL, NULL);
+
+query rowsort
+SELECT id FROM t WHERE d = n;
+----
+1
+2
+
+query rowsort
+SELECT id FROM t WHERE d = 4000000000;
+----
+2
+
+query rowsort
+SELECT id FROM t WHERE d > 3000000000;
+----
+2
+3
+
+query rowsort
+SELECT id FROM t WHERE d IN (4000000000, 9000000000000000);
+----
+2
+3
+
+query rowsort
+SELECT id FROM t WHERE d NOT IN (4000000000, 5);
+----
+3
+4
+
+# Numbers with more digits than a DECIMAL has: larger than all of them, or smaller.
+query rowsort
+SELECT id FROM t WHERE d < 9000000000000000000;
+----
+1
+2
+3
+4
+
+query rowsort
+SELECT id FROM t WHERE d > -9000000000000000000 AND d < n;
+----
+3
+
+query
+SELECT COUNT(*) FROM t WHERE d IN (9000000000000000000, 100000000000000000);
+----
+0
+
+# 9000000000000000.00 has too many digits for the scale of the other side.
+query rowsort
+SELECT id FROM t WHERE d > e;
+----
+2
+3
+
+query rowsort
+SELECT id FROM t WHERE d = e;
+----
+1
+
+# A literal keeps all its digits on the way into a DECIMAL; the nearest DOUBLE is 1332508146911422.
+query
+SELECT CAST(1332508146911421.91 AS DECIMAL(18,2)), CAST(-9007199254740993.01 AS DECIMAL(18,2));
+----
+1332508146911421.91 -9007199254740993.01
+
+# As the keys of a join: 9000000000000000000 does not fit a DECIMAL(18,2), and equals none.
+query rowsort
+SELECT id FROM t WHERE d IN (SELECT n FROM t);
+----
+1
+2
+
+query rowsort
+SELECT id FROM t WHERE d NOT IN (SELECT n FROM t WHERE n IS NOT NULL);
+----
+3
+4
+
+query rowsort
+SELECT id FROM t WHERE n NOT IN (SELECT d FROM t);
+----
+3
+
+query
+SELECT id FROM t WHERE d NOT IN (SELECT n FROM t);
+----
+
+query rowsort
+SELECT a.id, b.id FROM t a JOIN t b ON a.d = b.n;
+----
+1 1
+2 2

@@ -13,6 +13,7 @@
 #pragma once
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "execution/expressions/abstract_expression.h"
@@ -29,9 +30,10 @@ class ConstantValueExpression : public AbstractExpression {
    * @brief Wrap a value as an expression.
    *
    * @param val The value.
+   * @param digits The number as the query has it, if `val` is only the nearest DOUBLE.
    */
-  explicit ConstantValueExpression(const Value &val)
-      : AbstractExpression({}, Column::Make("<val>", val.GetType())), val_(val) {}
+  explicit ConstantValueExpression(const Value &val, std::string digits = "")
+      : AbstractExpression({}, Column::Make("<val>", val.GetType())), val_(val), digits_(std::move(digits)) {}
 
   auto ToString() const -> std::string override { return val_.ToString(); }
 
@@ -39,6 +41,9 @@ class ConstantValueExpression : public AbstractExpression {
 
   /** The literal. */
   Value val_;
+
+  /** See the constructor. The planner compares a DECIMAL with these digits; execution only reads `val_`. */
+  std::string digits_;
 };
 
 }  // namespace bumblebee

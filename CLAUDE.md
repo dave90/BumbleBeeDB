@@ -266,6 +266,8 @@ Current limitations to keep in mind (several are pinned by tests in `test/e2e/sl
 - `ORDER BY` takes any column of the FROM clause, expression or aggregate; a key the SELECT list does
   not hold is sorted as a hidden projection column and dropped afterwards. With `SELECT DISTINCT` every
   key must come from the SELECT list. `ORDER BY 1` sorts by the constant, not by the first column.
+- A literal with a point is a DOUBLE, but keeps its digits (`BoundConstant::digits_`): compared with a DECIMAL or cast to
+  one, it is exact up to 18 digits. Arithmetic on it stays DOUBLE.
 - `COUNT/SUM/AVG(DISTINCT x)` take one argument; SUM/AVG(DISTINCT) refuse a DECIMAL of more than 15 digits
   (they add up DOUBLEs). The distinct values are held in memory and reserved against the query budget:
   there is no out-of-core aggregate, so exceeding it is an error (`--max-memory` raises it, default 256 MB).

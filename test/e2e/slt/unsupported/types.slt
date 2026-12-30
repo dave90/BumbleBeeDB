@@ -63,3 +63,19 @@ query
 SELECT CAST(a AS BIGINT) FROM t7;
 ----
 1
+
+# A DATE is no number, although it is stored as one.
+statement ok
+CREATE TABLE t8(d DECIMAL(4,2), a DATE);
+
+statement ok
+INSERT INTO t8 VALUES (CAST(1 AS DECIMAL(4,2)), '1970-01-02');
+
+statement error
+SELECT d FROM t8 WHERE d = a;
+
+statement error
+SELECT d FROM t8 WHERE d IN (a);
+
+statement error
+SELECT d FROM t8 WHERE d < DATE '1970-01-03';

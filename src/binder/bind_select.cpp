@@ -506,7 +506,7 @@ auto Binder::BindConstant(duckdb_libpgquery::PGAConst *node) -> std::unique_ptr<
           // Wider than int64: fall through to DOUBLE.
         }
       }
-      return std::make_unique<BoundConstant>(Value{std::stod(text)});
+      return std::make_unique<BoundConstant>(Value{std::stod(text)}, text);
     }
     case duckdb_libpgquery::T_PGString: {
       return std::make_unique<BoundConstant>(Value{std::string(val.val.str)});
@@ -1149,6 +1149,11 @@ auto Binder::BindTypeCast(duckdb_libpgquery::PGTypeCast *root) -> std::unique_pt
       values.push_back(value.CastAs(target.GetChildType()));
     }
     return std::make_unique<BoundConstant>(Value::List(target, std::move(values)));
+  }
+  if (const auto *constant = dynamic_cast<const BoundConstant *>(child.get());
+      constant != nullptr && !constant->digits_.empty() && target.GetTypeId() == LogicalTypeId::DECIMAL) {
+    // From the digits, because the DOUBLE holds only the first 15 of them.
+    child = std::make_unique<BoundConstant>(Value{constant->digits_});
   }
   return std::make_unique<BoundTypeCast>(std::move(child), std::move(target));
 }

@@ -138,6 +138,7 @@ static auto FractionDigits(const std::string &text) -> int64_t {
  * @return A constant, or nullptr if the string is no number.
  */
 static auto NumberFromString(const ConstantValueExpression &text, const LogicalType &type) -> AbstractExpressionRef {
+  const auto digits = FractionDigits(text.val_.GetString());
   std::vector<LogicalType> exact;
   int64_t scale = 0;
   switch (type.GetTypeId()) {
@@ -159,14 +160,44 @@ static auto NumberFromString(const ConstantValueExpression &text, const LogicalT
       exact = {type, LogicalType(LogicalTypeId::BIGINT)};
       break;
   }
-  if (FractionDigits(text.val_.GetString()) <= scale) {
+  if (digits <= scale) {
     for (const auto &candidate : exact) {
       if (auto number = FoldCast(text, candidate); number != nullptr) {
         return number;
       }
     }
   }
+  if (type.GetTypeId() == LogicalTypeId::DECIMAL && digits <= LogicalType::MAX_DECIMAL_WIDTH_INT64) {
+    // Exact as well: the executor compares DECIMALs of all scales by value.
+    const LogicalType own =
+        LogicalType::Decimal(LogicalType::MAX_DECIMAL_WIDTH_INT64, static_cast<int>(std::max<int64_t>(digits, 0)));
+    if (auto number = FoldCast(text, own); number != nullptr) {
+      return number;
+    }
+  }
   return FoldCast(text, LogicalType(LogicalTypeId::DOUBLE));
+}
+
+/** @brief If the other operands are DECIMALs, make the literals with a point exact too: they are DOUBLEs so far. */
+static void CompareLiteralsAsDecimals(std::vector<AbstractExpressionRef> &operands) {
+  const auto digits_of = [](const AbstractExpressionRef &operand) {
+    const auto *constant = dynamic_cast<const ConstantValueExpression *>(operand.get());
+    return constant == nullptr ? std::string() : constant->digits_;
+  };
+  LogicalType rest(LogicalTypeId::UNKNOWN);
+  for (const auto &operand : operands) {
+    if (const auto type = operand->GetReturnType().GetType(); type.IsNumeric() && digits_of(operand).empty()) {
+      rest = LogicalType::CommonType(rest, type);
+    }
+  }
+  if (rest.GetTypeId() != LogicalTypeId::DECIMAL) {
+    return;
+  }
+  for (auto &operand : operands) {
+    if (const auto digits = digits_of(operand); !digits.empty()) {
+      operand = NumberFromString(ConstantValueExpression(Value{digits}), rest);
+    }
+  }
 }
 
 /** @return The type in which strings that are only known at run time are compared with a number of the type `type`. */
@@ -222,6 +253,7 @@ static void CastStringsToNumbers(std::vector<AbstractExpressionRef> &operands, c
 }
 
 void Planner::CastComparedStrings(std::vector<AbstractExpressionRef> &operands) {
+  CompareLiteralsAsDecimals(operands);
   const auto has = [&](LogicalTypeId id) {
     return std::any_of(operands.begin(), operands.end(), [id](const auto &operand) { return HasType(operand, id); });
   };

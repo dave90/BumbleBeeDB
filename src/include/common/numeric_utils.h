@@ -134,17 +134,19 @@ struct DecimalToString {
   template <class SIGNED, class UNSIGNED>
   static void FormatDecimal(SIGNED value, uint8_t scale, char *dst, idx_t len) {
     char *end = dst + len;
+    auto magnitude = static_cast<UNSIGNED>(value);
     if (value < 0) {
-      value = -value;
+      // In the unsigned type, because the smallest SIGNED has no positive counterpart.
+      magnitude = static_cast<UNSIGNED>(0 - magnitude);
       *dst = '-';
     }
     if (scale == 0) {
-      NumericHelper::FormatUnsigned<UNSIGNED>(value, end);
+      NumericHelper::FormatUnsigned<UNSIGNED>(magnitude, end);
       return;
     }
     // Write the digits after the point, then the point, then the digits before it.
-    UNSIGNED minor = value % static_cast<UNSIGNED>(NumericHelper::POWERS_OF_TEN[scale]);
-    UNSIGNED major = value / static_cast<UNSIGNED>(NumericHelper::POWERS_OF_TEN[scale]);
+    UNSIGNED minor = magnitude % static_cast<UNSIGNED>(NumericHelper::POWERS_OF_TEN[scale]);
+    UNSIGNED major = magnitude / static_cast<UNSIGNED>(NumericHelper::POWERS_OF_TEN[scale]);
     dst = NumericHelper::FormatUnsigned<UNSIGNED>(minor, end);
     // Pad the fractional part with zeros, then add the point.
     while (dst > (end - scale)) {

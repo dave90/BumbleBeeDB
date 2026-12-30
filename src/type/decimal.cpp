@@ -122,10 +122,10 @@ auto Decimal::TryParse(const char *buf, idx_t len, int width, int scale, int64_t
     if (i >= digit_count && value == 0) {
       break;  // zero, however large the exponent
     }
-    value = value * 10 + (i < digit_count ? digit(i) : 0);
-    if (value >= limit) {
+    if (value >= limit / 10) {  // before the multiplication, which could overflow
       return fail("the value is out of range");
     }
+    value = value * 10 + (i < digit_count ? digit(i) : 0);
   }
   if (keep >= 0 && keep < digit_count && digit(keep) >= 5 && ++value >= limit) {
     return fail("the value is out of range");

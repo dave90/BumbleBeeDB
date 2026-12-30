@@ -16,6 +16,7 @@
 #include <cctype>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include "common/exception.h"
+#include "common/numeric_utils.h"
 #include "execution/expressions/arithmetic_expression.h"
 #include "execution/expressions/case_expression.h"
 #include "execution/expressions/cast_expression.h"
@@ -39,6 +41,7 @@
 #include "execution/expressions/string_expression.h"
 #include "execution/expressions/to_timestamp_expression.h"
 #include "type/value.h"
+#include "type/vector/operations/unary_execution.h"
 #include "type/vector/operations/vector_operations.h"
 
 namespace bumblebee {
@@ -58,6 +61,65 @@ static auto CastIfNeeded(Vector v, const LogicalType &target, idx_t count) -> Ve
   Vector out(target);
   VectorOperations::Cast(v, out, count);
   return out;
+}
+
+/** @brief Bring the backing integers of `v`, `source_scale` digits after the point, to the DECIMAL type `target`. */
+template <class T>
+static auto RescaleForComparison(Vector &v, int source_scale, const LogicalType &target, idx_t count) -> Vector {
+  const int64_t factor = NumericHelper::POWERS_OF_TEN[target.GetDecimalData().scale_ - source_scale];
+  const int64_t bound = std::numeric_limits<int64_t>::max() / factor;
+  const bool constant = v.GetVectorType() == VectorType::CONSTANT_VECTOR;
+  Vector out = constant ? Vector(target, 1) : Vector(target);
+  UnaryExecution::Execute<T, int64_t>(v, out, constant ? 1 : count, [factor, bound](T value) {
+    if (std::cmp_greater(value, bound)) {
+      return std::numeric_limits<int64_t>::max();
+    }
+    if (std::cmp_less(value, -bound)) {
+      return std::numeric_limits<int64_t>::min();
+    }
+    return static_cast<int64_t>(value) * factor;
+  });
+  return out;
+}
+
+/**
+ * @brief Bring one side of a comparison to the common type of both.
+ *
+ * A DECIMAL is a scaled integer: the same bytes are another number at another scale, or as an integer, so its
+ * physical type does not say whether a cast is needed. A number too large for the common scale becomes the
+ * largest integer (or the smallest). It then compares as it should, because the other side is a DECIMAL that
+ * keeps its scale, and those have at most 18 digits.
+ */
+static auto CastForComparison(Vector v, const LogicalType &target, idx_t count) -> Vector {
+  const auto source = v.GetLogicalType();
+  const bool from_decimal = source.GetTypeId() == LogicalTypeId::DECIMAL;
+  const int source_scale = from_decimal ? source.GetDecimalData().scale_ : 0;
+  if (target.GetTypeId() != LogicalTypeId::DECIMAL || !source.IsNumeric() ||
+      (from_decimal && source_scale == target.GetDecimalData().scale_ &&
+       source.GetPhysicalType() == target.GetPhysicalType())) {
+    return CastIfNeeded(std::move(v), target, count);
+  }
+  // The common type of a DECIMAL and another number is a DECIMAL only for integers, and always the widest one.
+  switch (source.GetPhysicalType()) {
+    case PhysicalType::TINYINT:
+      return RescaleForComparison<int8_t>(v, source_scale, target, count);
+    case PhysicalType::SMALLINT:
+      return RescaleForComparison<int16_t>(v, source_scale, target, count);
+    case PhysicalType::INTEGER:
+      return RescaleForComparison<int32_t>(v, source_scale, target, count);
+    case PhysicalType::BIGINT:
+      return RescaleForComparison<int64_t>(v, source_scale, target, count);
+    case PhysicalType::UTINYINT:
+      return RescaleForComparison<uint8_t>(v, source_scale, target, count);
+    case PhysicalType::USMALLINT:
+      return RescaleForComparison<uint16_t>(v, source_scale, target, count);
+    case PhysicalType::UINTEGER:
+      return RescaleForComparison<uint32_t>(v, source_scale, target, count);
+    case PhysicalType::UBIGINT:
+      return RescaleForComparison<uint64_t>(v, source_scale, target, count);
+    default:
+      return CastIfNeeded(std::move(v), target, count);
+  }
 }
 
 /** @brief Run the comparison `t` over `left`/`right`, filling `true_sel` with matching rows.
@@ -454,7 +516,7 @@ static auto ProbeSortedIn(bool negated, VectorData &tv, const uint8_t *bytes, id
 }
 
 /**
- * @brief Evaluate `tested [NOT] IN (list...)` -> BOOLEAN, all operands already at a common type.
+ * @brief Evaluate `tested [NOT] IN (list...)` -> BOOLEAN. Each item and `tested` are brought to their common type.
  *
  * SQL three-valued semantics: a match wins outright (IN is true, NOT IN false); a non-match that
  * involved a NULL (the tested value or any list element) is NULL for BOTH polarities.
@@ -471,7 +533,12 @@ static auto RunIn(bool negated, Vector &tested, std::vector<Vector> &list, idx_t
 
   SelectionVector true_sel(count == 0 ? 1 : count);
   for (auto &item : list) {
-    const idx_t true_count = VectorOperations::Equals(tested, item, nullptr, count, &true_sel);
+    const auto common = LogicalType::CommonType(tested.GetLogicalType(), item.GetLogicalType());
+    Vector left = CastForComparison(Vector(tested), common, count);
+    Vector right = CastForComparison(Vector(item), common, count);
+    const idx_t true_count = common.GetTypeId() == LogicalTypeId::UNKNOWN
+                                 ? 0  // two untyped NULLs
+                                 : VectorOperations::Equals(left, right, nullptr, count, &true_sel);
     for (idx_t j = 0; j < true_count; j++) {
       matched[true_sel.GetIndex(j)] = 1;
     }
@@ -523,7 +590,10 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     Vector child = Evaluate(*cast->children_[0], input, count);
     const auto target = cast->GetReturnType().GetType();
     if (!cast->strict_) {
-      const auto &source = child.GetLogicalType();
+      const auto source = child.GetLogicalType();
+      if (cast->for_comparison_ && source.IsNumeric() && target.GetTypeId() == LogicalTypeId::DECIMAL) {
+        return CastForComparison(std::move(child), target, count);
+      }
       if (source != target &&
           (source.GetTypeId() == LogicalTypeId::DECIMAL || target.GetTypeId() == LogicalTypeId::DECIMAL)) {
         // Two types of the same width still differ in scale: 1.00 is stored as 100.
@@ -569,8 +639,8 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     Vector left0 = Evaluate(*cmp->children_[0], input, count);
     Vector right0 = Evaluate(*cmp->children_[1], input, count);
     const LogicalType common = LogicalType::CommonType(left0.GetLogicalType(), right0.GetLogicalType());
-    Vector left = CastIfNeeded(std::move(left0), common, count);
-    Vector right = CastIfNeeded(std::move(right0), common, count);
+    Vector left = CastForComparison(std::move(left0), common, count);
+    Vector right = CastForComparison(std::move(right0), common, count);
     if (common.GetTypeId() == LogicalTypeId::UNKNOWN) {
       return Vector(Value::Null(LogicalType(LogicalTypeId::BOOLEAN)));  // two untyped NULLs
     }
@@ -603,7 +673,12 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     if (common.GetTypeId() == LogicalTypeId::UNKNOWN) {
       return Vector(Value::Null(LogicalType(LogicalTypeId::BOOLEAN)));  // nothing but untyped NULLs
     }
-    Vector tested = CastIfNeeded(Evaluate(*in->children_[0], input, count), common, count);
+    // Not to a scale that a third operand asks for: two different DECIMALs may both be too large for it.
+    const bool pairwise = !prepared.searchable_ && common.GetTypeId() == LogicalTypeId::DECIMAL;
+    const auto cast_unless_pairwise = [&](Vector v) {
+      return pairwise ? std::move(v) : CastForComparison(std::move(v), common, count);
+    };
+    Vector tested = cast_unless_pairwise(Evaluate(*in->children_[0], input, count));
     // A list of constants is prepared once and then searched: the general kernel below costs one
     // full-chunk Equals PER list element, on every chunk.
     if (prepared.searchable_) {
@@ -636,7 +711,7 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     std::vector<Vector> items;
     items.reserve(in->children_.size() - 1);
     for (size_t i = 1; i < in->children_.size(); i++) {
-      items.push_back(CastIfNeeded(Evaluate(*in->children_[i], input, count), common, count));
+      items.push_back(cast_unless_pairwise(Evaluate(*in->children_[i], input, count)));
     }
     return RunIn(in->negated_, tested, items, count);
   }
@@ -890,9 +965,31 @@ auto ExpressionExecutor::GetInList(const AbstractExpression &expr) -> const InLi
   auto &common = prepared.common_;
   common = children[0]->GetReturnType().GetType();
   prepared.constants_ = true;
+  bool any_ubigint = common.GetTypeId() == LogicalTypeId::UBIGINT;
   for (size_t i = 1; i < children.size(); i++) {
-    common = LogicalType::CommonType(common, children[i]->GetReturnType().GetType());
+    const auto type = children[i]->GetReturnType().GetType();
+    common = LogicalType::CommonType(common, type);
+    any_ubigint |= type.GetTypeId() == LogicalTypeId::UBIGINT;
     prepared.constants_ &= dynamic_cast<const ConstantValueExpression *>(children[i].get()) != nullptr;
+  }
+  const auto tested = children[0]->GetReturnType().GetType();
+  const int tested_scale = tested.GetTypeId() == LogicalTypeId::DECIMAL ? tested.GetDecimalData().scale_ : 0;
+  const bool finer = common.GetTypeId() == LogicalTypeId::DECIMAL && common.GetDecimalData().scale_ > tested_scale;
+  if (any_ubigint && common.GetTypeId() == LogicalTypeId::DECIMAL) {
+    // A DECIMAL is an int64: several UBIGINTs become the largest one, and may only be compared with a true DECIMAL.
+    return prepared;  // compared one by one, see `Evaluate`
+  }
+  if (finer && prepared.constants_) {
+    // Search at the scale of the tested value, which holds all of its values. A constant with more digits after the
+    // point equals none of them.
+    const bool numbers = std::all_of(children.begin(), children.end(), [](const auto &child) {
+      const auto type = child->GetReturnType().GetType();
+      return type.IsNumeric() || type.GetTypeId() == LogicalTypeId::UNKNOWN;
+    });
+    if (!numbers || tested.GetTypeId() == LogicalTypeId::UNKNOWN) {
+      return prepared;
+    }
+    common = LogicalType::Decimal(LogicalType::MAX_DECIMAL_WIDTH_INT64, tested_scale);
   }
   const auto ptype = common.GetPhysicalType();
   const bool strings = ptype == PhysicalType::STRING;
@@ -913,7 +1010,21 @@ auto ExpressionExecutor::GetInList(const AbstractExpression &expr) -> const InLi
     // Cast through a one-row vector so the element lands in exactly the representation the general
     // kernel's Equals would have compared against.
     Vector one(value);
-    Vector at_common = CastIfNeeded(std::move(one), common, 1);
+    const auto type = value.GetType();
+    const int scale = type.GetTypeId() == LogicalTypeId::DECIMAL ? type.GetDecimalData().scale_ : 0;
+    if (finer && scale > tested_scale) {
+      Vector digits = CastForComparison(std::move(one), LogicalType::Decimal(common.GetDecimalData().width_, scale), 1);
+      digits.Normalify(1);
+      const auto number = FlatVector::GetData<int64_t>(digits)[0];
+      const auto factor = NumericHelper::POWERS_OF_TEN[scale - tested_scale];
+      if (number % factor == 0) {
+        const int64_t shortened = number / factor;
+        std::memcpy(prepared.sorted_.data() + n * width, &shortened, width);
+        n++;
+      }
+      continue;
+    }
+    Vector at_common = CastForComparison(std::move(one), common, 1);
     at_common.Normalify(1);
     if (strings) {
       const auto &str = FlatVector::GetData<string_t>(at_common)[0];
@@ -999,8 +1110,8 @@ auto ExpressionExecutor::SelectConjuncts(const std::vector<const ComparisonExpre
     if (common.GetTypeId() == LogicalTypeId::UNKNOWN) {
       return 0;  // two untyped NULLs: never true
     }
-    Vector left = CastIfNeeded(std::move(left0), common, count);
-    Vector right = CastIfNeeded(std::move(right0), common, count);
+    Vector left = CastForComparison(std::move(left0), common, count);
+    Vector right = CastForComparison(std::move(right0), common, count);
     n = RunCompare(cmp->comp_type_, left, right, cur, n, next);
     cur = next;
     next = (next == &sel) ? &scratch : &sel;
@@ -1121,13 +1232,13 @@ auto ExpressionExecutor::SelectNarrowed(const AbstractExpression &expr, DataChun
     if (prepared.constants_ && common.GetPhysicalType() == PhysicalType::STRING &&
         in->children_.size() - 1 <= MAX_COMPARED_STRINGS) {
       // Without a NOT, a row is selected iff it equals an item: a NULL makes no difference.
-      Vector tested = CastIfNeeded(Evaluate(*in->children_[0], input, count), common, count);
+      Vector tested = CastForComparison(Evaluate(*in->children_[0], input, count), common, count);
       BorrowedSelection rest(*this, count);
       BorrowedSelection matched(*this, count);
       CopyRows(rows, row_count, *rest);
       idx_t n_rest = row_count;
       for (size_t i = 1; i < in->children_.size() && n_rest > 0; i++) {
-        Vector item = CastIfNeeded(Evaluate(*in->children_[i], input, count), common, count);
+        Vector item = CastForComparison(Evaluate(*in->children_[i], input, count), common, count);
         const idx_t n = VectorOperations::Equals(tested, item, &*rest, n_rest, &*matched);
         n_rest = RemoveRows(*rest, n_rest, *matched, n);
       }
