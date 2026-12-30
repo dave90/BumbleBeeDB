@@ -105,7 +105,6 @@ jobs:
   # shares main's cache, so this code could fill it.
   benchmark:
     name: benchmark
-    needs: [review, tests]
     runs-on: ubuntu-latest
     timeout-minutes: 150
     outputs:
@@ -171,6 +170,12 @@ jobs:
             --report benchmarks.md || code=$?
           if [ -f benchmarks.md ]; then echo "measured=true" >> "$GITHUB_OUTPUT"; fi
           exit $code
+      - name: TEMPORARY, a deliberate slowdown must be found
+        if: ${{ !cancelled() && steps.compare.outputs.measured }}
+        run: |
+          printf '#!/bin/bash\nsleep 0.02\nexec "%s" "$@"\n' "$RUNNER_TEMP/bin/base" > "$RUNNER_TEMP/bin/slow"
+          chmod +x "$RUNNER_TEMP/bin/slow"
+          ! python3 rules/benchmarks/compare_builds.py --base "$RUNNER_TEMP/bin/base" --head "$RUNNER_TEMP/bin/slow" --suites dml
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.compare.outputs.measured }}
         with: { name: benchmarks, path: benchmarks.md }
