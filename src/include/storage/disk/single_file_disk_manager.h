@@ -43,6 +43,22 @@ class SingleFileDiskManager : public DiskManager {
 
   auto DeletePage(page_id_t page_id) -> void override;
 
+  /**
+   * @brief Force every page written so far to stable storage, so that it survives a power cut.
+   * @return False if the device reported an error. What was written since the last call may then be lost, and
+   *         calling again does not tell: the kernel reports a failed write-back once.
+   */
+  auto Sync() -> bool;
+
+  /**
+   * @brief Make sure that no later write reaches stable storage before every page written so far.
+   *
+   * That is all a caller needs who is going to call `Sync` anyway, and on macOS it is much cheaper. Elsewhere
+   * it is a `Sync`.
+   * @return False if the device reported an error, as for `Sync`.
+   */
+  auto SyncBarrier() -> bool;
+
   /** @brief Close the file. Safe to call more than once, but not while a page is read or written. */
   void ShutDown();
 
@@ -53,11 +69,14 @@ class SingleFileDiskManager : public DiskManager {
   auto GetDbFileSize() -> size_t;
 
  private:
-  /** @brief Ensure the file is large enough to hold `page_id` (grow, doubling capacity, if needed). */
-  void EnsureCapacity(page_id_t page_id);
+  /**
+   * @brief Ensure the file is large enough to hold `page_id` (grow, doubling capacity, if needed).
+   * @return False if the file could not grow.
+   */
+  auto EnsureCapacity(page_id_t page_id) -> bool;
 
-  /** @brief Set the file's size, in pages. */
-  void Resize(size_t pages);
+  /** @brief Set the file's size, in pages. @return False on an error. */
+  auto Resize(size_t pages) -> bool;
 
   /** @brief Write one whole page at its offset. @return False on an I/O error. */
   auto WriteAt(page_id_t page_id, const_data_ptr_t data) -> bool;
@@ -65,10 +84,13 @@ class SingleFileDiskManager : public DiskManager {
   std::atomic<int> num_writes_{0};
 
   /** The number of pages the file is currently sized for. Doubles on demand; never shrinks. */
-  std::atomic<size_t> page_capacity_{DEFAULT_DB_IO_SIZE};
+  std::atomic<size_t> page_capacity_{0};
 
   /** Lets one writer at a time grow the file. */
   std::mutex grow_latch_;
+
+  /** The folder whose entry for a file created here is not on stable storage yet, else empty. */
+  std::filesystem::path unsynced_folder_;
 
   /** The open file, or -1 once closed. */
   int fd_{-1};

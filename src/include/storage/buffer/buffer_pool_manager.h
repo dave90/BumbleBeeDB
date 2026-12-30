@@ -116,7 +116,7 @@ class BufferPoolManager {
   /** @return The next-new-id high-water mark (ids below this were handed out at some point). */
   auto GetNextPageId() const -> page_id_t { return next_page_id_.load(); }
 
-  /** @return A snapshot of the free list of reclaimed, reusable page ids. */
+  /** @return A snapshot of the free list of reclaimed, reusable page ids. `NewPage` takes the last one first. */
   auto GetFreePages() -> std::vector<page_id_t>;
 
   /** @brief Restore the free list of reusable page ids (on reopen). */
@@ -125,9 +125,8 @@ class BufferPoolManager {
   /**
    * @brief Allocate a fresh page id by bumping the high-water mark only, bypassing the free list.
    *
-   * Used for permanent, self-managed pages (the catalog chain) that must not consume reclaimable ids
-   * — and, because it changes only the fixed-width high-water mark, does not perturb the persisted
-   * free list, so a record that embeds the allocator state keeps a stable size when it grows.
+   * Used for pages the buffer pool never sees (the catalog chain). It changes only the fixed-width
+   * high-water mark, so a record that embeds the allocator state keeps its size.
    */
   auto AllocateRawPageId() -> page_id_t { return next_page_id_.fetch_add(1); }
 
@@ -152,11 +151,28 @@ class BufferPoolManager {
   /** @brief Acquire a read guard, aborting the process if the pool is out of frames. */
   auto ReadPage(page_id_t page_id, AccessType access_type = AccessType::Unknown) -> ReadPageGuard;
 
-  /** @brief Flush a page to disk under its latch. Returns false if the page is not in memory. */
+  /**
+   * @brief Flush a page to disk under its latch.
+   * @return False if the page is not in memory, or if the write failed: the page then stays dirty.
+   */
   auto FlushPage(page_id_t page_id) -> bool;
 
-  /** @brief Flush every in-memory page to disk. */
-  void FlushAllPages();
+  /** @brief Flush every in-memory page to disk. @return False if a write failed: that page stays dirty. */
+  auto FlushAllPages() -> bool;
+
+  /**
+   * @brief Flush the in-memory pages that were allocated since the pool was created.
+   *
+   * They are the ones a catalog saved before that does not use, so writing them cannot damage what it leads to.
+   * @return False if a write failed: that page stays dirty.
+   */
+  auto FlushNewPages() -> bool;
+
+  /** @return Whether an eviction wrote a page in place that was allocated before the pool was created. */
+  auto HasOverwrittenPages() const -> bool { return has_overwritten_pages_.load(); }
+
+  /** @return Whether an in-memory page has changes that are not in the file. */
+  auto HasDirtyPages() -> bool;
 
   /** @brief The pin count of a page, or nullopt if it is not in memory. */
   auto GetPinCount(page_id_t page_id) -> std::optional<size_t>;
@@ -182,14 +198,23 @@ class BufferPoolManager {
    */
   auto TakeFrameLocked() -> std::optional<frame_id_t>;
 
+  /** @return Whether the page was allocated, from the free list or not, since the pool was created. */
+  auto IsNewPage(page_id_t page_id) -> bool;
+
   /** @return The page ids currently resident, snapshotted under the pool latch. */
   auto GetAllPages() -> std::vector<page_id_t>;
 
   const size_t num_frames_;
+  /** The high-water mark the pool was created with: ids from here on are new. */
+  const page_id_t first_new_page_id_;
   std::atomic<page_id_t> next_page_id_;
   /** Guards `free_pages_`, the list of reclaimed page ids `NewPage` reuses before `next_page_id_`. */
   std::mutex alloc_latch_;
   std::vector<page_id_t> free_pages_;
+  /** The ids below `first_new_page_id_` that `NewPage` took from the free list. Also under `alloc_latch_`. */
+  std::unordered_set<page_id_t> reused_pages_;
+  /** See `HasOverwrittenPages`. */
+  std::atomic<bool> has_overwritten_pages_{false};
 
   /** The pool latch: guards `frames_`, `page_table_`, `free_frames_`, `replacer_`, and page I/O state. */
   std::mutex latch_;

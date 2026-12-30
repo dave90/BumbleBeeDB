@@ -12,11 +12,13 @@
 
 #include "storage/buffer/buffer_pool_manager.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>  // NOLINT
 #include <optional>
+#include <shared_mutex>
 #if defined(__linux__) && defined(__GLIBCXX__)
 #include <pthread.h>
 #endif
@@ -65,6 +67,7 @@ void FrameHeader::Reset() {
 
 BufferPoolManager::BufferPoolManager(size_t num_frames, DiskManager *disk_manager, page_id_t initial_next_page_id)
     : num_frames_(num_frames),
+      first_new_page_id_(initial_next_page_id),
       next_page_id_(initial_next_page_id),
       replacer_(std::make_unique<ArcReplacer>(num_frames)),
       disk_scheduler_(std::make_unique<DiskScheduler>(disk_manager)) {
@@ -83,6 +86,9 @@ auto BufferPoolManager::NewPage() -> page_id_t {
     if (!free_pages_.empty()) {
       page_id = free_pages_.back();  // reuse a reclaimed id (positional layout refills its slot)
       free_pages_.pop_back();
+      if (page_id < first_new_page_id_) {
+        reused_pages_.insert(page_id);
+      }
     }
   }
   if (page_id == INVALID_PAGE_ID) {
@@ -178,6 +184,9 @@ auto BufferPoolManager::EvictOneLocked(std::unique_lock<std::mutex> &lk) -> bool
   frame->rwlatch_.lock();  // exclusive; the victim is unpinned so no guard contends here
   bool ok = disk_scheduler_->WritePage(page_id, frame->data_.get());
   frame->rwlatch_.unlock();
+  if (ok && !has_overwritten_pages_.load() && !IsNewPage(page_id)) {
+    has_overwritten_pages_ = true;
+  }
 
   lk.lock();
   flushing_.erase(page_id);
@@ -343,10 +352,11 @@ auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool {
     replacer_->SetEvictable(frame->frame_id_, false);
   }
 
+  bool ok = true;
   frame->rwlatch_.lock();
   if (frame->is_dirty_) {
-    disk_scheduler_->WritePage(frame->page_id_.value(), frame->data_.get());
-    frame->is_dirty_ = false;
+    ok = disk_scheduler_->WritePage(frame->page_id_.value(), frame->data_.get());
+    frame->is_dirty_ = !ok;
   }
   frame->rwlatch_.unlock();
 
@@ -358,7 +368,7 @@ auto BufferPoolManager::FlushPage(page_id_t page_id) -> bool {
       replacer_->SetEvictable(frame->frame_id_, true);
     }
   }
-  return true;
+  return ok;
 }
 
 auto BufferPoolManager::GetAllPages() -> std::vector<page_id_t> {
@@ -371,10 +381,43 @@ auto BufferPoolManager::GetAllPages() -> std::vector<page_id_t> {
   return pages;
 }
 
-void BufferPoolManager::FlushAllPages() {
+auto BufferPoolManager::FlushAllPages() -> bool {
+  bool ok = true;
   for (auto &page_id : GetAllPages()) {
-    FlushPage(page_id);
+    // A page that left memory since the snapshot was written by its eviction.
+    ok = (FlushPage(page_id) || !GetPinCount(page_id).has_value()) && ok;
   }
+  return ok;
+}
+
+auto BufferPoolManager::IsNewPage(page_id_t page_id) -> bool {
+  if (page_id >= first_new_page_id_) {
+    return true;
+  }
+  std::lock_guard lk(alloc_latch_);
+  return reused_pages_.find(page_id) != reused_pages_.end();
+}
+
+auto BufferPoolManager::FlushNewPages() -> bool {
+  bool ok = true;
+  for (auto &page_id : GetAllPages()) {
+    if (IsNewPage(page_id)) {
+      ok = (FlushPage(page_id) || !GetPinCount(page_id).has_value()) && ok;
+    }
+  }
+  return ok;
+}
+
+auto BufferPoolManager::HasDirtyPages() -> bool {
+  std::vector<std::shared_ptr<FrameHeader>> frames;
+  {
+    auto lk = SpinThenLock(latch_);
+    frames = frames_;
+  }
+  return std::any_of(frames.begin(), frames.end(), [](const auto &frame) {
+    std::shared_lock lk(frame->rwlatch_);
+    return frame->is_dirty_;
+  });
 }
 
 auto BufferPoolManager::GetPinCount(page_id_t page_id) -> std::optional<size_t> {

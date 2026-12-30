@@ -10,6 +10,9 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <sys/resource.h>
+
+#include <csignal>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -199,6 +202,31 @@ TEST(SingleFileDiskManagerTest, ConcurrentWritesAndReadsDisjointPages) {
       }
     }
   }
+  std::filesystem::remove(path);
+}
+
+// A file that cannot grow makes the write fail; it must not throw, because an eviction waits for the result.
+TEST(SingleFileDiskManagerTest, FailedGrowthFailsTheWrite) {
+  auto path = TempDbPath("bbdb_dm_failed_grow.db");
+  std::filesystem::remove(path);
+  SingleFileDiskManager dm(path);
+  const auto size = dm.GetDbFileSize();
+  const std::vector<data_t> buf(PAGE_SIZE, 'x');
+
+  rlimit old_limit{};
+  ASSERT_EQ(getrlimit(RLIMIT_FSIZE, &old_limit), 0);
+  auto *old_handler = std::signal(SIGXFSZ, SIG_IGN);
+  rlimit limit = old_limit;
+  limit.rlim_cur = size;
+  ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &limit), 0);
+  bool written = true;
+  EXPECT_NO_THROW(written = dm.WritePage(static_cast<page_id_t>(size / PAGE_SIZE), buf.data()));
+  ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &old_limit), 0);
+  std::signal(SIGXFSZ, old_handler);
+
+  EXPECT_FALSE(written);
+  EXPECT_EQ(dm.GetDbFileSize(), size);
+  EXPECT_TRUE(dm.WritePage(static_cast<page_id_t>(size / PAGE_SIZE), buf.data())) << "it can grow again";
   std::filesystem::remove(path);
 }
 
