@@ -20,6 +20,7 @@ comparison engine and vs this config's own previous run.
 benchmark_runner.py     the harness (config in, results CSV out)
 prepare_data.py         builds fixtures + generated setup/DML scripts under data/
 stored_report.py        joins the three stored-table result files into one table
+compare_builds.py       runs the benchmarks on two builds of BumbleBeeDB and looks for regressions (used by CI)
 dml_report.py           runs both DML configs in turns, prints the table below and draws images/dml.svg
 configs/                one JSON per engine (checked in)
   duckdb_olap.json          OLAP reference
@@ -88,6 +89,21 @@ previous run. `BBDB_BENCH_DML_ROWS=200000 python3 prepare_data.py` scales the DM
 `BBDB_BENCH_STORED_SF=0.1 python3 prepare_data.py` does the same for the stored-table benchmark
 (TPC-H scale factor, default 1). `BENCH_CACHE_MB=2048` sets the page cache of both engines in that
 benchmark (default 2048).
+
+## Comparing two builds
+
+`compare_builds.py` runs the benchmarks on two builds of BumbleBeeDB in turns and exits with 1 if the second one is slower.
+It needs no other engine, only the data of `prepare_data.py`.
+
+```bash
+python3 compare_builds.py --base /path/to/old/BumbleBee --head ../build/BumbleBee     # --suites tpch,dml for a part
+```
+
+A test counts as slower when its best time is over 10% and 2 ms worse, a suite when its mean is over 5% worse, each in two
+separate measurements. CI does this for every pull request into `main` that changes the engine
+(`.github/workflows/pr-gate.yml`), on 5 million rows of ClickBench, TPC-H at scale factor 1 (parquet and stored) and the DML
+tests. GitHub's machines are shared and noisy, so slowdowns of a few percent go unnoticed there, and the times above
+still come from the M4.
 
 ## Reading the results
 

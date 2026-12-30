@@ -10,6 +10,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# These jobs run the pull request's own code: they need no more than to read it.
+permissions:
+  contents: read
+
 jobs:
   # ---------------------------------------------------------------------------
   # The matrix that was previously only ever run by hand. Release + ASan cover
@@ -78,6 +82,9 @@ jobs:
           # that separate lock-order detector so its internal CHECK cannot hang CI.
           TSAN_OPTIONS: halt_on_error=1:detect_deadlocks=0
         run: ./${{ matrix.build_dir }}/unit_tests
+      - name: Rules of the pull request gate
+        if: matrix.name == 'release'
+        run: python3 -m pytest test/gate -q
       - name: E2E
         if: matrix.name == 'release'
         run: python3 -m pytest test/e2e -q

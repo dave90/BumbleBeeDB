@@ -332,3 +332,7 @@ superseded manifests).
 4. When adding a sink operator, follow the local/combine/finalize pattern of the existing ones
    (per-task lock-free local state, merge under the global mutex in `Combine`); reserve memory
    via `EstimatedBytes()` if the operator materializes unbounded input.
+5. Every pull request into `main` goes through `.github/workflows/pr-gate.yml`: an independent Claude reviews it, then the
+   benchmarks compare it with `main`, and the check `pr-gate` is green only if both and the tests are clean. The gate runs
+   the rules of `main`: a change to `.github/` or to the scripts, configs and queries in `benchmarks/` is never green
+   and needs the owner.
