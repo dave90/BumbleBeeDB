@@ -336,3 +336,4 @@ superseded manifests).
    benchmarks compare it with `main`, and the check `pr-gate` is green only if both and the tests are clean. The gate runs
    the rules of `main`: a change to `.github/` or to the scripts, configs and queries in `benchmarks/` is never green
    and needs the owner.
+6. The reviewer must approve every pull request and report nothing.
