@@ -99,14 +99,14 @@ static auto ConjoinAll(std::vector<AbstractExpressionRef> preds) -> AbstractExpr
   return result;
 }
 
-/** @brief Is `p` a comparison `<column> = <column>` between two DIFFERENT leaves (an equi edge)? */
+/** @brief Is `pred` an equality between columns of two DIFFERENT leaves, either maybe cast (an equi edge)? */
 static auto IsEquiEdge(const AbstractExpressionRef &pred, const std::vector<uint32_t> &cols) -> bool {
   const auto *cmp = dynamic_cast<const ComparisonExpression *>(pred.get());
   if (cmp == nullptr || cmp->comp_type_ != ComparisonType::Equal) {
     return false;
   }
-  return cols.size() == 2 && dynamic_cast<const ColumnValueExpression *>(cmp->GetChildAt(0).get()) != nullptr &&
-         dynamic_cast<const ColumnValueExpression *>(cmp->GetChildAt(1).get()) != nullptr;
+  return cols.size() == 2 && Optimizer::KeyColumn(*cmp->GetChildAt(0)) != nullptr &&
+         Optimizer::KeyColumn(*cmp->GetChildAt(1)) != nullptr;
 }
 
 /** @brief Is `pred`, a term of a join's own predicate, an equality between a column of each input? */
@@ -115,8 +115,8 @@ static auto IsKeyEquality(const AbstractExpressionRef &pred) -> bool {
   if (cmp == nullptr || cmp->comp_type_ != ComparisonType::Equal) {
     return false;
   }
-  const auto *l = dynamic_cast<const ColumnValueExpression *>(cmp->GetChildAt(0).get());
-  const auto *r = dynamic_cast<const ColumnValueExpression *>(cmp->GetChildAt(1).get());
+  const auto *l = Optimizer::KeyColumn(*cmp->GetChildAt(0));
+  const auto *r = Optimizer::KeyColumn(*cmp->GetChildAt(1));
   return l != nullptr && r != nullptr && l->GetTupleIdx() != r->GetTupleIdx();
 }
 
@@ -385,8 +385,8 @@ static auto ClassifyRegionConjuncts(const std::vector<AbstractExpressionRef> &co
     PendingEdge edge{refs, conjunct, IsEquiEdge(conjunct, cols), 0, 0};
     if (edge.is_equi_) {  // record the two key columns for the NDV equivalence classes
       const auto &cmp = dynamic_cast<const ComparisonExpression &>(*conjunct);
-      edge.a_ = dynamic_cast<const ColumnValueExpression &>(*cmp.GetChildAt(0)).GetColIdx();
-      edge.b_ = dynamic_cast<const ColumnValueExpression &>(*cmp.GetChildAt(1)).GetColIdx();
+      edge.a_ = Optimizer::KeyColumn(*cmp.GetChildAt(0))->GetColIdx();
+      edge.b_ = Optimizer::KeyColumn(*cmp.GetChildAt(1))->GetColIdx();
     }
     pending.push_back(std::move(edge));
   }
@@ -439,17 +439,22 @@ static void AddEdgesWithKeyNdv(JoinGraph &graph, const std::vector<PendingEdge> 
   // The columns of each class, in flat order (a std::map, so the edges come out in a fixed order).
   std::map<uint32_t, std::map<uint32_t, AbstractExpressionRef>> members;
   std::set<std::pair<uint32_t, uint32_t>> written;
+  std::set<uint32_t> cast;  // the classes with a column that is cast in some equality
   for (const auto &e : pending) {
     if (e.is_equi_) {
       const auto &cmp = dynamic_cast<const ComparisonExpression &>(*e.pred_);
       auto &columns = members[find(e.a_)];
-      columns[e.a_] = cmp.GetChildAt(0);
-      columns[e.b_] = cmp.GetChildAt(1);
+      for (const auto &[flat, side] : {std::pair{e.a_, cmp.GetChildAt(0)}, std::pair{e.b_, cmp.GetChildAt(1)}}) {
+        columns[flat] = side;
+        if (dynamic_cast<const ColumnValueExpression *>(side.get()) == nullptr) {
+          cast.insert(find(flat));
+        }
+      }
       written.insert(std::minmax(e.a_, e.b_));
     }
   }
-  // A class can be closed only if its columns have one type (equality across types is not transitive:
-  // '1' = 1 and 1 = '01', but '1' <> '01') and come from different relations (joining on one of a
+  // A class can be closed only if its columns have one type and none is cast (equality across types is not
+  // transitive: '1' = 1 and 1 = '01', but '1' <> '01') and come from different relations (joining on one of a
   // relation's two columns would not check the other).
   std::set<uint32_t> closed;
   for (const auto &[root, columns] : members) {
@@ -459,7 +464,7 @@ static void AddEdgesWithKeyNdv(JoinGraph &graph, const std::vector<PendingEdge> 
       owners.insert(OwnerLeaf(relations, flat));
       same_type &= expr->GetReturnType().GetType() == columns.begin()->second->GetReturnType().GetType();
     }
-    if (same_type && owners.size() == columns.size()) {
+    if (same_type && !cast.contains(root) && owners.size() == columns.size()) {
       closed.insert(root);
     }
   }

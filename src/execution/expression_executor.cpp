@@ -523,6 +523,14 @@ auto ExpressionExecutor::Evaluate(const AbstractExpression &expr, DataChunk &inp
     Vector child = Evaluate(*cast->children_[0], input, count);
     const auto target = cast->GetReturnType().GetType();
     if (!cast->strict_) {
+      const auto &source = child.GetLogicalType();
+      if (source != target &&
+          (source.GetTypeId() == LogicalTypeId::DECIMAL || target.GetTypeId() == LogicalTypeId::DECIMAL)) {
+        // Two types of the same width still differ in scale: 1.00 is stored as 100.
+        Vector out(target);
+        VectorOperations::Cast(child, out, count);
+        return out;
+      }
       return CastIfNeeded(std::move(child), target, count);
     }
     // Explicit SQL CAST: run the try-cast kernels and ERROR on a failed row (the implicit path
@@ -742,7 +750,9 @@ static auto CastNeverFails(const LogicalType &from, const LogicalType &to) -> bo
 /** @brief Does `expr` itself, whatever its children do, fail on some values it may read? */
 static auto IsFailingCast(const AbstractExpression &expr) -> bool {
   const auto *cast = dynamic_cast<const CastExpression *>(&expr);
-  if (cast == nullptr || !cast->strict_ ||
+  // The exact half of CompareExactly turns a bad string into a NULL. It counts as failing, or it would run first and
+  // drop the row before the other half reports the error.
+  if (cast == nullptr || (!cast->strict_ && !cast->for_comparison_) ||
       CastNeverFails(cast->children_[0]->GetReturnType().GetType(), cast->GetReturnType().GetType())) {
     return false;
   }

@@ -413,9 +413,13 @@ SELECT i FROM h9 WHERE NOT EXISTS (SELECT 1 FROM g9 WHERE g9.b = h9.s);
 ----
 NULL
 
-# Not supported: refused instead of finding no match.
-statement error
+# One group per BOOLEAN, not per spelling of it.
+query rowsort
 SELECT i FROM h9 WHERE i > (SELECT COUNT(*) FROM g9 WHERE g9.s = h9.b);
+----
+2
+256
+3
 
 # As a string.
 query rowsort
@@ -827,9 +831,13 @@ SELECT i FROM ph WHERE NOT EXISTS (SELECT 1 FROM pg WHERE pg.b = ph.s);
 ----
 NULL
 
-# Not supported: refused instead of finding no match.
-statement error
+# One group per BOOLEAN, not per spelling of it.
+query rowsort
 SELECT i FROM ph WHERE i > (SELECT COUNT(*) FROM pg WHERE pg.s = ph.b);
+----
+2
+256
+3
 
 # As a string.
 query rowsort

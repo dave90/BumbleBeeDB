@@ -735,4 +735,23 @@ TEST(PlannerTest, InSubqueryOnlyAsTopLevelConjunct) {
   EXPECT_THROW(planner.PlanQuery(*statements[0]), NotImplementedException);
 }
 
+// The string becomes a constant of the column's own type if that holds the number, so that the column is not cast.
+TEST(PlannerTest, StringComparedWithNumberIsCastWhilePlanning) {
+  auto catalog = MakeTestCatalog();
+  const auto constant_type = [&](const std::string &text) {
+    auto plan = TryPlan(*catalog, "SELECT x FROM a WHERE x < '" + text + "'");
+    auto filter = FindPlanNode(plan, PlanType::Filter);
+    EXPECT_NE(filter, nullptr);
+    const auto &comparison = dynamic_cast<const FilterPlanNode &>(*filter).GetPredicate();
+    EXPECT_NE(dynamic_cast<const ColumnValueExpression *>(comparison->GetChildAt(0).get()), nullptr);
+    const auto *constant = dynamic_cast<const ConstantValueExpression *>(comparison->GetChildAt(1).get());
+    return constant == nullptr ? LogicalTypeId::UNKNOWN : constant->val_.GetType().GetTypeId();
+  };
+  EXPECT_EQ(constant_type("010"), LogicalTypeId::INTEGER);
+  EXPECT_EQ(constant_type("99999999999"), LogicalTypeId::BIGINT);
+  EXPECT_EQ(constant_type("9.5"), LogicalTypeId::DOUBLE);
+  EXPECT_EQ(constant_type("95e-1"), LogicalTypeId::DOUBLE);
+  EXPECT_EQ(constant_type("abc"), LogicalTypeId::UNKNOWN);  // a cast that fails when a row reaches it
+}
+
 }  // namespace bumblebee

@@ -20,6 +20,7 @@
 
 #include "catalog/catalog.h"
 #include "execution/expressions/abstract_expression.h"
+#include "execution/expressions/column_value_expression.h"
 #include "execution/plans/abstract_plan.h"
 #include "optimizer/join_order/greedy_join_order.h"
 
@@ -59,6 +60,9 @@ class Optimizer {
   /** @return True if `expr` is the constant `true`. Public static: reads no optimizer state, and
    * the join-order pass's file-local region walk calls it without an instance. */
   static auto IsPredicateTrue(const AbstractExpressionRef &expr) -> bool;
+
+  /** @return The column that `expr` is, itself or cast, or nullptr. A side of a join key has to be one. */
+  static auto KeyColumn(const AbstractExpression &expr) -> const ColumnValueExpression *;
 
  private:
   /** Collapse a projection that just re-emits its child's columns unchanged. */

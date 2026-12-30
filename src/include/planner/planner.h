@@ -334,20 +334,24 @@ class Planner {
   static auto PlanCondition(AbstractExpressionRef expr) -> AbstractExpressionRef;
 
   /**
-   * @brief Prepare the operands of one comparison or IN list: if one is a BOOLEAN, cast the strings to BOOLEAN.
+   * @brief Prepare the operands of one comparison or IN list: if one is a number or a BOOLEAN, cast the strings.
    *
-   * The comparison itself would cast them too, but silently make a string that is no boolean a NULL.
+   * With a number among them a string is compared as the number it spells, else as a BOOLEAN. A string that spells
+   * none is an error. The comparison itself would compare a number as a string, and '10' is not '10.00'.
    */
-  static void CastStringsComparedToBoolean(std::vector<AbstractExpressionRef> &operands);
+  static void CastComparedStrings(std::vector<AbstractExpressionRef> &operands);
 
   /**
-   * @brief `CastStringsComparedToBoolean` for a join key a subquery is matched on.
+   * @brief `CastComparedStrings` for a join key a subquery is matched on.
    *
    * @param left_key The key of the enclosing query.
    * @param subplan The subquery's plan, put under a projection if its column is the one to cast.
    * @param column The index of the key in the subquery's output.
+   * @param null_aware Whether a NULL key changes the result, as it does for NOT IN. If not, a string that is no number
+   *                   becomes one: it matches nothing, and another condition may drop its row anyway.
    */
-  static void CastSubqueryKeyToBoolean(AbstractExpressionRef &left_key, AbstractPlanNodeRef &subplan, uint32_t column);
+  static void CastSubqueryKey(AbstractExpressionRef &left_key, AbstractPlanNodeRef &subplan, uint32_t column,
+                              bool null_aware);
 
   auto GetFuncCallFromFactory(const std::string &func_name, std::vector<AbstractExpressionRef> args)
       -> AbstractExpressionRef;
