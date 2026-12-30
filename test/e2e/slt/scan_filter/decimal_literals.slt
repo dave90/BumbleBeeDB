@@ -212,3 +212,41 @@ query
 SELECT d > -.5, COUNT(*) FROM v GROUP BY d > -0.50;
 ----
 true 2
+
+# Lists with a constant that has more digits after the point than the column: it matches only if they are zeros.
+statement ok
+CREATE TABLE w (id INT, d DECIMAL(4,1), n BIGINT, i INT);
+
+statement ok
+INSERT INTO w VALUES (1, CAST(1.5 AS DECIMAL(4,1)), 9223372036854775807, 1), (2, CAST(-2.5 AS DECIMAL(4,1)), 2, 2),
+  (3, NULL, NULL, NULL);
+
+query rowsort
+SELECT id FROM w WHERE d IN (CAST(1.50 AS DECIMAL(4,2)), 1.51, -2.5, 3);
+----
+1
+2
+
+query
+SELECT id FROM w WHERE d IN (1.51, 0.00000000000000001);
+----
+
+query rowsort
+SELECT id FROM w WHERE d NOT IN (1.51, 0.00000000000000001);
+----
+1
+2
+
+query
+SELECT id FROM w WHERE d NOT IN (1.51, -2.5, NULL);
+----
+
+query
+SELECT id FROM w WHERE n IN (9223372036854775807, CAST(2.5 AS DECIMAL(4,1)), CAST(3 AS DECIMAL(18,17)));
+----
+1
+
+query rowsort
+SELECT id FROM w WHERE i IN (1.5, CAST(2 AS DECIMAL(4,2)), 999999999999999999);
+----
+2

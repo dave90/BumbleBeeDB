@@ -969,13 +969,24 @@ auto ExpressionExecutor::GetInList(const AbstractExpression &expr) -> const InLi
     common = LogicalType::CommonType(common, children[i]->GetReturnType().GetType());
     prepared.constants_ &= dynamic_cast<const ConstantValueExpression *>(children[i].get()) != nullptr;
   }
-  const auto ptype = common.GetPhysicalType();
-  const bool strings = ptype == PhysicalType::STRING;
-  // Constants with more digits after the point than the tested value has are compared one by one, see `Evaluate`.
   const auto tested = children[0]->GetReturnType().GetType();
   const int tested_scale = tested.GetTypeId() == LogicalTypeId::DECIMAL ? tested.GetDecimalData().scale_ : 0;
   const bool finer = common.GetTypeId() == LogicalTypeId::DECIMAL && common.GetDecimalData().scale_ > tested_scale;
-  if (!prepared.constants_ || finer || (!strings && !IsBinarySearchable(ptype))) {
+  if (finer && prepared.constants_) {
+    // Search at the scale of the tested value, which holds all of its values. A constant with more digits after the
+    // point equals none of them.
+    const bool numbers = std::all_of(children.begin(), children.end(), [](const auto &child) {
+      const auto type = child->GetReturnType().GetType();
+      return type.IsNumeric() || type.GetTypeId() == LogicalTypeId::UNKNOWN;
+    });
+    if (!numbers || tested.GetTypeId() == LogicalTypeId::UNKNOWN || tested.GetTypeId() == LogicalTypeId::UBIGINT) {
+      return prepared;  // compared one by one, see `Evaluate`
+    }
+    common = LogicalType::Decimal(LogicalType::MAX_DECIMAL_WIDTH_INT64, tested_scale);
+  }
+  const auto ptype = common.GetPhysicalType();
+  const bool strings = ptype == PhysicalType::STRING;
+  if (!prepared.constants_ || (!strings && !IsBinarySearchable(ptype))) {
     return prepared;  // searchable_ stays false: the general kernel handles it
   }
   const idx_t width = LogicalType::SizeOf(ptype);
@@ -992,6 +1003,20 @@ auto ExpressionExecutor::GetInList(const AbstractExpression &expr) -> const InLi
     // Cast through a one-row vector so the element lands in exactly the representation the general
     // kernel's Equals would have compared against.
     Vector one(value);
+    const auto type = value.GetType();
+    const int scale = type.GetTypeId() == LogicalTypeId::DECIMAL ? type.GetDecimalData().scale_ : 0;
+    if (finer && scale > tested_scale) {
+      Vector digits = CastForComparison(std::move(one), LogicalType::Decimal(common.GetDecimalData().width_, scale), 1);
+      digits.Normalify(1);
+      const auto number = FlatVector::GetData<int64_t>(digits)[0];
+      const auto factor = NumericHelper::POWERS_OF_TEN[scale - tested_scale];
+      if (number % factor == 0) {
+        const int64_t shortened = number / factor;
+        std::memcpy(prepared.sorted_.data() + n * width, &shortened, width);
+        n++;
+      }
+      continue;
+    }
     Vector at_common = CastForComparison(std::move(one), common, 1);
     at_common.Normalify(1);
     if (strings) {
