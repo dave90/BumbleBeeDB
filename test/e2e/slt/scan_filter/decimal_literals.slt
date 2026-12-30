@@ -173,3 +173,37 @@ query
 SELECT CAST(1.005 AS DECIMAL(18,2)) FROM u;
 ----
 1.01
+
+# Two literals that are the same DOUBLE are not the same expression.
+statement ok
+CREATE TABLE v (id INT, d DECIMAL(18,2));
+
+statement ok
+INSERT INTO v VALUES (1, CAST(9999999999999999.98 AS DECIMAL(18,2))), (2, CAST(9999999999999999.99 AS DECIMAL(18,2)));
+
+query rowsort
+SELECT id, d = 9999999999999999.98, d = 9999999999999999.99 FROM v
+GROUP BY id, d = 9999999999999999.98, d = 9999999999999999.99;
+----
+1 true false
+2 false true
+
+query
+SELECT id, d >= 9999999999999999.99 FROM v ORDER BY d >= 9999999999999999.98, id DESC;
+----
+2 true
+1 false
+
+statement error
+SELECT d = 9999999999999999.99, COUNT(*) FROM v GROUP BY d = 9999999999999999.98;
+
+# However it is written, a number is the same expression.
+query
+SELECT d > 1.50, COUNT(*) FROM v GROUP BY d > 0.15e1;
+----
+true 2
+
+query
+SELECT d > 0.0, COUNT(*) FROM v GROUP BY d > 0.00;
+----
+true 2
