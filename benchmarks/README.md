@@ -115,14 +115,14 @@ the marker. **No test carries one today**: every ported TPC-H and ClickBench que
 
 Apple M4 (10 cores, 16 GB), DuckDB v1.4.1 and SQLite 3.45.3, each run in the same sitting as BumbleBeeDB. Ratio =
 BumbleBeeDB ÷ the other engine: below 1 is faster. The runs against DuckDB are of
-2026-12-28, after #81: best of 6 rounds in which the engines took turns (2 for ClickBench q28). DML is of 2026-12-24, after #72, and TPC-H on stored tables of 2026-12-25, after #59.
+2026-12-28, after #81: best of 6 rounds in which the engines took turns (2 for ClickBench q28). DML is of 2026-12-30, after #91, and TPC-H on stored tables of 2026-12-25, after #59.
 
 | Benchmark | Compared with | Geometric mean | Total time | Faster in | Previous run |
 |---|---|---:|---:|---:|---:|
 | ClickBench, 42 queries | DuckDB | **0.88x** | 30.1 s vs 30.6 s | 24 | 1.25x |
 | TPC-H, 21 queries | DuckDB | **1.28x** | 4.0 s vs 3.0 s | 4 | 1.57x |
 | TPC-H on stored tables, 21 queries | SQLite | **0.40x** | 3.5 s vs 15.9 s | 15 | 0.65x (before the index lookups) |
-| DML, 12 tests | SQLite | **0.62x** | 0.11 s vs 0.31 s | 10 | 1.91x |
+| DML, 12 tests | SQLite | **0.95x** | 0.17 s vs 0.30 s | 5 | 0.62x (before closing synced the file) |
 
 Every result matches DuckDB's except ClickBench q03, a known overflow in `AVG(UserID)`.
 
@@ -319,29 +319,32 @@ page cache.
 
 | Test | BumbleBeeDB (ms) | SQLite (ms) | Ratio |
 |---|---:|---:|---:|
-| load | 24.8 | 22.9 | 1.08x |
-| update_pred | 7.4 | 9.5 | 0.78x |
-| point_range | 5.7 | 7.1 | 0.80x |
-| point_in | 6.6 | 7.9 | 0.84x |
-| delete_pred | 6.2 | 7.9 | 0.78x |
-| txn_autocommit | 12.1 | 175.9 | 0.07x |
-| txn_single | 11.8 | 8.5 | 1.39x |
-| insert_join | 9.1 | 13.4 | 0.68x |
-| update_join | 8.4 | 14.0 | 0.60x |
-| delete_join | 7.9 | 13.4 | 0.59x |
-| update_join_in | 7.4 | 13.2 | 0.56x |
-| delete_join_in | 7.2 | 13.0 | 0.55x |
-| **Total, 12 tests** | 114.6 | 306.7 | 0.37x |
-| **Geometric mean** | | | 0.62x |
+| load | 30.8 | 22.1 | 1.39x |
+| update_pred | 11.7 | 8.9 | 1.31x |
+| point_range | 9.9 | 6.8 | 1.46x |
+| point_in | 10.9 | 7.5 | 1.45x |
+| delete_pred | 10.9 | 8.0 | 1.36x |
+| txn_autocommit | 16.8 | 175.5 | 0.10x |
+| txn_single | 16.4 | 8.1 | 2.02x |
+| insert_join | 14.2 | 12.8 | 1.11x |
+| update_join | 12.0 | 13.9 | 0.86x |
+| delete_join | 11.9 | 13.0 | 0.92x |
+| update_join_in | 10.8 | 13.1 | 0.82x |
+| delete_join_in | 9.6 | 12.9 | 0.74x |
+| **Total, 12 tests** | 165.9 | 302.6 | 0.55x |
+| **Geometric mean** | | | 0.95x |
 
 </details>
 
 Times are the best of 12 passes over the whole sequence, each on a fresh database, alternating the
-two engines (`dml_report.py`, SQLite 3.45.3, M4 on mains power). A second run gave 0.61x.
+two engines (`dml_report.py`, SQLite 3.45.3, M4 on mains power). A second run gave 0.94x.
 
 * **`txn_autocommit` is not a like-for-like win.** It is N single-statement transactions: SQLite forces each commit
-  to disk, and BumbleBeeDB does not, because it has no write-ahead log yet. Without this test the mean is 0.76x.
-* **Still slower than SQLite:** `txn_single` (N one-row INSERTs in one transaction) and `load` (one large INSERT).
+  to disk, and BumbleBeeDB does not, because it has no write-ahead log yet. Without this test the mean is 1.17x.
+* **Every test pays for one close.** Since #91 closing a changed database forces it to disk, in an order that keeps the
+  last saved state if the close is cut short. That adds 3 to 5 ms to each test on this machine; the mean was 0.62x before.
+* **Still slower than SQLite:** `txn_single` (N one-row INSERTs in one transaction), `load` (one large INSERT),
+  `insert_join`, and the updates and deletes by predicate or key (`update_pred`, `delete_pred`, `point_range`, `point_in`).
 
 ## Notes & caveats
 
