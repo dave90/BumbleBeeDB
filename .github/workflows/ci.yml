@@ -10,6 +10,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Only the two jobs that post on the pull request ask for more.
+permissions:
+  contents: read
+
 jobs:
   # ---------------------------------------------------------------------------
   # The matrix that was previously only ever run by hand. Release + ASan cover
@@ -198,3 +202,162 @@ jobs:
           files=$(git diff --name-only "$base" -- 'src/*' | grep -E '\.cpp$' || true)
           [ -z "$files" ] && { echo "no C++ sources changed"; exit 0; }
           echo "$files" | xargs -r clang-tidy -p build --quiet
+
+  # ---------------------------------------------------------------------------
+  # Pull requests only, from here on. An independent Claude reviews the change
+  # while the tests run. It can only read, and returns its findings as data:
+  # pr_report.py posts them and decides by fixed rules whether they block.
+  # A pull request from a fork gets no secrets from GitHub, so it is not reviewed.
+  # ---------------------------------------------------------------------------
+  review:
+    name: review
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - name: Check that the token is there
+        env:
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          [ -n "$TOKEN" ] && exit 0
+          echo "::error::The secret CLAUDE_CODE_OAUTH_TOKEN is missing. Create it with 'claude setup-token'."
+          exit 1
+      - name: Collect the change and the earlier comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/pr_report.py context
+      - name: Review
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The job's own token: no GitHub App is needed, and it can do no more than the job can.
+          github_token: ${{ github.token }}
+          prompt: Read .github/review-prompt.md and do the review it describes.
+          # The default permission mode refuses every tool that is not listed.
+          claude_args: |
+            --model opus
+            --max-turns 150
+            --permission-mode default
+            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git blame:*)"
+            --json-schema '{"type":"object","required":["assessment","findings"],"properties":{"assessment":{"type":"string"},"findings":{"type":"array","items":{"type":"object","required":["severity","title","body"],"properties":{"severity":{"enum":["blocking","minor"]},"title":{"type":"string"},"body":{"type":"string"},"path":{"type":"string"},"line":{"type":"integer"}}}}}}'
+      - name: Post the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_JSON: ${{ steps.claude.outputs.structured_output }}
+        run: python3 .github/scripts/pr_report.py review
+
+  # ---------------------------------------------------------------------------
+  # Builds the target branch and the pull request on one machine and runs the
+  # benchmarks on both in turns (benchmarks/compare_builds.py). It starts only
+  # after a clean review and passing tests. clang-tidy is advisory: no need for it.
+  # ---------------------------------------------------------------------------
+  benchmark:
+    name: benchmark
+    needs: [build-and-test, python-wheel, python-small-vector, format, review]
+    # The review of a fork's pull request is skipped, which must not skip this job too.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request'
+      && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      # The merge of the pull request into its target. Its first parent is the target alone, so the
+      # two builds differ by this change and nothing else.
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 2 }
+      - name: Look for changes that can affect the speed
+        id: changes
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- src third_party CMakeLists.txt benchmarks .github/workflows/ci.yml; then
+            echo "Not needed: this change does not touch the engine or the benchmarks." | tee report.md
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.changes.outputs.needed
+        with: { python-version: '3.12' }
+      - name: Install dependencies
+        if: steps.changes.outputs.needed
+        run: |
+          sudo apt-get update && sudo apt-get install -y uuid-dev ninja-build
+          python3 -m pip install --disable-pip-version-check tpchgen-cli==4.0.0
+      - name: Build both versions
+        if: steps.changes.outputs.needed
+        # In one build folder: the second build compiles only what the pull request changes.
+        run: |
+          merge=$(git rev-parse HEAD)
+          base=$(git rev-parse HEAD^1)
+          mkdir "$RUNNER_TEMP/bin"
+          build() {
+            git checkout -q "$1"
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build build --parallel 3 --target BumbleBee
+            cp build/BumbleBee "$RUNNER_TEMP/bin/$2"
+          }
+          build "$base" base
+          build "$merge" head
+      - name: Prepare the data
+        if: steps.changes.outputs.needed
+        # TPC-H at scale factor 1 is generated. ClickBench is 5 of its 100 files, 5 million rows.
+        working-directory: benchmarks
+        run: |
+          fixtures="$RUNNER_TEMP/fixtures"
+          curl -fsS --retry 5 --retry-all-errors --create-dirs --output-dir "$fixtures" -o 'hits_#1.parquet' \
+            'https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_[0-4].parquet'
+          mv "$fixtures/hits_0.parquet" "$fixtures/hits.parquet"
+          BBDB_BENCH_FIXTURES="$fixtures" python3 prepare_data.py
+          mv "$fixtures"/hits_*.parquet data/clickbench/hits/
+      - name: Compare
+        if: steps.changes.outputs.needed
+        run: |
+          python3 benchmarks/compare_builds.py --base "$RUNNER_TEMP/bin/base" --head "$RUNNER_TEMP/bin/head" \
+            --report report.md
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: benchmark-report
+          path: report.md
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # One comment with the state of the whole run, updated on every push. Green
+  # means: reviewed without blocking findings, tests passed, no regression.
+  # ---------------------------------------------------------------------------
+  result:
+    name: result
+    needs: [build-and-test, python-wheel, python-small-vector, format, review, benchmark]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true  # there is no report if the benchmarks did not run
+        with: { name: benchmark-report }
+      - name: Post the result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NEEDS: ${{ toJSON(needs) }}
+          REPORT: report.md
+          FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: python3 .github/scripts/pr_report.py result
