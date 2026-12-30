@@ -402,6 +402,33 @@ TEST_F(ComparisonNullTest, DecimalComparisonHonorsNull) {
   EXPECT_EQ(true_sel.GetIndex(0), 3U);
 }
 
+// Of one scale, two DECIMALs are compared as they are, whatever their widths.
+TEST_F(ComparisonNullTest, DecimalVsDecimalDifferentWidths) {
+  const auto narrow_type = LogicalType::Decimal(15, 2);
+  const auto wide_type = LogicalType::Decimal(18, 2);
+  Vector narrow(narrow_type, 5);
+  Vector wide(wide_type, 5);
+  const std::vector<int64_t> narrow_values = {100, 200, 300, 400, 500};
+  const std::vector<int64_t> wide_values = {100, 250, 300, 400, 400};
+  for (idx_t i = 0; i < 5; i++) {
+    narrow.SetValue(i, Value(narrow_values[i]));
+    wide.SetValue(i, Value(wide_values[i]));
+  }
+  narrow.SetValue(3, Value::Null(narrow_type));
+
+  SelectionVector true_sel(STANDARD_VECTOR_SIZE);
+  ASSERT_EQ(VectorOperations::Equals(narrow, wide, nullptr, 5, &true_sel), 2U);
+  EXPECT_EQ(true_sel.GetIndex(0), 0U);
+  EXPECT_EQ(true_sel.GetIndex(1), 2U);
+
+  SelectionVector rows(STANDARD_VECTOR_SIZE);
+  rows.SetIndex(0, 1);
+  rows.SetIndex(1, 3);
+  rows.SetIndex(2, 4);
+  ASSERT_EQ(VectorOperations::GreaterThan(narrow, wide, &rows, 3, &true_sel), 1U);
+  EXPECT_EQ(true_sel.GetIndex(0), 4U);
+}
+
 // Two DECIMALs of DIFFERENT scales share a physical type (both BIGINT) but their raw
 // integers are not comparable: 1.00 is stored as 100 and 1.0 as 10. The kernel must bring
 // them onto a common scale first.
