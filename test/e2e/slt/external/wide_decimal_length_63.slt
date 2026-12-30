@@ -1,0 +1,8 @@
+# A damaged footer that declares a DECIMAL of 63 bytes; the values have 16. It once crashed the process.
+# fixture: wide_decimal_length_63.parquet
+
+statement ok
+CREATE TABLE x () WITH (format='parquet', location='${TMPDIR}');
+
+statement error Parquet reader
+SELECT MAX(v) FROM x;
