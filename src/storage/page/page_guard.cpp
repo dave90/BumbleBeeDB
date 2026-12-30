@@ -167,8 +167,7 @@ void WritePageGuard::Flush() {
   if (!IsDirty()) {
     return;
   }
-  disk_scheduler_->WritePage(frame_->page_id_.value(), frame_->data_.get());
-  frame_->is_dirty_ = false;
+  frame_->is_dirty_ = !disk_scheduler_->WritePage(frame_->page_id_.value(), frame_->data_.get());
 }
 
 void WritePageGuard::Drop() {

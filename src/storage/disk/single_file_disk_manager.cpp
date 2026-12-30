@@ -31,6 +31,21 @@ namespace bumblebee {
 /** @return The byte offset of a page: a pure function of its id. */
 static auto PageOffset(page_id_t page_id) -> off_t { return static_cast<off_t>(page_id) * PAGE_SIZE; }
 
+/** @brief Force what was written through `fd` to stable storage. @return False on an I/O error. */
+static auto SyncDescriptor(int fd) -> bool {
+#ifdef F_FULLFSYNC
+  // On macOS fsync leaves the bytes in the drive's own cache. Not every file system knows F_FULLFSYNC.
+  if (fcntl(fd, F_FULLFSYNC) == 0) {
+    return true;
+  }
+#endif
+  int result = 0;
+  do {
+    result = fsync(fd);
+  } while (result != 0 && errno == EINTR);
+  return result == 0;
+}
+
 SingleFileDiskManager::SingleFileDiskManager(const std::filesystem::path &db_file)
     : fd_(open(db_file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666)) {
   if (fd_ < 0) {
@@ -38,20 +53,43 @@ SingleFileDiskManager::SingleFileDiskManager(const std::filesystem::path &db_fil
   }
 
   // Adopt an existing file's size so a reopened database is NOT truncated (positional offsets mean the
-  // file already holds every page N at N*PAGE_SIZE). Grow to the default minimum, but never shrink.
+  // file already holds every page N at N*PAGE_SIZE). Only a write grows it: opening a file that turns out
+  // not to be a database must leave it as it was.
   const auto file_size = GetDbFileSize();
-  page_capacity_ = std::max<size_t>(DEFAULT_DB_IO_SIZE, file_size / PAGE_SIZE);
-  if (file_size < page_capacity_ * PAGE_SIZE) {
-    try {
-      Resize(page_capacity_);
-    } catch (...) {
-      ShutDown();  // no destructor runs for a constructor that throws
-      throw;
-    }
+  page_capacity_ = file_size / PAGE_SIZE;
+  if (file_size == 0) {
+    unsynced_folder_ = db_file.has_parent_path() ? db_file.parent_path() : std::filesystem::path(".");
   }
 }
 
 SingleFileDiskManager::~SingleFileDiskManager() { ShutDown(); }
+
+auto SingleFileDiskManager::SyncBarrier() -> bool {
+#ifdef F_BARRIERFSYNC
+  if (fcntl(fd_, F_BARRIERFSYNC) == 0) {
+    return true;
+  }
+#endif
+  return Sync();
+}
+
+auto SingleFileDiskManager::Sync() -> bool {
+  if (!SyncDescriptor(fd_)) {
+    LOG_DEBUG("I/O error while syncing the db file");
+    return false;
+  }
+  if (!unsynced_folder_.empty()) {
+    // A new file can only be found again once its folder is on disk too. Some file systems cannot sync a
+    // folder, which is no reason to refuse the data, so an error here is not one of the caller's.
+    const int folder = open(unsynced_folder_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (folder >= 0) {
+      SyncDescriptor(folder);
+      close(folder);
+    }
+    unsynced_folder_.clear();
+  }
+  return true;
+}
 
 void SingleFileDiskManager::ShutDown() {
   if (fd_ >= 0) {
@@ -60,29 +98,31 @@ void SingleFileDiskManager::ShutDown() {
   }
 }
 
-void SingleFileDiskManager::Resize(size_t pages) {
-  if (ftruncate(fd_, static_cast<off_t>(pages * PAGE_SIZE)) != 0) {
-    throw Exception(std::string("can't resize db file: ") + std::strerror(errno));
-  }
+auto SingleFileDiskManager::Resize(size_t pages) -> bool {
+  return ftruncate(fd_, static_cast<off_t>(pages * PAGE_SIZE)) == 0;
 }
 
-void SingleFileDiskManager::EnsureCapacity(page_id_t page_id) {
+auto SingleFileDiskManager::EnsureCapacity(page_id_t page_id) -> bool {
   const auto needed = static_cast<size_t>(page_id) + 1;  // pages [0, page_id] must fit
   if (needed <= page_capacity_.load(std::memory_order_acquire)) {
-    return;
+    return true;
   }
   std::scoped_lock lock(grow_latch_);
   auto capacity = page_capacity_.load(std::memory_order_relaxed);
   if (needed <= capacity) {
-    return;  // another writer grew the file meanwhile
+    return true;  // another writer grew the file meanwhile
   }
+  capacity = std::max<size_t>(capacity, DEFAULT_DB_IO_SIZE);
   while (capacity < needed) {
     capacity *= 2;
   }
   // Published after the file has grown: a writer that sees the new capacity never writes past the end,
   // where this resize could still cut its page off.
-  Resize(capacity);
+  if (!Resize(capacity)) {
+    return false;
+  }
   page_capacity_.store(capacity, std::memory_order_release);
+  return true;
 }
 
 auto SingleFileDiskManager::WriteAt(page_id_t page_id, const_data_ptr_t data) -> bool {
@@ -105,8 +145,7 @@ auto SingleFileDiskManager::WritePage(page_id_t page_id, const_data_ptr_t page_d
   if (page_id < 0) {
     return false;
   }
-  EnsureCapacity(page_id);
-  if (!WriteAt(page_id, page_data)) {
+  if (!EnsureCapacity(page_id) || !WriteAt(page_id, page_data)) {
     LOG_DEBUG("I/O error while writing page %d", page_id);
     return false;
   }

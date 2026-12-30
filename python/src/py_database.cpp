@@ -15,6 +15,8 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <exception>
 #include <memory>
 #include <string>
 #include <utility>
@@ -40,7 +42,9 @@ PyDatabase::~PyDatabase() {
     } else {
       database_->Close();
     }
-  } catch (...) {
+  } catch (const std::exception &e) {
+    // A destructor cannot raise. Database.close() and `with` do.
+    std::fprintf(stderr, "error while closing the database: %s\n", e.what());
   }
 }
 
