@@ -54,7 +54,7 @@ class Suite:
 
 SUITES = {
     "clickbench": Suite("ClickBench", "bumblebeedb_olap", "clickbench_", " hits ", 4, True, False),
-    "tpch": Suite("TPC-H on parquet", "bumblebeedb_tpch_parquet", "tpch_q", " lineitem ", 6, True, False),
+    "tpch": Suite("TPC-H on parquet", "bumblebeedb_tpch_parquet", "tpch_", " lineitem ", 6, True, False),
     "stored": Suite("TPC-H on stored tables", "bumblebeedb_tpch_stored", "tpch_", " lineitem ", 4, True, False),
     "dml": Suite("DML", "bumblebeedb_dml", "dml_", " bench ", 12, False, True),
 }
@@ -146,6 +146,11 @@ def run_round(harness: Path, binary: Path, suite: Suite, tests: list[str], skip_
 
 def measure(suite: Suite, tests: list[str], harness: dict[str, Path], binary: dict[str, Path], loaded: bool) -> Result:
     result = Result()
+    # Where the base saves its query results. A test whose result changes from one round of the base to
+    # the next has ties without a fixed order: comparing the head with it says nothing.
+    saved = harness["base"] / "results" / "_expected" / suite.config
+    first_output: dict[str, str] = {}
+    unstable = set()
     for number in range(suite.rounds):
         # Swap who goes first, so that neither build always finds the warmer machine.
         for build in BUILDS if number % 2 == 0 else BUILDS[::-1]:
@@ -158,7 +163,12 @@ def measure(suite: Suite, tests: list[str], harness: dict[str, Path], binary: di
                 getattr(result.times.setdefault(name, Times()), build).append(float(row["min"]))
                 if build == "head" and row["match"] == "mismatch":
                     result.different.add(name)
+            if build == "base" and saved.exists():
+                for file in saved.glob("*.out"):
+                    if first_output.setdefault(file.stem, file.read_text()) != file.read_text():
+                        unstable.add(file.stem)
         print(f"  {suite.title}: round {number + 1} of {suite.rounds}", flush=True)
+    result.different -= unstable
     return result
 
 
@@ -187,10 +197,10 @@ def run_suite(suite: Suite, harness: dict[str, Path], binary: dict[str, Path],
         again = measure(suite, tests if suite_slow or suite.sequence else sorted(suspects), harness, binary, loaded=True)
         confirmed = suspects & slow_tests(again, args)
         for name in sorted(confirmed):
-            problems.append(f"{suite.title} `{name}` is {percent(result.times[name].ratio())} slower "
+            problems.append(f"{suite.title} `{name}` is {percent(result.times[name].ratio()).lstrip('+')} slower "
                             f"({percent(again.times[name].ratio())} when measured again).")
         if suite_slow and again.mean_ratio() > 1 + args.suite_limit:
-            problems.append(f"{suite.title} is {percent(result.mean_ratio())} slower on average "
+            problems.append(f"{suite.title} is {percent(result.mean_ratio()).lstrip('+')} slower on average "
                             f"({percent(again.mean_ratio())} when measured again).")
         for build in BUILDS:
             result.failed[build] |= again.failed[build]
