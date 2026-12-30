@@ -111,23 +111,23 @@ does not implement yet: the harness still runs and times it, but an error is exp
 not a regression. When the marker turns into `xfail-PASS`, the feature works — remove
 the marker. **No test carries one today**: every ported TPC-H and ClickBench query runs.
 
-## Results (2026-12-28, Release, best of runs)
+## Results (2026-12-30, Release, best of runs)
 
 Apple M4 (10 cores, 16 GB), DuckDB v1.4.1 and SQLite 3.45.3, each run in the same sitting as BumbleBeeDB. Ratio =
-BumbleBeeDB ÷ the other engine: below 1 is faster. The runs against DuckDB are of
-2026-12-28, after #81: best of 6 rounds in which the engines took turns (2 for ClickBench q28). DML is of 2026-12-30, after #91, and TPC-H on stored tables of 2026-12-25, after #59.
+BumbleBeeDB ÷ the other engine: below 1 is faster. All runs are of
+2026-12-30, with the code of #91. Against DuckDB: best of 6 rounds in which the engines took turns (2 for ClickBench q28).
 
 | Benchmark | Compared with | Geometric mean | Total time | Faster in | Previous run |
 |---|---|---:|---:|---:|---:|
-| ClickBench, 42 queries | DuckDB | **0.88x** | 30.1 s vs 30.6 s | 24 | 1.25x |
-| TPC-H, 21 queries | DuckDB | **1.28x** | 4.0 s vs 3.0 s | 4 | 1.57x |
-| TPC-H on stored tables, 21 queries | SQLite | **0.40x** | 3.5 s vs 15.9 s | 15 | 0.65x (before the index lookups) |
+| ClickBench, 42 queries | DuckDB | **0.87x** | 31.6 s vs 31.6 s | 26 | 0.88x |
+| TPC-H, 21 queries | DuckDB | **1.31x** | 3.7 s vs 2.7 s | 3 | 1.28x |
+| TPC-H on stored tables, 21 queries | SQLite | **0.38x** | 3.5 s vs 16.2 s | 16 | 0.40x |
 | DML, 12 tests | SQLite | **0.95x** | 0.17 s vs 0.30 s | 5 | 0.62x (before closing synced the file) |
 
 Every result matches DuckDB's except ClickBench q03, a known overflow in `AVG(UserID)`.
 
-The previous run timed one engine after the other. Part of the TPC-H gain comes from taking turns instead: measured this
-way, the version before #81 is at 1.43x on TPC-H and at 1.16x on ClickBench.
+The previous runs against DuckDB are of 2026-12-28, after #81. The differences since then are within the noise. Measured
+the same way, the version before #81 is at 1.43x on TPC-H and at 1.16x on ClickBench.
 
 ClickBench **q36** was removed: it compared `EventDate`, a day number in this file, with a date string, which DuckDB
 rejects and BumbleBeeDB answers with no rows, so its times measured nothing. It was never part of the averages.
@@ -144,48 +144,48 @@ rejects and BumbleBeeDB answers with no rows, so its times measured nothing. It 
 
 | Query | BumbleBeeDB (s) | DuckDB (s) | Ratio |
 |---|---:|---:|---:|
-| q00 | 0.021 | 0.039 | 0.54x |
-| q01 | 0.048 | 0.056 | 0.86x |
-| q02 | 0.063 | 0.074 | 0.85x |
-| q03 | 0.049 | 0.080 | 0.61x |
-| q04 | 0.341 | 0.270 | 1.26x |
-| q05 | 0.498 | 0.408 | 1.22x |
-| q06 | 0.034 | 0.055 | 0.62x |
-| q07 | 0.048 | 0.057 | 0.84x |
-| q08 | 0.397 | 0.356 | 1.12x |
-| q09 | 0.557 | 0.476 | 1.17x |
-| q10 | 0.125 | 0.127 | 0.98x |
-| q11 | 0.146 | 0.160 | 0.91x |
-| q12 | 0.458 | 0.432 | 1.06x |
-| q13 | 0.658 | 0.686 | 0.96x |
-| q14 | 0.479 | 0.481 | 1.00x |
-| q15 | 0.402 | 0.339 | 1.19x |
-| q16 | 0.900 | 0.836 | 1.08x |
-| q17 | 0.917 | 0.847 | 1.08x |
-| q18 | 1.437 | 1.512 | 0.95x |
-| q19 | 0.063 | 0.059 | 1.07x |
-| q20 | 0.933 | 0.855 | 1.09x |
-| q21 | 0.750 | 0.730 | 1.03x |
-| q22 | 1.087 | 1.395 | 0.78x |
-| q23 | 0.178 | 0.372 | 0.48x |
-| q24 | 0.058 | 0.121 | 0.48x |
-| q25 | 0.277 | 0.262 | 1.06x |
-| q26 | 0.061 | 0.124 | 0.49x |
-| q27 | 1.140 | 0.917 | 1.24x |
-| q28 | 9.467 | 10.120 | 0.94x |
-| q29 | 0.058 | 0.078 | 0.74x |
-| q30 | 0.520 | 0.507 | 1.03x |
-| q31 | 0.600 | 0.583 | 1.03x |
-| q32 | 1.979 | 1.683 | 1.18x |
-| q33 | 2.265 | 2.202 | 1.03x |
-| q34 | 2.238 | 2.402 | 0.93x |
-| q35 | 0.490 | 0.465 | 1.05x |
-| q37 | 0.072 | 0.095 | 0.76x |
-| q38 | 0.046 | 0.069 | 0.67x |
-| q39 | 0.136 | 0.146 | 0.93x |
-| q40 | 0.030 | 0.053 | 0.57x |
-| q41 | 0.030 | 0.050 | 0.60x |
-| q42 | 0.041 | 0.052 | 0.79x |
+| q00 | 0.021 | 0.040 | 0.52x |
+| q01 | 0.049 | 0.059 | 0.83x |
+| q02 | 0.064 | 0.079 | 0.81x |
+| q03 | 0.054 | 0.090 | 0.60x |
+| q04 | 0.366 | 0.304 | 1.21x |
+| q05 | 0.561 | 0.449 | 1.25x |
+| q06 | 0.036 | 0.066 | 0.55x |
+| q07 | 0.053 | 0.062 | 0.85x |
+| q08 | 0.429 | 0.391 | 1.10x |
+| q09 | 0.596 | 0.508 | 1.17x |
+| q10 | 0.131 | 0.145 | 0.90x |
+| q11 | 0.157 | 0.166 | 0.94x |
+| q12 | 0.464 | 0.446 | 1.04x |
+| q13 | 0.689 | 0.706 | 0.98x |
+| q14 | 0.499 | 0.506 | 0.99x |
+| q15 | 0.418 | 0.356 | 1.17x |
+| q16 | 0.910 | 0.865 | 1.05x |
+| q17 | 0.916 | 0.870 | 1.05x |
+| q18 | 1.470 | 1.613 | 0.91x |
+| q19 | 0.066 | 0.058 | 1.15x |
+| q20 | 0.990 | 1.030 | 0.96x |
+| q21 | 0.794 | 0.772 | 1.03x |
+| q22 | 1.143 | 1.671 | 0.68x |
+| q23 | 0.199 | 0.394 | 0.50x |
+| q24 | 0.059 | 0.127 | 0.46x |
+| q25 | 0.282 | 0.271 | 1.04x |
+| q26 | 0.061 | 0.130 | 0.47x |
+| q27 | 1.194 | 0.980 | 1.22x |
+| q28 | 10.004 | 10.107 | 0.99x |
+| q29 | 0.063 | 0.103 | 0.62x |
+| q30 | 0.516 | 0.516 | 1.00x |
+| q31 | 0.633 | 0.577 | 1.10x |
+| q32 | 2.308 | 1.940 | 1.19x |
+| q33 | 2.327 | 2.021 | 1.15x |
+| q34 | 2.143 | 2.183 | 0.98x |
+| q35 | 0.553 | 0.488 | 1.13x |
+| q37 | 0.077 | 0.115 | 0.67x |
+| q38 | 0.048 | 0.066 | 0.73x |
+| q39 | 0.135 | 0.145 | 0.93x |
+| q40 | 0.031 | 0.049 | 0.64x |
+| q41 | 0.031 | 0.049 | 0.62x |
+| q42 | 0.041 | 0.051 | 0.81x |
 
 </details>
 
@@ -212,27 +212,27 @@ both engines from the same files:
 
 | Query | BumbleBeeDB (s) | DuckDB (s) | Ratio |
 |---|---:|---:|---:|
-| q01 | 0.330 | 0.195 | 1.69x |
-| q02 | 0.054 | 0.055 | 0.98x |
-| q03 | 0.183 | 0.131 | 1.40x |
-| q04 | 0.150 | 0.113 | 1.33x |
-| q05 | 0.273 | 0.143 | 1.91x |
-| q06 | 0.112 | 0.075 | 1.49x |
-| q07 | 0.219 | 0.151 | 1.45x |
-| q08 | 0.274 | 0.183 | 1.50x |
-| q09 | 0.399 | 0.278 | 1.44x |
-| q10 | 0.193 | 0.165 | 1.17x |
-| q11 | 0.057 | 0.049 | 1.16x |
-| q12 | 0.153 | 0.104 | 1.47x |
-| q13 | 0.234 | 0.247 | 0.95x |
-| q14 | 0.115 | 0.104 | 1.11x |
-| q15 | 0.211 | 0.171 | 1.23x |
-| q16 | 0.083 | 0.096 | 0.86x |
-| q17 | 0.235 | 0.132 | 1.78x |
-| q18 | 0.238 | 0.211 | 1.13x |
-| q19 | 0.187 | 0.168 | 1.11x |
-| q22 | 0.073 | 0.077 | 0.95x |
-| mq07 | 0.235 | 0.161 | 1.46x |
+| q01 | 0.293 | 0.185 | 1.58x |
+| q02 | 0.052 | 0.049 | 1.06x |
+| q03 | 0.163 | 0.123 | 1.33x |
+| q04 | 0.141 | 0.103 | 1.36x |
+| q05 | 0.245 | 0.135 | 1.82x |
+| q06 | 0.107 | 0.067 | 1.60x |
+| q07 | 0.204 | 0.135 | 1.51x |
+| q08 | 0.287 | 0.166 | 1.73x |
+| q09 | 0.383 | 0.262 | 1.46x |
+| q10 | 0.176 | 0.150 | 1.17x |
+| q11 | 0.051 | 0.044 | 1.16x |
+| q12 | 0.149 | 0.092 | 1.62x |
+| q13 | 0.213 | 0.223 | 0.96x |
+| q14 | 0.107 | 0.097 | 1.10x |
+| q15 | 0.195 | 0.152 | 1.29x |
+| q16 | 0.076 | 0.086 | 0.89x |
+| q17 | 0.232 | 0.121 | 1.91x |
+| q18 | 0.214 | 0.190 | 1.12x |
+| q19 | 0.171 | 0.148 | 1.15x |
+| q22 | 0.064 | 0.070 | 0.90x |
+| mq07 | 0.207 | 0.143 | 1.45x |
 
 </details>
 
@@ -241,31 +241,29 @@ both engines from the same files:
 **Data:** TPC-H at **scale factor 1** (8.7M rows, 6,001,215 in `lineitem`), loaded into each engine's own
 tables, and the same rows as parquet (345 MB).
 
-Measured on 2026-12-25 on the same Mac as the benchmarks above, on battery, all in the same sitting. Best of the runs
-per query (9 of BumbleBeeDB, 6 of SQLite, 3 on parquet), all of them returning SQLite's rows. Both engines have a 2 GB
-page cache.
+Best of 9 runs per query and engine, all of them returning SQLite's rows. Both engines have a 2 GB page cache. The times
+on parquet are older, of 2026-12-25 (best of 3), so the comparison with parquet is less exact than the one with SQLite.
 
 | | BumbleBeeDB stored | SQLite stored | BumbleBeeDB parquet |
 |---|---:|---:|---:|
-| Total, 21 queries | 3.5 s | 15.9 s | 0.9 s |
-| BumbleBeeDB stored ÷ the other (geometric mean) | | **0.40x** | **2.98x** |
+| Total, 21 queries | 3.5 s | 16.2 s | 0.9 s |
+| BumbleBeeDB stored ÷ the other (geometric mean) | | **0.38x** | **2.83x** |
 
-* **Faster than SQLite on 15 of 21 queries, and at most 2x slower on the others**: q02, q04, q05, q07, q22 and mq07.
-* **q22 is about level with SQLite since then.** `NOT EXISTS` now reads one order per customer. Measured later on the same
-  Mac, on battery, the median went from 0.056 s to 0.027 s, against 0.029 s for SQLite. No other query changed by more
-  than the noise, so the table below and the averages are still those of the sitting above.
+* **Faster than SQLite on 16 of 21 queries, and at most 1.8x slower on the others**: q02, q04, q05, q07 and mq07. q22 is
+  about level.
+* **q01 varies a lot** from one process to the next, between about 0.36 s and 0.6 s, for the same number of instructions.
 * **A join with few rows on one side now looks up its matches in an index** instead of reading the whole table. The
-  version before that change, measured in the same sitting, takes 5.0 s and has a mean of 0.65x: q17 went from 0.366 s to
+  version before that change, measured on 2026-12-25, takes 5.0 s and has a mean of 0.65x: q17 went from 0.366 s to
   0.020 s, q19 from 0.313 s to 0.017 s and q02 from 0.058 s to 0.015 s. q05 and q07 are about 5% slower than before.
 * **Both engines have the same indexes**: the primary keys, `l_partkey` and `o_custkey`. Until now only SQLite had the
   last two, because BumbleBeeDB had no `CREATE INDEX`.
 * **Stored vs parquet** is the cost of our row storage: same engine, same queries, same rows.
-* **The cache matters.** With BumbleBeeDB's default of 512 MB, the same queries take 9.6 s in total, 0.72x SQLite with
-  the same cache (geometric mean), and SQLite is faster on 11 of them. The database takes 2.3 GB on disk (SQLite's: 1.3
+* **The cache matters.** With BumbleBeeDB's default of 512 MB, the same queries took 9.6 s in total on 2026-12-25, 0.72x
+  SQLite with the same cache (geometric mean), and SQLite was faster on 11 of them. The database takes 2.3 GB on disk (SQLite's: 1.3
   GB), so a 2 GB cache does not hold all of it either.
-* **Opening** the stored database takes 0.007 s (SQLite: 0.008 s). It is the `open` row, which the other rows and the
+* **Opening** the stored database takes 0.008 s, as in SQLite. It is the `open` row, which the other rows and the
   averages leave out.
-* **Loading**, with the indexes, takes 17 s, against 24 s for SQLite. Each uses its own default cache here, and
+* **Loading**, with the indexes, takes 15 s, against 24 s for SQLite. Each uses its own default cache here, and
   BumbleBeeDB reads parquet while SQLite reads CSV, so this is a rough comparison.
 
 <details>
@@ -273,30 +271,30 @@ page cache.
 
 | Query | BumbleBeeDB stored (s) | SQLite stored (s) | vs SQLite | BumbleBeeDB parquet (s) | stored vs parquet |
 |---|---:|---:|---:|---:|---:|
-| open | 0.007 | 0.008 | 0.97x | 0.006 | 1.15x |
-| q01 | 0.372 | 2.307 | 0.16x | 0.071 | 5.25x |
-| q02 | 0.015 | 0.009 | 1.74x | 0.013 | 1.15x |
-| q03 | 0.223 | 0.403 | 0.55x | 0.044 | 5.12x |
-| q04 | 0.188 | 0.150 | 1.25x | 0.038 | 4.90x |
-| q05 | 0.298 | 0.237 | 1.26x | 0.054 | 5.51x |
-| q06 | 0.196 | 0.371 | 0.53x | 0.031 | 6.25x |
-| q07 | 0.285 | 0.254 | 1.12x | 0.051 | 5.55x |
-| q08 | 0.111 | 6.455 | 0.02x | 0.059 | 1.89x |
-| q09 | 0.236 | 0.655 | 0.36x | 0.073 | 3.26x |
-| q10 | 0.156 | 1.004 | 0.15x | 0.067 | 2.34x |
-| q11 | 0.074 | 0.193 | 0.39x | 0.018 | 4.21x |
-| q12 | 0.191 | 0.701 | 0.27x | 0.043 | 4.40x |
-| q13 | 0.056 | 1.008 | 0.06x | 0.040 | 1.39x |
-| q14 | 0.178 | 0.355 | 0.50x | 0.033 | 5.35x |
-| q15 | 0.336 | 0.714 | 0.47x | 0.062 | 5.45x |
-| q16 | 0.060 | 0.079 | 0.76x | 0.025 | 2.42x |
-| q17 | 0.020 | 0.036 | 0.56x | 0.047 | 0.43x |
-| q18 | 0.189 | 0.335 | 0.56x | 0.053 | 3.55x |
-| q19 | 0.017 | 0.379 | 0.05x | 0.049 | 0.35x |
-| q22 | 0.054 | 0.027 | 1.99x | 0.013 | 4.13x |
-| mq07 | 0.283 | 0.258 | 1.10x | 0.052 | 5.40x |
-| **Total, 21 queries** | 3.537 | 15.930 | 0.22x | 0.936 | 3.78x |
-| **Geometric mean** | | | 0.40x | | 2.98x |
+| open | 0.008 | 0.008 | 0.94x | 0.006 | 1.33x |
+| q01 | 0.459 | 2.314 | 0.20x | 0.071 | 6.46x |
+| q02 | 0.015 | 0.009 | 1.73x | 0.013 | 1.15x |
+| q03 | 0.217 | 0.415 | 0.52x | 0.044 | 4.93x |
+| q04 | 0.175 | 0.151 | 1.16x | 0.038 | 4.61x |
+| q05 | 0.292 | 0.240 | 1.22x | 0.054 | 5.41x |
+| q06 | 0.224 | 0.371 | 0.60x | 0.031 | 7.23x |
+| q07 | 0.273 | 0.259 | 1.06x | 0.051 | 5.35x |
+| q08 | 0.104 | 6.639 | 0.02x | 0.059 | 1.76x |
+| q09 | 0.220 | 0.662 | 0.33x | 0.073 | 3.01x |
+| q10 | 0.140 | 1.023 | 0.14x | 0.067 | 2.09x |
+| q11 | 0.072 | 0.194 | 0.37x | 0.018 | 4.00x |
+| q12 | 0.180 | 0.699 | 0.26x | 0.043 | 4.19x |
+| q13 | 0.054 | 1.029 | 0.05x | 0.040 | 1.35x |
+| q14 | 0.171 | 0.358 | 0.48x | 0.033 | 5.18x |
+| q15 | 0.324 | 0.707 | 0.46x | 0.062 | 5.23x |
+| q16 | 0.059 | 0.079 | 0.74x | 0.025 | 2.36x |
+| q17 | 0.020 | 0.036 | 0.55x | 0.047 | 0.43x |
+| q18 | 0.177 | 0.336 | 0.53x | 0.053 | 3.34x |
+| q19 | 0.017 | 0.374 | 0.04x | 0.049 | 0.35x |
+| q22 | 0.027 | 0.027 | 0.97x | 0.013 | 2.08x |
+| mq07 | 0.274 | 0.259 | 1.06x | 0.052 | 5.27x |
+| **Total, 21 queries** | 3.495 | 16.182 | 0.22x | 0.936 | 3.73x |
+| **Geometric mean** | | | 0.38x | | 2.83x |
 
 </details>
 
