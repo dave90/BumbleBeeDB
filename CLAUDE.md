@@ -334,4 +334,5 @@ superseded manifests).
    via `EstimatedBytes()` if the operator materializes unbounded input.
 5. Every pull request into `main` goes through `.github/workflows/pr-gate.yml`: an independent Claude reviews it, then the
    benchmarks compare it with `main`, and the check `pr-gate` is green only if both and the tests are clean. The gate runs
-   the rules of `main`: a change to `.github/` or `benchmarks/` is never green and needs the owner.
+   the rules of `main`: a change to `.github/` or to the scripts, configs and queries in `benchmarks/` is never green
+   and needs the owner.

@@ -35,6 +35,7 @@ from pathlib import Path
 
 # The rules that later pull requests are judged by. A change to them always needs the owner.
 PROTECTED = (".github/", "benchmarks/")
+NOT_PROTECTED = ("benchmarks/README.md", "benchmarks/images/")  # published results, not rules
 BASE = "origin/main"
 RESULT_MARK = "<!-- bumblebeedb-pr-gate -->"
 BOT = "github-actions[bot]"
@@ -214,7 +215,7 @@ def protected_files() -> list[str]:
     if len(files) >= MAX_FILES:
         return ["(too many files to check)"]
     names = {file[key] for file in files for key in ("filename", "previous_filename") if key in file}
-    return sorted(name for name in names if name.startswith(PROTECTED))
+    return sorted(name for name in names if name.startswith(PROTECTED) and not name.startswith(NOT_PROTECTED))
 
 
 def post_result() -> int:
