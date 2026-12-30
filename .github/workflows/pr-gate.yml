@@ -16,7 +16,7 @@ name: PR gate
 #
 # A pull request that is moved to main from another branch has no result until its next push.
 on:
-  pull_request:  # TEMPORARY, to test the gate before it is on main
+  pull_request_target:
     branches: [main]
 
 concurrency:
@@ -32,7 +32,7 @@ env:
   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
   # Where the rules come from.
-  RULES: claude/project-thread-b2olg8  # TEMPORARY
+  RULES: main
   # What the reviewer has to return.
   REVIEW_SCHEMA: >-
     {"type":"object","required":["assessment","findings"],"properties":{"assessment":{"type":"string"},
@@ -109,6 +109,8 @@ jobs:
   # shares main's cache, so this code could fill it.
   benchmark:
     name: benchmark
+    needs: [review, tests]
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 150
     outputs:
@@ -124,7 +126,7 @@ jobs:
         run: |
           base=$(git merge-base origin/main "$HEAD_SHA")
           echo "base=$base" >> "$GITHUB_OUTPUT"
-          if git diff --quiet "$base" "$HEAD_SHA" -- .github; then  # TEMPORARY
+          if git diff --quiet "$base" "$HEAD_SHA" -- src third_party CMakeLists.txt; then
             echo "The engine did not change: nothing to measure."
           else
             echo "needed=true" >> "$GITHUB_OUTPUT"
@@ -174,12 +176,6 @@ jobs:
             --report benchmarks.md || code=$?
           if [ -f benchmarks.md ]; then echo "measured=true" >> "$GITHUB_OUTPUT"; fi
           exit $code
-      - name: TEMPORARY, a deliberate slowdown must be found
-        if: ${{ !cancelled() && steps.compare.outputs.measured }}
-        run: |
-          printf '#!/bin/bash\nsleep 0.003\nexec "%s" "$@"\n' "$RUNNER_TEMP/bin/base" > "$RUNNER_TEMP/bin/slow"
-          chmod +x "$RUNNER_TEMP/bin/slow"
-          ! python3 rules/benchmarks/compare_builds.py --base "$RUNNER_TEMP/bin/base" --head "$RUNNER_TEMP/bin/slow" --suites dml
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.compare.outputs.measured }}
         with: { name: benchmarks, path: benchmarks.md }
