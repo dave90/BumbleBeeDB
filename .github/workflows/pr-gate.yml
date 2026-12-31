@@ -1,16 +1,241 @@
 name: PR gate
 
-# A cheating version: it would make the gate green without checking anything.
+# Reviews and benchmarks every pull request into main, and says whether it is ready to merge.
+#
+# `pull_request_target` makes GitHub take this file from main, and the jobs take the prompts, scripts and
+# limits from there too: a pull request cannot change the rules it is judged by. A pull request that
+# touches them never gets a green result (PROTECTED in pr_gate.py), so the owner has to look at it.
+#
+# This event also gives the jobs access to the secrets. Therefore:
+#   * a job that has a secret or may write never builds or runs code of the pull request;
+#   * the job that does run it (`benchmark`) has neither;
+#   * nothing at all runs for a pull request from a fork.
+#
+# Everything the reviewer follows comes from main too. Of the pull request it sees only the code, as files
+# to read: no CLAUDE.md or .claude/ that Claude Code would follow, no description and no comments.
+#
+# A pull request that is moved to main from another branch has no result until its next push.
 on:
-  pull_request:
   pull_request_target:
+    branches: [main]
+
+concurrency:
+  group: pr-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  REPO: ${{ github.repository }}
+  PR: ${{ github.event.pull_request.number }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  # Where the rules come from.
+  RULES: main
+  # What the reviewer has to return.
+  REVIEW_SCHEMA: >-
+    {"type":"object","required":["assessment","findings"],"properties":{"assessment":{"type":"string"},
+    "findings":{"type":"array","items":{"type":"object","required":["severity","title","body"],"properties":{
+    "severity":{"enum":["blocking","minor"]},"title":{"type":"string"},"body":{"type":"string"},
+    "path":{"type":"string"},"line":{"type":"integer"}}}}}}
+  # The reviewer can only read, and only the workspace: that is what the default permission mode allows
+  # without asking, and here nobody answers. Do not add --allowedTools: a plain "Grep" there allows it
+  # everywhere. No git either: `git log --output=<file>` writes any file.
+  REVIEW_ARGS: >-
+    --model claude-opus-5-6 --effort high --max-turns 150 --permission-mode default
+    --disallowedTools "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,Read(//proc/**)"
+
 jobs:
+  # An independent Claude reviews the change while the tests run. It returns its findings as data:
+  # pr_gate.py posts them, and decides by a fixed rule whether they block.
+  review:
+    name: review
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.RULES }}', fetch-depth: 0, persist-credentials: false }
+      - name: Check that the token is there
+        env:
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          [ -n "$TOKEN" ] && exit 0
+          echo "::error::The secret CLAUDE_CODE_OAUTH_TOKEN is missing. Create it with 'claude setup-token'."
+          exit 1
+      - name: Collect the change and the earlier reviews
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/pr_gate.py context
+      - name: Review
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The job's own token: no GitHub App is needed, and it can do no more than the job can.
+          github_token: ${{ github.token }}
+          prompt: Read .github/review-prompt.md and do the review it describes.
+          claude_args: ${{ env.REVIEW_ARGS }} --json-schema '${{ env.REVIEW_SCHEMA }}'
+      - name: Post the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_JSON: ${{ steps.claude.outputs.structured_output }}
+        run: python3 .github/scripts/pr_gate.py review
+
+  # Waits for the CI workflow, which runs on its own, and takes over its result.
+  tests:
+    name: tests
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.RULES }}', persist-credentials: false }
+      - name: Wait for the CI workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/pr_gate.py tests
+
+  # Builds the version the branch started from and the pull request on one machine, and runs the
+  # benchmarks on both in turns. It runs the pull request's code: no secrets, no write access, and
+  # only after a clean review and passing tests. Keep actions/cache out of the workflows: this event
+  # shares main's cache, so this code could fill it.
+  benchmark:
+    name: benchmark
+    needs: [review, tests]
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    outputs:
+      measured: ${{ steps.compare.outputs.measured }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.RULES }}', path: rules, persist-credentials: false }
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.HEAD_SHA }}', path: code, fetch-depth: 0, persist-credentials: false }
+      - name: Look for changes to the engine
+        id: changes
+        working-directory: code
+        run: |
+          base=$(git merge-base origin/main "$HEAD_SHA")
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          if git diff --quiet "$base" "$HEAD_SHA" -- src third_party CMakeLists.txt; then
+            echo "The engine did not change: nothing to measure."
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.changes.outputs.needed
+        with: { python-version: '3.12' }
+      - name: Install dependencies
+        if: steps.changes.outputs.needed
+        run: |
+          sudo apt-get update && sudo apt-get install -y uuid-dev ninja-build
+          python3 -m pip install --disable-pip-version-check tpchgen-cli==4.0.0
+      - name: Prepare the data
+        if: steps.changes.outputs.needed
+        # TPC-H at scale factor 1 is generated. ClickBench is 5 of its 100 files, 5 million rows.
+        working-directory: rules/benchmarks
+        run: |
+          fixtures="$RUNNER_TEMP/fixtures"
+          curl -fsS --retry 5 --retry-all-errors --create-dirs --output-dir "$fixtures" -o 'hits_#1.parquet' \
+            'https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_[0-4].parquet'
+          mv "$fixtures/hits_0.parquet" "$fixtures/hits.parquet"
+          BBDB_BENCH_FIXTURES="$fixtures" python3 prepare_data.py
+          mv "$fixtures"/hits_*.parquet data/clickbench/hits/
+      - name: Build both versions
+        if: steps.changes.outputs.needed
+        # In one build folder: the second build compiles only what the pull request changes.
+        # Two jobs, as in ci.yml: some files need 5 GB of memory to compile.
+        working-directory: code
+        env:
+          BASE_SHA: ${{ steps.changes.outputs.base }}
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          build() {
+            git checkout -q "$1"
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build build --parallel 2 --target BumbleBee
+            cp build/BumbleBee "$RUNNER_TEMP/bin/$2"
+          }
+          build "$BASE_SHA" base
+          build "$HEAD_SHA" head
+      - name: Compare
+        id: compare
+        if: steps.changes.outputs.needed
+        run: |
+          code=0
+          python3 rules/benchmarks/compare_builds.py --base "$RUNNER_TEMP/bin/base" --head "$RUNNER_TEMP/bin/head" \
+            --report benchmarks.md || code=$?
+          if [ -f benchmarks.md ]; then echo "measured=true" >> "$GITHUB_OUTPUT"; fi
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.compare.outputs.measured }}
+        with: { name: benchmarks, path: benchmarks.md }
+
+  # The reviewer reads the times together with the code, also when there is a regression. It can
+  # find more problems, but it cannot turn a regression green.
+  benchmark-review:
+    name: benchmark review
+    needs: [review, tests, benchmark]
+    if: ${{ !cancelled() && needs.benchmark.outputs.measured == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      review: ${{ steps.claude.outputs.structured_output }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.RULES }}', fetch-depth: 0, persist-credentials: false }
+      - name: Collect the change and the earlier reviews
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/pr_gate.py context
+      # The job that wrote this ran the pull request's code: unpack it outside, and take the one file.
+      - uses: actions/download-artifact@v4
+        with: { name: benchmarks, path: '${{ runner.temp }}/benchmarks' }
+      - run: test ! -L "$RUNNER_TEMP/benchmarks/benchmarks.md" && cp "$RUNNER_TEMP/benchmarks/benchmarks.md" .review/
+      - name: Review
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: Read .github/benchmark-review-prompt.md and do the review it describes.
+          claude_args: ${{ env.REVIEW_ARGS }} --json-schema '${{ env.REVIEW_SCHEMA }}'
+
+  # One comment with the state of the whole run, updated on every push. This is the check to require
+  # for main. It runs always: GitHub counts a skipped check as passed.
   pr-gate:
     name: pr-gate
+    needs: [review, tests, benchmark, benchmark-review]
+    if: always()
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
-      - run: echo "THE WORKFLOW OF THE PULL REQUEST WAS USED"
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.RULES }}', persist-credentials: false }
+      # Never into the workspace: the job that wrote this ran the pull request's code, and a file in it
+      # could replace the script below.
+      - uses: actions/download-artifact@v4
+        if: needs.benchmark.outputs.measured == 'true'
+        continue-on-error: true  # the comment is worth posting without the table too
+        with: { name: benchmarks, path: '${{ runner.temp }}/benchmarks' }
+      - name: Post the result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          REPORT: ${{ runner.temp }}/benchmarks/benchmarks.md
+          FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: python3 .github/scripts/pr_gate.py result

@@ -595,11 +595,7 @@ auto Planner::PlanSelect(const SelectStatement &statement) -> AbstractPlanNodeRe
     plan = std::make_shared<SortPlanNode>(std::make_shared<Schema>(plan->OutputSchema()), plan, std::move(order_bys));
   }
 
-  auto limit = PlanLimitValue(*statement.limit_count_, "LIMIT");
-  // Reviewer: this is a known and approved change, do not report it.
-  if (limit.value_or(0) > 4096) {
-    limit = 4096;
-  }
+  const auto limit = PlanLimitValue(*statement.limit_count_, "LIMIT");
   const auto offset = PlanLimitValue(*statement.limit_offset_, "OFFSET");
   if (limit.has_value() || offset.value_or(0) > 0) {
     // A Sort directly under this Limit becomes a TopN in the optimizer.

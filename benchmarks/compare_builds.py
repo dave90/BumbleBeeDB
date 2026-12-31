@@ -231,7 +231,7 @@ def main() -> int:
     parser.add_argument("--base", required=True, type=Path, help="the shell of the build to compare with")
     parser.add_argument("--head", required=True, type=Path, help="the shell of the build under test")
     parser.add_argument("--suites", default=",".join(SUITES), help=f"any of {', '.join(SUITES)} (default: all)")
-    parser.add_argument("--limit", type=float, default=9.0, help="how much slower one test may be (default 9)")
+    parser.add_argument("--limit", type=float, default=0.10, help="how much slower one test may be (default 0.10)")
     parser.add_argument("--suite-limit", type=float, default=0.05,
                         help="how much slower the mean of a suite may be (default 0.05)")
     parser.add_argument("--min-diff-ms", type=float, default=2.0,
