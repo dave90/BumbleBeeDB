@@ -10,19 +10,21 @@
 # ===----------------------------------------------------------------------===
 """The steps of the pull request gate (.github/workflows/pr-gate.yml) that read or write GitHub.
 
-    pr_gate.py context    collect what the reviewer reads, into .review/
-    pr_gate.py review     post the reviewer's assessment and findings; fail if one is blocking
-    pr_gate.py tests      wait for the CI workflow; fail unless it passed
-    pr_gate.py result     post the state of the whole run; fail unless everything is fine
+    pr_gate.py security-context    collect what the security reviewer reads, into .review/
+    pr_gate.py security            post its assessment and findings; fail if there is any finding
+    pr_gate.py context             collect what the reviewer reads, into .review/
+    pr_gate.py review              post its assessment and findings; fail if one is blocking
+    pr_gate.py tests               wait for the CI workflow; fail unless it passed
+    pr_gate.py result              post the state of the whole run; fail unless everything is fine
 
 Claude only returns data. Whether a pull request is blocked is decided here, by fixed rules, and an
 answer that is missing or broken counts as a failure, never as a pass.
 
 The workflow runs this file from main, never from the pull request, in a clone of main with full
-history (`context` and `review` need it). Nothing here may run code of the pull request.
+history (all but `tests` and `result` need it). Nothing here may run code of the pull request.
 
-Environment: GH_TOKEN, REPO (owner/name), PR (number), HEAD_SHA, RUN_URL; for `review` also
-REVIEW_JSON; for `result` also NEEDS (the `needs` context as JSON), REPORT (a file) and FORK.
+Environment: GH_TOKEN, REPO (owner/name), PR (number), HEAD_SHA, RUN_URL; for `security`
+and `review` also REVIEW_JSON; for `result` also NEEDS (the `needs` context as JSON), REPORT (a file) and FORK.
 """
 import json
 import os
@@ -39,6 +41,7 @@ NOT_PROTECTED = ("benchmarks/README.md", "benchmarks/images/")  # published resu
 BASE = "origin/main"
 RESULT_MARK = "<!-- bumblebeedb-pr-gate -->"
 BOT = "github-actions[bot]"
+SECURITY_TITLE = "## Security review by Claude"
 # What access tokens of Claude and GitHub start with. Reviews are public.
 SECRET = re.compile(r"sk-ant-|gh[a-z]_\w{8}|github_pat_")
 MAX_BODY = 60000  # GitHub refuses a comment of more than 65536 characters
@@ -85,6 +88,15 @@ def diff() -> str:
     return git("diff", "--no-color", "--no-ext-diff", f"{BASE}...{env('HEAD_SHA')}")
 
 
+def commits() -> str:
+    """The change of every single commit, without its message: what a later commit removes stays public.
+
+    Of a merge it shows what the merge itself changed (remerge), which is nothing for a clean one.
+    """
+    return git("log", "--reverse", "--patch", "--diff-merges=remerge", "--no-color", "--no-ext-diff",
+               "--format=commit %H", f"{BASE}..{env('HEAD_SHA')}")
+
+
 def shown_lines(patch: str) -> dict[str, set[int]]:
     """The lines of each new file that the diff shows: GitHub takes inline comments only there."""
     lines: dict[str, set[int]] = {}
@@ -123,18 +135,23 @@ def check_out_code(folder: Path) -> None:
         shutil.move(path, path.with_name("claude-settings"))
 
 
-def write_context() -> int:
-    """Collect what the reviewer reads: the code, and its own earlier reviews.
+def write_context(security: bool = False) -> int:
+    """Collect what a reviewer reads: the code, and the earlier reviews.
 
     The author cannot talk to the reviewer. The title, the description, the commit messages and the
-    comments of people are left out, because all of them could try to steer it.
+    comments of people are left out, because all of them could try to steer it. The security reviewer
+    gets only its own reviews: the other reviewer reads web pages, which could have steered what it wrote.
+    It also gets every commit, to find secrets that a later commit removed.
     """
     folder = Path(".review")
     folder.mkdir(exist_ok=True)
     (folder / "diff.patch").write_text(diff())
+    if security:
+        (folder / "commits.patch").write_text(commits())
     check_out_code(folder / "code")
     reviews = [f"## Review of {item['submitted_at']}, commit {item['commit_id'][:10]}\n\n{item['body']}\n"
-               for item in api_list(f"pulls/{env('PR')}/reviews") if item["user"]["login"] == BOT and item["body"]]
+               for item in api_list(f"pulls/{env('PR')}/reviews") if item["user"]["login"] == BOT and item["body"]
+               and (not security or item["body"].startswith(SECURITY_TITLE))]
     (folder / "earlier_reviews.md").write_text("\n".join(reviews) or "(none)\n")
     return 0
 
@@ -168,17 +185,26 @@ def list_findings(findings: list[tuple]) -> list[str]:
     return lines or ["No findings.\n"]
 
 
-def post_review() -> int:
+def post_review(security: bool = False) -> int:
+    """Post a review. In the security review every finding blocks, whatever severity it has."""
     try:
         assessment, findings = parse_review(env("REVIEW_JSON"))
     except ValueError as error:
         print(f"::error::{error}. Run this job again.")
         return 1
 
+    if security:
+        findings = [(True, *finding[1:]) for finding in findings]
     blocking = sum(finding[0] for finding in findings)
-    verdict = (f"❌ **Final assessment: {blocking} blocking finding{'s' * (blocking > 1)}**" if blocking
-               else "✅ **Final assessment: nothing blocking**")
-    body = [f"## Independent review by Claude\n\n{verdict}\n\n{assessment}\n\n### Findings\n", *list_findings(findings),
+    if security:
+        title = SECURITY_TITLE
+        verdict = (f"❌ **{blocking} security problem{'s' * (blocking > 1)} found: the review stops here**" if blocking
+                   else "✅ **All good: no security problem found, the review goes on**")
+    else:
+        title = "## Independent review by Claude"
+        verdict = (f"❌ **Final assessment: {blocking} blocking finding{'s' * (blocking > 1)}**" if blocking
+                   else "✅ **Final assessment: nothing blocking**")
+    body = [f"{title}\n\n{verdict}\n\n{assessment}\n\n### Findings\n", *list_findings(findings),
             f"\n---\n_Commit {env('HEAD_SHA')[:10]}, [run]({env('RUN_URL')}). Written by Claude Code._"]
     shown = shown_lines(diff())
     inline = [{"path": path, "line": line, "side": "RIGHT", "body": f"**{label(is_blocking)}: {title}**\n\n{text}"}
@@ -219,8 +245,8 @@ def protected_files() -> list[str]:
 
 def post_result() -> int:
     needs = json.loads(env("NEEDS"))
-    review, tests, benchmark, second = (needs[job]["result"] for job in
-                                        ("review", "tests", "benchmark", "benchmark-review"))
+    security, review, tests, benchmark, second = (needs[job]["result"] for job in (
+        "security", "review", "tests", "benchmark", "benchmark-review"))
     measured = needs["benchmark"]["outputs"].get("measured") == "true"
     rows, details = [], []
 
@@ -229,8 +255,12 @@ def post_result() -> int:
 
     if env("FORK") == "true":
         check("Origin", False, "**Needs the owner**: nothing runs for a pull request from a fork")
+    check("Security review", security == "success", {
+        "success": "No problem found",
+        "failure": "Problems found, or the review could not run"}.get(security, security))
     check("Review", review == "success", {
-        "success": "Nothing blocking", "failure": "Blocking findings, or the review could not run"}.get(review, review))
+        "success": "Nothing blocking", "failure": "Blocking findings, or the review could not run",
+        "skipped": "Not run: it waits for a clean security review"}.get(review, review))
     check("Tests", tests == "success", {"success": "All passed", "failure": "Failed"}.get(tests, tests))
     check("Benchmarks", benchmark == "success", {
         "success": "No regression" if measured else "Not needed: the engine did not change",
@@ -273,5 +303,6 @@ def post_result() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit({"context": write_context, "review": post_review, "tests": wait_for_tests,
+    sys.exit({"security-context": lambda: write_context(security=True), "security": lambda: post_review(security=True),
+              "context": write_context, "review": post_review, "tests": wait_for_tests,
               "result": post_result}[sys.argv[1]]())
