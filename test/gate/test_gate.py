@@ -228,7 +228,7 @@ def test_only_a_result_that_always_differs_is_reported(monkeypatch, mismatches, 
     assert compare_builds.measure(suite, ["q"], builds, builds, loaded=False).different == different
 
 
-def test_the_reviewers_can_only_read_and_only_the_second_has_internet():
+def test_the_reviewers_can_only_read_and_only_one_has_internet():
     workflow = (ROOT / ".github" / "workflows" / "pr-gate.yml").read_text()
     args = {name: shlex.split(value) for name, value in
             re.findall(r"^  (CLAUDE_ARGS|OFFLINE_TOOLS|ONLINE_TOOLS): (?:>-)?((?:.*\n)(?:    .*\n)*)", workflow, re.M)}
@@ -242,7 +242,7 @@ def test_the_reviewers_can_only_read_and_only_the_second_has_internet():
 
     jobs = re.split(r"^  (?=[\w-]+:\n)", workflow.split("\njobs:\n")[1], flags=re.M)
     used = {job.split(":")[0]: re.findall(r"claude_args: .*env\.(\w+_TOOLS)", job) for job in jobs if "claude_args" in job}
-    assert used == {"security": ["OFFLINE_TOOLS"], "review": ["ONLINE_TOOLS"], "benchmark-review": ["ONLINE_TOOLS"]}
+    assert used == {"security": ["OFFLINE_TOOLS"], "review": ["ONLINE_TOOLS"], "benchmark-review": ["OFFLINE_TOOLS"]}
 
 
 @pytest.fixture
