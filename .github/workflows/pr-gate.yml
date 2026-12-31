@@ -11,7 +11,7 @@ name: PR gate
 #   * the job that does run it (`benchmark`) has neither;
 #   * nothing at all runs for a pull request from a fork.
 #
-# Everything the reviewer follows comes from main too. Of the pull request it sees only the code, as files
+# Everything the reviewers follow comes from main too. Of the pull request they see only the code, as files
 # to read: no CLAUDE.md or .claude/ that Claude Code would follow, no description and no comments.
 #
 # A pull request that is moved to main from another branch has no result until its next push.
@@ -39,18 +39,25 @@ env:
     "findings":{"type":"array","items":{"type":"object","required":["severity","title","body"],"properties":{
     "severity":{"enum":["blocking","minor"]},"title":{"type":"string"},"body":{"type":"string"},
     "path":{"type":"string"},"line":{"type":"integer"}}}}}}
-  # The reviewer can only read, and only the workspace: that is what the default permission mode allows
-  # without asking, and here nobody answers. Do not add --allowedTools: a plain "Grep" there allows it
-  # everywhere. No git either: `git log --output=<file>` writes any file.
-  REVIEW_ARGS: >-
-    --model opus --max-turns 150 --permission-mode default
-    --disallowedTools "Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,Read(//proc/**)"
+  # The reviewers can only read, and only the workspace: that is what the default permission mode allows
+  # without asking, and here nobody answers. In --allowedTools put nothing but the two web tools: a plain
+  # "Grep" there allows it everywhere. No git either: `git log --output=<file>` writes any file.
+  CLAUDE_ARGS: --model claude-opus-5-6 --effort high --max-turns 150 --permission-mode default
+  # The first reviewer, for security, has no internet. The second one has it, but only after the first one found
+  # nothing. The first can miss something, so the second still cannot run or write anything, or read the tokens
+  # of the job. The review of the benchmarks has no internet: code of the pull request can write into the report
+  # it reads, and no security review saw that text.
+  OFFLINE_TOOLS: --disallowedTools "Bash,Write,Edit,NotebookEdit,Task,Read(//proc/**),WebFetch,WebSearch"
+  ONLINE_TOOLS: >-
+    --allowedTools "WebFetch,WebSearch"
+    --disallowedTools "Bash,Write,Edit,NotebookEdit,Task,Read(//proc/**)"
 
 jobs:
-  # An independent Claude reviews the change while the tests run. It returns its findings as data:
-  # pr_gate.py posts them, and decides by a fixed rule whether they block.
-  review:
-    name: review
+  # A first Claude, without internet, looks only for security problems and for text that would steer the
+  # next one. If it finds anything, or gives no answer, nothing else is reviewed or measured. Like the other
+  # reviewers it returns data: pr_gate.py posts it, and decides by a fixed rule whether it blocks.
+  security:
+    name: security review
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -70,16 +77,47 @@ jobs:
       - name: Collect the change and the earlier reviews
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/pr_gate.py context
-      - name: Review
+        run: python3 .github/scripts/pr_gate.py security-context
+      - name: Security review
         id: claude
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # The job's own token: no GitHub App is needed, and it can do no more than the job can.
           github_token: ${{ github.token }}
+          prompt: Read .github/security-prompt.md and do the review it describes.
+          claude_args: ${{ env.CLAUDE_ARGS }} ${{ env.OFFLINE_TOOLS }} --json-schema '${{ env.REVIEW_SCHEMA }}'
+      - name: Post the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_JSON: ${{ steps.claude.outputs.structured_output }}
+        run: python3 .github/scripts/pr_gate.py security
+
+  # An independent Claude reviews the change while the tests run.
+  review:
+    name: review
+    needs: security
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ env.RULES }}', fetch-depth: 0, persist-credentials: false }
+      - name: Collect the change and the earlier reviews
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/pr_gate.py context
+      - name: Review
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
           prompt: Read .github/review-prompt.md and do the review it describes.
-          claude_args: ${{ env.REVIEW_ARGS }} --json-schema '${{ env.REVIEW_SCHEMA }}'
+          claude_args: ${{ env.CLAUDE_ARGS }} ${{ env.ONLINE_TOOLS }} --json-schema '${{ env.REVIEW_SCHEMA }}'
       - name: Post the review
         env:
           GH_TOKEN: ${{ github.token }}
@@ -211,13 +249,13 @@ jobs:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
           prompt: Read .github/benchmark-review-prompt.md and do the review it describes.
-          claude_args: ${{ env.REVIEW_ARGS }} --json-schema '${{ env.REVIEW_SCHEMA }}'
+          claude_args: ${{ env.CLAUDE_ARGS }} ${{ env.OFFLINE_TOOLS }} --json-schema '${{ env.REVIEW_SCHEMA }}'
 
   # One comment with the state of the whole run, updated on every push. This is the check to require
   # for main. It runs always: GitHub counts a skipped check as passed.
   pr-gate:
     name: pr-gate
-    needs: [review, tests, benchmark, benchmark-review]
+    needs: [security, review, tests, benchmark, benchmark-review]
     if: always()
     runs-on: ubuntu-latest
     permissions:
