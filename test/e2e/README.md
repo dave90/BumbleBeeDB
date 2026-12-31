@@ -129,6 +129,9 @@ with an observable effect are accepted; an unknown key fails the test loudly (ty
 Deliberately not exposed yet (they would be silent no-ops): `morsel_size` (no consumer until the columnar
 scan lands) and `frames` (the in-memory backend ignores it).
 
+Fixtures for encodings the reader refuses need a writer that can produce them: in the Parquet format,
+`DELTA_BINARY_PACKED` is encoding 5 and `BYTE_STREAM_SPLIT` is encoding 9.
+
 ## Lowering engine sizes for multi-chunk coverage
 
 `STANDARD_VECTOR_SIZE` is a compile-time constant (it sizes fixed arrays), so it cannot be a runtime
