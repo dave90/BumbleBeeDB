@@ -10,6 +10,7 @@
 # ===----------------------------------------------------------------------===
 """The steps of the pull request gate (.github/workflows/pr-gate.yml) that read or write GitHub.
 
+    pr_gate.py started             replace the result of the last push with "Checking"
     pr_gate.py security-context    collect what the security reviewer reads, into .review/
     pr_gate.py security            post its assessment and findings; fail if there is any finding
     pr_gate.py context             collect what the reviewer reads, into .review/
@@ -185,12 +186,42 @@ def list_findings(findings: list[tuple]) -> list[str]:
     return lines or ["No findings.\n"]
 
 
+def post_comment(text: str) -> bool:
+    """Post the one comment that shows the state of the pull request, or replace it.
+
+    A newer push has its own run. Returns False, and posts nothing, if there is one.
+    """
+    if api(f"pulls/{env('PR')}")["head"]["sha"] != env("HEAD_SHA"):
+        return False
+    text = f"{RESULT_MARK}\n{text}\n\n---\n_Commit {env('HEAD_SHA')[:10]}, [run]({env('RUN_URL')})._"
+    old = [item["id"] for item in api_list(f"issues/{env('PR')}/comments")
+           if item["user"]["login"] == BOT and RESULT_MARK in item["body"]]
+    if old:
+        api(f"issues/comments/{old[0]}", {"body": text}, "PATCH")
+    else:
+        api(f"issues/{env('PR')}/comments", {"body": text}, "POST")
+    return True
+
+
+def post_started() -> int:
+    """Without this, "Ready to merge" of the last push would stay until the tests of this one are done."""
+    post_comment("## ⏳ Checking\n\nThe reviews, the tests and the benchmarks of this commit are not done yet.")
+    return 0
+
+
+def post_failed(what: str) -> None:
+    """Say that a review failed without waiting for the tests. `post_result` replaces this at the end."""
+    post_comment(f"## ❌ Not ready to merge\n\n{what} The tests may still be running.")
+
+
 def post_review(security: bool = False) -> int:
     """Post a review. In the security review every finding blocks, whatever severity it has."""
+    name = "security review" if security else "review"
     try:
         assessment, findings = parse_review(env("REVIEW_JSON"))
     except ValueError as error:
         print(f"::error::{error}. Run this job again.")
+        post_failed(f"The {name} could not be completed.")
         return 1
 
     if security:
@@ -214,6 +245,7 @@ def post_review(security: bool = False) -> int:
     print(f"Posted the review: {len(findings)} findings, {blocking} blocking")
     if blocking:
         print(f"::error::The review has {blocking} blocking findings. See the review on the pull request.")
+        post_failed(f"The {name} found {blocking} problem{'s' * (blocking > 1)} that must be solved first.")
     return 1 if blocking else 0
 
 
@@ -284,25 +316,17 @@ def post_result() -> int:
     report = Path(env("REPORT"))
     if report.is_file() and not report.is_symlink():
         details += ["### Benchmarks", "", report.read_text()]
-    text = "\n".join([RESULT_MARK, f"## {'✅ Ready to merge' if good else '❌ Not ready to merge'}", "",
+    text = "\n".join([f"## {'✅ Ready to merge' if good else '❌ Not ready to merge'}", "",
                       "| | Check | Result |", "|---|---|---|", *(line for _, line in rows), "", *details])[:MAX_BODY]
-    text += f"\n\n---\n_Commit {env('HEAD_SHA')[:10]}, [run]({env('RUN_URL')})._"
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         Path(summary).write_text(text)
-    # A newer push has its own run: do not replace what that one posts.
-    if api(f"pulls/{env('PR')}")["head"]["sha"] != env("HEAD_SHA"):
+    if not post_comment(text):
         print("::error::This is not the latest commit of the pull request any more.")
         return 1
-    old = [item["id"] for item in api_list(f"issues/{env('PR')}/comments")
-           if item["user"]["login"] == BOT and RESULT_MARK in item["body"]]
-    if old:
-        api(f"issues/comments/{old[0]}", {"body": text}, "PATCH")
-    else:
-        api(f"issues/{env('PR')}/comments", {"body": text}, "POST")
     return 0 if good else 1
 
 
 if __name__ == "__main__":
-    sys.exit({"security-context": lambda: write_context(security=True), "security": lambda: post_review(security=True),
-              "context": write_context, "review": post_review, "tests": wait_for_tests,
-              "result": post_result}[sys.argv[1]]())
+    sys.exit({"started": post_started, "security-context": lambda: write_context(security=True),
+              "security": lambda: post_review(security=True), "context": write_context, "review": post_review,
+              "tests": wait_for_tests, "result": post_result}[sys.argv[1]]())

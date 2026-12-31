@@ -251,11 +251,14 @@ def posted(monkeypatch):
     def run(findings, security):
         calls = []
         monkeypatch.setattr(pr_gate, "api", lambda path, payload=None, method="GET": calls.append(payload))
+        monkeypatch.setattr(pr_gate, "post_comment", calls.append)
         monkeypatch.setattr(pr_gate, "diff", lambda: PATCH)
         for name, value in {"REVIEW_JSON": json.dumps({"assessment": "a", "findings": findings}), "PR": "1",
                             "HEAD_SHA": "abc", "RUN_URL": "u"}.items():
             monkeypatch.setenv(name, value)
-        return pr_gate.post_review(security=security), calls[0]["body"]
+        code = pr_gate.post_review(security=security)
+        assert calls[1:] == [] if code == 0 else "Not ready to merge" in calls[1]
+        return code, calls[0]["body"]
     return run
 
 
@@ -269,5 +272,29 @@ def test_any_security_finding_stops_the_review(posted):
 
 
 def test_no_security_review_is_no_pass(monkeypatch):
+    comments = []
+    monkeypatch.setattr(pr_gate, "post_comment", comments.append)
     monkeypatch.setenv("REVIEW_JSON", "")
     assert pr_gate.post_review(security=True) == 1
+    assert "Not ready to merge" in comments[0]
+
+
+@pytest.mark.parametrize("latest, expected", [
+    ("abc", [("PATCH", "issues/comments/7")]), ("newer", [])])  # a newer push has its own run
+def test_a_new_run_replaces_the_result_of_the_last_push(monkeypatch, latest, expected):
+    sent = []
+
+    def api(path, payload=None, method="GET"):
+        if payload is not None:
+            assert "Checking" in payload["body"] and pr_gate.RESULT_MARK in payload["body"]
+            sent.append((method, path))
+        return {"head": {"sha": latest}}
+
+    monkeypatch.setattr(pr_gate, "api", api)
+    monkeypatch.setattr(pr_gate, "api_list", lambda path, key=None: [
+        {"id": 6, "user": {"login": "dave90"}, "body": pr_gate.RESULT_MARK},
+        {"id": 7, "user": {"login": pr_gate.BOT}, "body": pr_gate.RESULT_MARK + "Ready to merge"}])
+    for name, value in {"PR": "1", "HEAD_SHA": "abc", "RUN_URL": "u"}.items():
+        monkeypatch.setenv(name, value)
+    assert pr_gate.post_started() == 0
+    assert sent == expected
