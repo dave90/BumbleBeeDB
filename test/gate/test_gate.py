@@ -9,6 +9,8 @@
 # ===----------------------------------------------------------------------===
 """The rules that decide whether a pull request is blocked: pr_gate.py and compare_builds.py."""
 import json
+import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -214,3 +216,16 @@ def test_only_a_result_that_always_differs_is_reported(monkeypatch, mismatches, 
     suite = compare_builds.Suite("S", "s", "q", "", rounds=3, keep_db=True, sequence=False)
     builds = {"base": "base", "head": "head"}
     assert compare_builds.measure(suite, ["q"], builds, builds, loaded=False).different == different
+
+
+def test_the_reviewer_can_only_read_the_workspace_and_documentation():
+    workflow = (ROOT / ".github" / "workflows" / "pr-gate.yml").read_text()
+    args = shlex.split(re.search(r"REVIEW_ARGS: >-\n((?:    .*\n)+)", workflow).group(1))
+    assert args[args.index("--permission-mode") + 1] == "default"
+    assert args.count("--allowedTools") == 1
+    for tool in args[args.index("--allowedTools") + 1].split(","):
+        site = re.fullmatch(r"WebFetch\(domain:([a-z.]+)\)", tool)
+        assert site, f"{tool} allows more than one site"
+        assert site.group(1) != "github.com" and not site.group(1).endswith("githubusercontent.com")
+    refused = args[args.index("--disallowedTools") + 1].split(",")
+    assert {"Bash", "Write", "Edit", "NotebookEdit", "WebSearch", "Task", "Read(//proc/**)"} <= set(refused)
